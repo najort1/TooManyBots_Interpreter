@@ -11,6 +11,7 @@ import {
   renderCollectibleCardPng,
   renderCollectibleCardGridPng,
 } from '../../formatters/rankCardImage.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 function norm(s) {
   return String(s || '')
@@ -95,6 +96,7 @@ export async function handleCartasCommand({
   listContacts,
   identityMap,
   sock,
+  achievementService = null,
 }) {
   if (!cardService || funConfig.cardsEnabled === false) {
     await reply('Cartas desligadas neste bot.');
@@ -174,6 +176,22 @@ export async function handleCartasCommand({
         ? `🃏 ${result.cards[0].displayName} · ${tierLabel(result.cards[0].tier)}`
         : `🃏 Pack · ${result.cards.length} cartas`;
     await maybeSendOpenPackImages(replyImage, cardService, result.cards, cap);
+    if (achievementService && Array.isArray(result.cards) && result.cards.length) {
+      const maxTierOpened = result.cards.reduce(
+        (max, c) => Math.max(max, Number(c?.tier) || 0),
+        0
+      );
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'card_open',
+        ctx: { tier: maxTierOpened },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -285,6 +303,25 @@ export async function handleCartasCommand({
           `*${b}* → *${result.cardGiven?.displayName}* ${tierLabel(result.cardGiven?.tier)}`,
         ].join('\n')
       );
+      if (achievementService) {
+        const trades = [
+          { jid: result.toJid, tier: Number(result.cardReceived?.tier) || 1 },
+          { jid: result.fromJid, tier: Number(result.cardGiven?.tier) || 1 },
+        ];
+        for (const t of trades) {
+          if (!t.jid) continue;
+          await checkAndAnnounce({
+            achievementService,
+            userJid: t.jid,
+            scopeKey,
+            event: 'card_trade',
+            ctx: { tier: t.tier },
+            funConfig,
+            getContactDisplayName,
+            reply,
+          });
+        }
+      }
       return { handled: true, result };
     }
 

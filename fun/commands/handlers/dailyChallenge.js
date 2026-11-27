@@ -8,6 +8,8 @@
  *  - /desafio <sub>         → comandos de administração/teste
  */
 
+import { announceAchievements } from '../helpers/announceAchievements.js';
+
 /**
  * Constroi as funcoes de envio de imagem/texto e a referencia ao sharp,
  * reaproveitadas pelos handlers de responder/dica/trocar/desafio.
@@ -35,6 +37,8 @@ async function buildImageCaps(ctx) {
 export async function handleResponderCommand(ctx) {
   const {
     dailyChallengeService,
+    achievementService,
+    funConfig,
     userJid,
     scopeKey,
     args = [],
@@ -68,6 +72,16 @@ export async function handleResponderCommand(ctx) {
   });
 
   await reply(result.message);
+  if (result?.ok && result.unlockedAchievements?.length) {
+    await announceAchievements({
+      achievementService,
+      unlocked: result.unlockedAchievements,
+      userJid,
+      getContactDisplayName,
+      reply,
+      funConfig,
+    });
+  }
   return { handled: true };
 }
 

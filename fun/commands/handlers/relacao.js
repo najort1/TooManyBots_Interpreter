@@ -1,6 +1,7 @@
 import { resolveUserTarget } from '../../utils/mentions.js';
 import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf } from '../../utils/userLabel.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 function renderBar(value, totalBlocks = 10) {
   const v = Math.max(0, Math.min(100, Number(value) || 0));
@@ -32,6 +33,8 @@ export async function handleRelacaoCommand({
   quotedParticipant = '',
   sock,
   identityMap,
+  funConfig = {},
+  achievementService = null,
 }) {
   const contacts = typeof listContacts === 'function' ? listContacts() : [];
   const resolved = await resolveUserTarget({
@@ -109,5 +112,17 @@ export async function handleRelacaoCommand({
   }
 
   await reply(lines.join('\n'));
+  if (achievementService && (archetype?.key === 'soulmates' || archetype?.key === 'archnemesis')) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'bond_archetype',
+      ctx: { archetypeKey: archetype.key },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, bond, archetype };
 }

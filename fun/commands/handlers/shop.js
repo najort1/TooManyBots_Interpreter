@@ -1,5 +1,6 @@
 import { listShopItems } from '../../shop/catalog.js';
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 function formatDuration(ms) {
   const m = Math.round(ms / 60000);
@@ -74,6 +75,8 @@ export async function handleBuyCommand({
   userJid,
   scopeKey,
   shopService,
+  achievementService = null,
+  getContactDisplayName,
   funConfig,
   reply,
   args,
@@ -97,7 +100,20 @@ export async function handleBuyCommand({
       titleText,
       funConfig,
     });
-    return replyBuyResult(reply, result);
+    const out = await replyBuyResult(reply, result);
+    if (result?.ok && achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'shop_buy',
+        ctx: { itemId: result.item?.id || 'title' },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
+    return out;
   }
 
   const result = shopService.buy({
@@ -106,7 +122,20 @@ export async function handleBuyCommand({
     itemId,
     funConfig,
   });
-  return replyBuyResult(reply, result);
+  const out = await replyBuyResult(reply, result);
+  if (result?.ok && achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'shop_buy',
+      ctx: { itemId: result.item?.id || itemId },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
+  return out;
 }
 
 export async function handleTitleCommand({

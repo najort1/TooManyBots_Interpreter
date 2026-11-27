@@ -4,6 +4,7 @@
 
 import { nameOf } from '../../utils/userLabel.js';
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 export async function handlePropertyCommand({
   userJid,
@@ -11,6 +12,7 @@ export async function handlePropertyCommand({
   propertyService,
   achievementService = null,
   newsService = null,
+  getContactDisplayName,
   funConfig,
   reply,
   args = [],
@@ -60,19 +62,10 @@ export async function handlePropertyCommand({
       return { handled: true };
     }
 
-    const unlocked =
-      achievementService?.check?.(userJid, scopeKey, 'property_buy', {}, funConfig) || [];
     newsService?.log?.(scopeKey, 'property_buy', {
       userJid,
       payload: { name: result.def.name, cost: result.def.cost },
     });
-    achievementService?.check?.(
-      userJid,
-      scopeKey,
-      'coins',
-      { coins: result.coins },
-      funConfig
-    );
 
     const lines = [
       `${result.def.emoji} *Negócio comprado:* ${result.def.name}`,
@@ -80,13 +73,19 @@ export async function handlePropertyCommand({
       `Saldo: *${result.coins}*c`,
       '_Renda enche o caixa. Use `/coletar` pra sacar._',
     ];
-    if (unlocked.length) {
-      lines.push(
-        '',
-        ...unlocked.map((u) => `🏆 *${u.icon} ${u.name}*`)
-      );
-    }
     await reply(lines.join('\n'));
+    if (achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'property_buy',
+        ctx: { coins: result.coins, recheckCoins: true },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -115,13 +114,6 @@ export async function handlePropertyCommand({
       userJid,
       payload: { name: result.def.name, refund: result.refund },
     });
-    achievementService?.check?.(
-      userJid,
-      scopeKey,
-      'coins',
-      { coins: result.coins },
-      funConfig
-    );
 
     const detailBox =
       result.bufferCoins > 0
@@ -133,6 +125,18 @@ export async function handlePropertyCommand({
       '_Slot liberado pra novos investimentos._',
     ];
     await reply(lines.join('\n'));
+    if (achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'coins',
+        ctx: { coins: result.coins },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -202,21 +206,6 @@ export async function handleCollectCommand({
     return { handled: true };
   }
 
-  const unlocked =
-    achievementService?.check?.(
-      userJid,
-      scopeKey,
-      'property_collect',
-      { amount: result.total },
-      funConfig
-    ) || [];
-  achievementService?.check?.(
-    userJid,
-    scopeKey,
-    'coins',
-    { coins: result.coins },
-    funConfig
-  );
   if (result.total >= 40) {
     newsService?.log?.(scopeKey, 'property_collect', {
       userJid,
@@ -236,9 +225,22 @@ export async function handleCollectCommand({
     detail,
     `Saldo: *${result.coins}*c`,
   ];
-  if (unlocked.length) {
-    lines.push('', ...unlocked.map((u) => `🏆 *${u.icon} ${u.name}*`));
-  }
   await reply(lines.filter(Boolean).join('\n'));
+  if (achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'property_collect',
+      ctx: {
+        amount: result.total,
+        coins: result.coins,
+        recheckCoins: true,
+      },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, result };
 }

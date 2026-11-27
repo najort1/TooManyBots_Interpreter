@@ -3,14 +3,17 @@
  * Tiragem de arcanos + leitura (Zen/Ollama/template).
  */
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 export async function handleTarotCommand({
   userJid,
   scopeKey,
   tarotService,
   funConfig,
+  getContactDisplayName,
   reply,
   args,
+  achievementService = null,
 }) {
   const p = funConfig.prefix || '/';
 
@@ -81,5 +84,17 @@ export async function handleTarotCommand({
 
   // Teto de segurança p/ WhatsApp; o limite real é tarotMaxChars (default 800) já aplicado na leitura
   await reply(body.slice(0, 3500));
+  if (achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'tarot',
+      ctx: {},
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, result };
 }

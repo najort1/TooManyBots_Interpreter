@@ -7,8 +7,11 @@
  * despejar apenas as mensagens mais recentes no contexto da LLM.
  */
 
+import { ACHIEVEMENTS, ACHIEVEMENT_RARITIES } from '../../constants.js';
+
 const DAY_MS = 24 * 60 * 60_000;
 const QUOTE_MAX = 3;
+const ACHIEVEMENT_HIGHLIGHTS_MAX = 5;
 
 function safeArray(value) {
   return Array.isArray(value) ? value : [];
@@ -188,6 +191,92 @@ function compactHistoricalThemes(snapshotRepository, scopeKey, now) {
     .slice(0, 3);
 }
 
+const HIGHLIGHT_RARITY_BOOST = Object.freeze({
+  lendario: 5,
+  epico: 4,
+  raro: 3,
+  incomum: 2,
+  comum: 1,
+});
+
+function collectAchievementHighlights(
+  achievementRepository,
+  scopeKey,
+  sinceMs,
+  getContactDisplayName = null
+) {
+  if (
+    !achievementRepository ||
+    typeof achievementRepository.listUnlockedSince !== 'function' ||
+    !scopeKey
+  ) {
+    return { totalUnlocked: 0, items: [], summary: '' };
+  }
+
+  const rows = safeArray(
+    safeCall(
+      achievementRepository.listUnlockedSince.bind(achievementRepository),
+      String(scopeKey),
+      Number(sinceMs) || 0,
+      30
+    )
+  );
+  if (!rows.length) {
+    return { totalUnlocked: 0, items: [], summary: '' };
+  }
+
+  const enriched = [];
+  for (const row of rows) {
+    const def = ACHIEVEMENTS?.[row?.achievementId];
+    if (!def || !row?.userJid) continue;
+    const rarityKey = String(def.rarity || 'comum');
+    const rarityMeta = ACHIEVEMENT_RARITIES?.[rarityKey] || { label: rarityKey, order: 1 };
+    const rarityPriority =
+      HIGHLIGHT_RARITY_BOOST[rarityKey] || Number(rarityMeta.order) || 1;
+    const userName = nameFor(
+      { source: 'human', authorJid: row.userJid },
+      getContactDisplayName
+    );
+    enriched.push({
+      userJid: String(row.userJid),
+      userName,
+      achievementId: def.id,
+      name: def.name,
+      icon: def.icon || '🏆',
+      rarity: rarityKey,
+      rarityLabel: rarityMeta.label || rarityKey,
+      points: Number(def.points) || 0,
+      isPioneer: Boolean(row.isPioneer),
+      unlockedAt: Number(row.unlockedAt) || 0,
+      _rarityPriority: rarityPriority,
+    });
+  }
+
+  if (!enriched.length) {
+    return { totalUnlocked: rows.length, items: [], summary: '' };
+  }
+
+  enriched.sort((a, b) => {
+    if (b.isPioneer !== a.isPioneer) return b.isPioneer ? 1 : -1;
+    if (b._rarityPriority !== a._rarityPriority) return b._rarityPriority - a._rarityPriority;
+    if (b.points !== a.points) return b.points - a.points;
+    return b.unlockedAt - a.unlockedAt;
+  });
+
+  const top = enriched.slice(0, ACHIEVEMENT_HIGHLIGHTS_MAX).map(({ _rarityPriority, ...rest }) => rest);
+  const parts = top.map((item) => {
+    const pioneerTag = item.isPioneer ? ' · Pioneiro' : '';
+    return `${item.userName}: ${item.icon} ${item.name} (${item.rarityLabel}${pioneerTag})`;
+  });
+  const summary = `Conquistas de destaque do dia (${enriched.length}): ${parts.join(' | ')}`;
+
+  return {
+    totalUnlocked: enriched.length,
+    items: top,
+    summary,
+  };
+}
+
 export function collectDayConversation({
   scopeKey,
   now = Date.now(),
@@ -235,6 +324,22 @@ export function collectDayConversation({
   const mood = deriveMood(messages);
   const quiet = totalMessageCount < 4;
   const quotes = selectQuotes(messages);
+  const achievements = collectAchievementHighlights(
+    deps.achievementRepository,
+    scope,
+    bounds.since,
+    getContactDisplayName
+  );
+  let conversationText = capConversation(messages, conversationMaxChars);
+  if (achievements.summary) {
+    const joined = conversationText
+      ? `${conversationText}\n\n${achievements.summary}`
+      : achievements.summary;
+    conversationText =
+      Number.isFinite(conversationMaxChars) && conversationMaxChars > 0
+        ? joined.slice(0, conversationMaxChars)
+        : joined;
+  }
 
   return {
     scopeKey: scope,
@@ -248,10 +353,12 @@ export function collectDayConversation({
     sampledMessageCount: messages.length,
     participantCount: participants.length,
     messages,
-    conversation: capConversation(messages, conversationMaxChars),
+    conversation: conversationText,
     timeline: buildTimeline(messages),
     quotes,
     historicalMoods: compactHistoricalThemes(deps.snapshotRepository, scope, nowMs),
+    achievementHighlights: achievements.items,
+    achievementsSummary: achievements.summary,
   };
 }
 
@@ -297,6 +404,12 @@ export function collectDayFacts({ scopeKey, now = Date.now(), deps = {}, timeZon
     .sort((left, right) => right.count - left.count || left.lastAt - right.lastAt)
     .slice(0, 3);
   const despedidas = safeArray(buckets.despedir).length;
+  const achievements = collectAchievementHighlights(
+    deps.achievementRepository,
+    scopeKey,
+    since,
+    deps.getContactDisplayName || null
+  );
   return {
     scopeKey: String(scopeKey || ''),
     now: Number(now) || Date.now(),
@@ -307,10 +420,19 @@ export function collectDayFacts({ scopeKey, now = Date.now(), deps = {}, timeZon
     mood: total ? 'medio' : 'calmo',
     totals: { events: total, despedidas },
     economy: { casinoVolume: 0, assaultsTotal: 0, rentCollected: 0, moneyDestroyed: 0, circulating: 0, gini: 0 },
-    society: { marriages: safeArray(buckets.marry).length, divorces: safeArray(buckets.divorce).length, couplesActive: 0, achievementsUnlocked: 0, despedidas, topFarewellUsers },
+    society: {
+      marriages: safeArray(buckets.marry).length,
+      divorces: safeArray(buckets.divorce).length,
+      couplesActive: 0,
+      achievementsUnlocked: achievements.totalUnlocked,
+      despedidas,
+      topFarewellUsers,
+    },
     police: { assaultsTotal: 0, assaultsCount: safeArray(buckets.assault_win).length, propertyRobs: safeArray(buckets.property_rob).length },
     casino: { volume: 0, lost: 0 },
     rankings: { topCoins: [] },
+    achievementHighlights: achievements.items,
+    achievementsSummary: achievements.summary,
   };
 }
 

@@ -3,6 +3,7 @@ import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf } from '../../utils/userLabel.js';
 import { flavorWithLore } from '../../utils/flavorLore.js';
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 export async function handleMarryCommand({
   userJid,
@@ -20,6 +21,7 @@ export async function handleMarryCommand({
   flavorService,
   groupMemoryService,
   profileService,
+  achievementService = null,
 }) {
   const contacts = typeof listContacts === 'function' ? listContacts() : [];
   const resolved = await resolveUserTarget({
@@ -87,6 +89,20 @@ export async function handleMarryCommand({
         .filter(Boolean)
         .join('\n')
     );
+    if (achievementService) {
+      for (const jid of [userJid, target]) {
+        await checkAndAnnounce({
+          achievementService,
+          userJid: jid,
+          scopeKey,
+          event: 'marry',
+          ctx: {},
+          funConfig,
+          getContactDisplayName,
+          reply,
+        });
+      }
+    }
     return { handled: true, result };
   }
 
@@ -247,17 +263,24 @@ export async function handleDivorceCommand({
   }
 
   try {
-    const unlocked =
-      achievementService?.check?.(userJid, scopeKey, 'divorce', {}, funConfig) || [];
     newsService?.log?.(scopeKey, 'divorce', {
       userJid,
       payload: { partner: partner, litigation: litigationBonus > 0 },
     });
-    if (unlocked.length) {
-      await reply(unlocked.map((u) => `🏆 *${u.icon} ${u.name}*`).join('\n'));
-    }
   } catch {
     /* ignore */
+  }
+  if (achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'divorce',
+      ctx: { litigationBonus: Number(litigationBonus || result.litigationBonus || 0) },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
   }
   return { handled: true, result };
 }

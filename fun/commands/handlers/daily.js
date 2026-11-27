@@ -1,4 +1,5 @@
 import { formatDailyResult } from '../../formatters/rankCard.js';
+import { announceAchievements, checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 export async function handleDailyCommand({
   userJid,
@@ -11,6 +12,8 @@ export async function handleDailyCommand({
   repository,
   relationshipService = null,
   bondService = null,
+  achievementService = null,
+  getContactDisplayName,
   funConfig,
   reply,
   effectiveRates,
@@ -126,17 +129,48 @@ export async function handleDailyCommand({
     }
   }
 
+  let missionRes = null;
   if (result.claimed && typeof socialHooks?.onDaily === 'function') {
-    const mission = socialHooks.onDaily({ scopeKey, userJid, now });
-    if (mission?.completed) {
+    missionRes = socialHooks.onDaily({ scopeKey, userJid, now, funConfig });
+    if (missionRes?.completed) {
       text += '\n🏁 Missão do squad concluída!';
-    } else if (mission?.updated && mission.mission?.progress?.daily) {
+    } else if (missionRes?.updated && missionRes.mission?.progress?.daily) {
       text += '\n🎯 Progresso do squad atualizado.';
-    } else if (mission?.updated) {
+    } else if (missionRes?.updated) {
       text += '\n🎯 Daily registrado no squad.';
     }
   }
 
   await reply(text);
+  if (result.claimed && achievementService) {
+    if (missionRes?.completed && missionRes.unlockedAchievements?.length) {
+      for (const entry of missionRes.unlockedAchievements) {
+        if (!entry?.userJid || !entry?.unlocked?.length) continue;
+        await announceAchievements({
+          achievementService,
+          unlocked: entry.unlocked,
+          userJid: entry.userJid,
+          getContactDisplayName,
+          reply,
+          funConfig,
+        });
+      }
+    }
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'daily_claim',
+      ctx: {
+        streak: result.dailyStreak ?? result.streak,
+        xpBlocked: Boolean(xpMorto || result.xpBlocked),
+        coins: result.coins ?? result.balance,
+        recheckCoins: true,
+      },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, result };
 }

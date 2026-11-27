@@ -20,7 +20,7 @@ function norm(raw) {
 
 /** @type {ReadonlyArray<{ id: string, title: string, aliases: string[] }>} */
 export const HELP_TOPICS = Object.freeze([
-  { id: 'basico', title: 'Básico', aliases: ['basico', 'perfil', 'rank', 'inicio', 'home'] },
+  { id: 'basico', title: 'Básico', aliases: ['basico', 'perfil', 'rank', 'inicio', 'home', 'conquistas', 'badges', 'rankconquistas'] },
   {
     id: 'economia',
     title: 'Economia',
@@ -147,7 +147,8 @@ function topicBasico(p) {
     `\`${p}topmsg\` — quem mais fala`,
     `\`${p}daily\` — recompensa diária`,
     `\`${p}coins\` / \`${p}saldo\` · \`${p}pay 50 @user\``,
-    `\`${p}conquistas\` — badges desbloqueadas`,
+    `\`${p}conquistas\` — resumo · \`faltam\` · \`secretas\` · \`<categoria>\` · \`info <nome>\``,
+    `\`${p}rankconquistas\` — ranking de conquistas e pioneiros`,
     '',
     `_Voltar: \`${p}ajuda\`_`,
   ].join('\n');

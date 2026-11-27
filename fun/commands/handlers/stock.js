@@ -7,6 +7,7 @@ import {
   renderCarteiraCardPng,
 } from '../../formatters/rankCardImage.js';
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 /** Caption de imagem no WhatsApp (limite prático). */
 const WA_CAPTION_MAX = 1024;
@@ -93,6 +94,7 @@ export async function handleBolsaCommand({
   replyImage,
   args = [],
   achievementService = null,
+  getContactDisplayName,
 }) {
   if (!stockService) {
     await reply('Bolsa indisponível.');
@@ -154,16 +156,17 @@ export async function handleBolsaCommand({
       }
     }
     await reply(stockService.formatTradeResult(result));
-    if (result?.ok) {
-      try {
-        const unlocked =
-          achievementService?.check?.(userJid, scopeKey, 'stock_buy', {}, funConfig) || [];
-        if (unlocked.length) {
-          await reply(unlocked.map((u) => `🏆 *${u.icon} ${u.name}*`).join('\n'));
-        }
-      } catch {
-        /* ignore */
-      }
+    if (result?.ok && achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'stock_buy',
+        ctx: { qty: result.qty ?? Number(qty) },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
     }
     return { handled: true };
   }
@@ -190,6 +193,22 @@ export async function handleBolsaCommand({
       }
     }
     await reply(stockService.formatTradeResult(result));
+    if (result?.ok && achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'stock_sell',
+        ctx: {
+          realized: result.realizedPnl ?? result.realized ?? result.profit,
+          coins: result.coins,
+          recheckCoins: true,
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true };
   }
 

@@ -3,6 +3,7 @@ import { nameOf } from '../../utils/userLabel.js';
 import { flavorWithLore } from '../../utils/flavorLore.js';
 import { fmt } from '../../messages/index.js';
 import { tierLabel } from '../../shop/cards.js';
+import { announceAchievements, checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 async function flavorItalic(flavorService, scenario, vars) {
   if (!flavorService?.italicLine) return null;
@@ -73,10 +74,22 @@ export async function handleAcceptCommand({
     await reply(
       [`💍 *Casamento confirmado!*`, `*${a}* ❤️ *${b}*`, fl].filter(Boolean).join('\n')
     );
-    try {
+    if (achievementService) {
       for (const jid of [result.fromJid, result.toJid]) {
-        achievementService?.check?.(jid, scopeKey, 'marry', {}, funConfig);
+        if (!jid) continue;
+        await checkAndAnnounce({
+          achievementService,
+          userJid: jid,
+          scopeKey,
+          event: 'marry',
+          ctx: {},
+          funConfig,
+          getContactDisplayName,
+          reply,
+        });
       }
+    }
+    try {
       newsService?.log?.(scopeKey, 'marry', {
         userJid: result.fromJid,
         payload: { a, b },
@@ -103,6 +116,7 @@ export async function handleAcceptCommand({
     }
 
     let missionLine = null;
+    let missionRes = null;
     if (typeof socialHooks?.onSocialPair === 'function') {
       const hook = socialHooks.onSocialPair({
         scopeKey,
@@ -111,6 +125,7 @@ export async function handleAcceptCommand({
         kind: 'bet',
         funConfig,
       });
+      missionRes = hook?.mission || null;
       if (hook?.mission?.completed) {
         missionLine = '🏁 Squad completou a missão mista! Recompensas enviadas.';
       } else if (hook?.eventBonus) {
@@ -144,6 +159,36 @@ export async function handleAcceptCommand({
         .filter(Boolean)
         .join('\n')
     );
+    if (achievementService && result.winnerJid) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid: result.winnerJid,
+        scopeKey,
+        event: 'pvp_bet_win',
+        ctx: {
+          winnerJid: result.winnerJid,
+          loserJid: result.loserJid,
+          coins: result.winnerCoins,
+          recheckCoins: true,
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
+    if (achievementService && missionRes?.completed && missionRes.unlockedAchievements?.length) {
+      for (const entry of missionRes.unlockedAchievements) {
+        if (!entry?.userJid || !entry?.unlocked?.length) continue;
+        await announceAchievements({
+          achievementService,
+          unlocked: entry.unlocked,
+          userJid: entry.userJid,
+          getContactDisplayName,
+          reply,
+          funConfig,
+        });
+      }
+    }
     return { handled: true, result };
   }
 
@@ -184,6 +229,23 @@ export async function handleAcceptCommand({
         `Saldo vencedor: *${result.winnerCoins}*`,
       ].join('\n')
     );
+    if (achievementService && result.winnerJid) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid: result.winnerJid,
+        scopeKey,
+        event: 'dice_duel_win',
+        ctx: {
+          winnerJid: result.winnerJid,
+          loserJid: result.loserJid,
+          coins: result.winnerCoins,
+          recheckCoins: true,
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 

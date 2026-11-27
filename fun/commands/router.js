@@ -91,7 +91,10 @@ import {
 import { handleHouseCommand } from './handlers/house.js';
 import { handleAvatarCommand } from './handlers/avatar.js';
 import { handleCarCommand, handleMyCarCommand } from './handlers/car.js';
-import { handleAchievementsCommand } from './handlers/achievements.js';
+import {
+  handleAchievementsCommand,
+  handleRankAchievementsCommand,
+} from './handlers/achievements.js';
 import { handleCartasCommand } from './handlers/cartas.js';
 import { handleQmpCommand } from './handlers/qmp.js';
 import { handleCartaCommand } from './handlers/letter.js';
@@ -575,6 +578,8 @@ export async function routeFunCommand(ctx) {
       return handleMyCarCommand(base);
     case FUN_COMMANDS.ACHIEVEMENTS:
       return handleAchievementsCommand(base);
+    case FUN_COMMANDS.RANK_ACHIEVEMENTS:
+      return handleRankAchievementsCommand(base);
     case FUN_COMMANDS.CARTAS:
       return handleCartasCommand(base);
     case FUN_COMMANDS.QMP:

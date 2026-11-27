@@ -7,6 +7,8 @@
  * pra copy sarcasticamente jornalística.
  */
 
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
+
 const LETTER_CONFIRMATION =
   '📬 *Sua carta foi enviada à redação do The Group Times!*\n\n' +
   'Se sobreviver ao corte do editor-chefe (e ao desdém do comentarista residente), ' +
@@ -29,10 +31,12 @@ export async function handleCartaCommand({
   isGroup,
   userJid,
   args = [],
+  getContactDisplayName,
   reply,
   newsService,
   funConfig = {},
   msgTimeMs,
+  achievementService = null,
 }) {
   if (!isGroup) {
     await reply('O correio dos leitores funciona só no *grupo* — carta anônima de DM a redação não aceita.');
@@ -64,5 +68,17 @@ export async function handleCartaCommand({
   }
 
   await reply(LETTER_CONFIRMATION);
+  if (achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'letter_sent',
+      ctx: {},
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, letterId: result.letter?.id || '' };
 }

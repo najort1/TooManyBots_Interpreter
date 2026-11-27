@@ -36,16 +36,24 @@ export function createSocialHooks({
         otherJid: toJid,
         kind: kind === 'bet' ? 'bet' : kind === 'ship' ? 'ship' : kind,
         now,
+        funConfig,
       });
       // also mark reverse membership activity for bet
       if (kind === 'bet') {
-        missionService.onActivity({
+        const reverseMission = missionService.onActivity({
           scopeKey,
           userJid: toJid,
           otherJid: fromJid,
           kind: 'bet',
           now,
+          funConfig,
         });
+        if (
+          reverseMission?.completed ||
+          (reverseMission?.updated && !mission?.completed)
+        ) {
+          mission = reverseMission;
+        }
       }
     }
 
@@ -56,13 +64,14 @@ export function createSocialHooks({
     };
   }
 
-  function onDaily({ scopeKey, userJid, now = Date.now() }) {
+  function onDaily({ scopeKey, userJid, now = Date.now(), funConfig = {} }) {
     if (!missionService) return null;
     return missionService.onActivity({
       scopeKey,
       userJid,
       kind: 'daily',
       now,
+      funConfig,
     });
   }
 

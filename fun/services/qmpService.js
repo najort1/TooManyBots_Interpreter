@@ -406,6 +406,9 @@ export function createQmpService({
   generateZen = openaiChatComplete,
   random = Math.random,
   getLogger = () => null,
+  achievementService = null,
+  getConfig = null,
+  onAchievementsUnlocked = null,
 } = {}) {
   function opts(funConfig = {}) {
     const envChance = process.env.QMP_AUTO_TRIGGER_CHANCE;
@@ -596,9 +599,88 @@ export function createQmpService({
     return { prompt: fb, provider: 'template', tone, echoRejected: Boolean(lastClean) };
   }
 
-  function ensureExpiredClosed(scopeKey, now = Date.now()) {
-    if (!qmpRepository?.closeExpired) return [];
-    return qmpRepository.closeExpired(scopeKey, now);
+  function resolveEffectiveFunConfig(funConfig) {
+    if (funConfig && Object.keys(funConfig).length > 0) return funConfig;
+    try {
+      return typeof getConfig === 'function' ? (getConfig() || {}) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function notifyAchievementsUnlocked(scopeKey, question, unlockedAchievements) {
+    if (typeof onAchievementsUnlocked !== 'function') return;
+    if (!Array.isArray(unlockedAchievements)) return;
+    const hasUnlocks = unlockedAchievements.some(
+      (item) => item?.userJid && Array.isArray(item.unlocked) && item.unlocked.length > 0
+    );
+    if (!hasUnlocks) return;
+    try {
+      Promise.resolve(
+        onAchievementsUnlocked({ scopeKey, question, unlockedAchievements })
+      ).catch(() => {});
+    } catch {
+      // best-effort
+    }
+  }
+
+  function awardQmpWinnerAchievements(closedResult, funConfig, now = Date.now()) {
+    const qId = String(closedResult?.question?.id || '');
+    const scopeKey = String(closedResult?.question?.scopeKey || '');
+    if (!achievementService || !qId || !scopeKey) return [];
+
+    const tally = Array.isArray(closedResult?.tally) ? closedResult.tally : [];
+    const totalVotes = Number(closedResult?.totalVotes) || 0;
+    if (totalVotes < 3 || !tally.length) return [];
+
+    const topVotes = Number(tally[0]?.votes) || 0;
+    if (topVotes <= 0) return [];
+
+    const effectiveCfg = resolveEffectiveFunConfig(funConfig);
+    const winners = tally
+      .filter((r) => Number(r.votes) === topVotes && r.userJid)
+      .map((r) => r.userJid);
+
+    const results = [];
+    for (const winnerJid of winners) {
+      try {
+        const unlocked =
+          achievementService.check(
+            winnerJid,
+            scopeKey,
+            'qmp_win',
+            { totalVotes },
+            effectiveCfg,
+            now
+          ) || [];
+        results.push({ userJid: winnerJid, unlocked });
+      } catch {
+        // best-effort
+      }
+    }
+    return results;
+  }
+
+  function closeExpiredInternal(scopeKey, now = Date.now(), funConfig = null) {
+    if (!qmpRepository?.closeExpired) return { closedIds: [], awardedByQuestionId: new Map() };
+    const closedIds = qmpRepository.closeExpired(scopeKey, now) || [];
+    const awardedByQuestionId = new Map();
+    if (achievementService && closedIds.length) {
+      for (const id of closedIds) {
+        const question = qmpRepository.getQuestionById?.(id);
+        if (!question) continue;
+        const tally = qmpRepository.tallyQuestion?.(id) || [];
+        const totalVotes = tally.reduce((s, r) => s + (r.votes || 0), 0);
+        const unlocked = awardQmpWinnerAchievements({ question, tally, totalVotes }, funConfig, now);
+        awardedByQuestionId.set(String(id), unlocked);
+        notifyAchievementsUnlocked(question.scopeKey || scopeKey, question, unlocked);
+      }
+    }
+    return { closedIds, awardedByQuestionId };
+  }
+
+  function ensureExpiredClosed(scopeKey, now = Date.now(), funConfig = null) {
+    return closeExpiredInternal(scopeKey, now, funConfig).closedIds;
   }
 
   /**
@@ -621,7 +703,7 @@ export function createQmpService({
     if (!o.enabled) return { ok: false, reason: 'disabled' };
     if (!scopeKey) return { ok: false, reason: 'no-scope' };
 
-    ensureExpiredClosed(scopeKey, now);
+    ensureExpiredClosed(scopeKey, now, funConfig);
 
     const active = qmpRepository.getActiveQuestion(scopeKey, now);
     if (active && !force) {
@@ -633,7 +715,17 @@ export function createQmpService({
       };
     }
     if (active && force) {
-      qmpRepository.closeQuestion(active.id, now);
+      const closedForced = qmpRepository.closeQuestion(active.id, now);
+      if (closedForced && achievementService && active.status === 'active') {
+        const tally = qmpRepository.tallyQuestion?.(active.id) || [];
+        const totalVotes = tally.reduce((s, r) => s + (r.votes || 0), 0);
+        const unlocked = awardQmpWinnerAchievements(
+          { question: closedForced, tally, totalVotes },
+          funConfig,
+          now
+        );
+        notifyAchievementsUnlocked(closedForced.scopeKey || scopeKey, closedForced, unlocked);
+      }
     }
 
     const existingCount = qmpRepository.countQuestions?.(scopeKey) || 0;
@@ -700,7 +792,7 @@ export function createQmpService({
     if (!o.enabled) return { ok: false, reason: 'disabled' };
     if (!scopeKey || !voterJid || !targetJid) return { ok: false, reason: 'invalid' };
 
-    ensureExpiredClosed(scopeKey, now);
+    ensureExpiredClosed(scopeKey, now, funConfig);
     const active = qmpRepository.getActiveQuestion(scopeKey, now);
     if (!active) return { ok: false, reason: 'no-active' };
 
@@ -728,7 +820,7 @@ export function createQmpService({
     const o = opts(funConfig);
     if (!o.enabled) return { ok: false, reason: 'disabled' };
 
-    ensureExpiredClosed(scopeKey, now);
+    ensureExpiredClosed(scopeKey, now, funConfig);
     // tenta active ainda válido OU recém-expirado (último id fechado)
     let question = qmpRepository.getActiveQuestion(scopeKey, now);
     if (!question) {
@@ -737,35 +829,41 @@ export function createQmpService({
       return { ok: false, reason: 'no-active' };
     }
 
+    const wasActive = question.status === 'active';
     question = qmpRepository.closeQuestion(question.id, now);
     const tally = qmpRepository.tallyQuestion(question.id);
+    const totalVotes = tally.reduce((s, r) => s + (r.votes || 0), 0);
+    const unlockedAchievements = wasActive
+      ? awardQmpWinnerAchievements({ question, tally, totalVotes }, funConfig, now)
+      : [];
     return {
       ok: true,
       question,
       tally,
-      totalVotes: tally.reduce((s, r) => s + (r.votes || 0), 0),
+      totalVotes,
+      unlockedAchievements,
     };
   }
 
   /**
    * Fecha se expirou e devolve resultado pra anunciar (lazy close).
    */
-  function harvestExpired(scopeKey, now = Date.now()) {
+  function harvestExpired(scopeKey, now = Date.now(), funConfig = null) {
     const before = qmpRepository.getActiveQuestion?.(scopeKey, now - 1);
-    // closeExpired fecha os que já passaram; precisamos do que expirou agora
-    // Estratégia: buscar active "falso" — status active mas expires_at <= now
-    const closedIds = ensureExpiredClosed(scopeKey, now);
+    const { closedIds, awardedByQuestionId } = closeExpiredInternal(scopeKey, now, funConfig);
     if (!closedIds.length) return null;
 
     const id = closedIds[closedIds.length - 1];
     const question = qmpRepository.getQuestionById(id);
     if (!question) return null;
     const tally = qmpRepository.tallyQuestion(id);
+    const totalVotes = tally.reduce((s, r) => s + (r.votes || 0), 0);
     return {
       question,
       tally,
-      totalVotes: tally.reduce((s, r) => s + (r.votes || 0), 0),
+      totalVotes,
       wasActive: Boolean(before),
+      unlockedAchievements: awardedByQuestionId.get(String(id)) || [],
     };
   }
 
@@ -785,7 +883,7 @@ export function createQmpService({
   function getHistory({ scopeKey, funConfig = {}, now = Date.now() }) {
     const o = opts(funConfig);
     if (!o.enabled) return { ok: false, reason: 'disabled', rounds: [], limit: o.historyLimit };
-    ensureExpiredClosed(scopeKey, now);
+    ensureExpiredClosed(scopeKey, now, funConfig);
     const rounds = qmpRepository.listRecentRounds?.(scopeKey, o.historyLimit) || [];
     return { ok: true, rounds, limit: o.historyLimit };
   }
@@ -851,7 +949,7 @@ export function createQmpService({
     if (!scopeKey) return { ok: false, reason: 'no-scope' };
     if (o.autoChance <= 0) return { ok: false, reason: 'chance-zero' };
 
-    ensureExpiredClosed(scopeKey, now);
+    ensureExpiredClosed(scopeKey, now, funConfig);
     if (qmpRepository.getActiveQuestion(scopeKey, now)) {
       return { ok: false, reason: 'active-exists' };
     }

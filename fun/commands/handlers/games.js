@@ -3,6 +3,7 @@ import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf } from '../../utils/userLabel.js';
 import { flavorWithLore } from '../../utils/flavorLore.js';
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 function parseFlipArgs(args = []) {
   const amount = parseAmountFromArgs(args);
@@ -113,6 +114,8 @@ export async function handleJobCommand({
   userJid,
   scopeKey,
   gameService,
+  achievementService = null,
+  getContactDisplayName,
   funConfig,
   reply,
   flavorService,
@@ -152,6 +155,18 @@ export async function handleJobCommand({
       .filter(Boolean)
       .join('\n')
   );
+  if (achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'freela_work',
+      ctx: { coins: result.coins, recheckCoins: true },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, result };
 }
 

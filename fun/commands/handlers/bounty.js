@@ -2,11 +2,13 @@ import { resolveUserTarget } from '../../utils/mentions.js';
 import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf } from '../../utils/userLabel.js';
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 export async function handleBountyCommand({
   userJid,
   scopeKey,
   bountyService,
+  achievementService = null,
   getContactDisplayName,
   listContacts,
   reply,
@@ -178,6 +180,19 @@ export async function handleBountyCommand({
       .filter(Boolean)
       .join('\n')
   );
+
+  if (achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid: res.bounty?.targetJid || targetJid,
+      scopeKey,
+      event: 'bounty_placed',
+      ctx: { rawAmount: res.totalCharged ?? res.rawAmount ?? amount },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
 
   return { handled: true, result: res };
 }

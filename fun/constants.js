@@ -1,4 +1,4 @@
-export const FUN_SCHEMA_VERSION = '37';
+export const FUN_SCHEMA_VERSION = '38';
 
 // Known Gemini speech-generation models, in preferred order for news and persona audio.
 export const GEMINI_TTS_MODELS = Object.freeze([
@@ -100,6 +100,7 @@ export const FUN_COMMANDS = Object.freeze({
   MY_CAR: 'my_car',
   // Conquistas
   ACHIEVEMENTS: 'achievements',
+  RANK_ACHIEVEMENTS: 'rankconquistas',
   // Bolsa de valores (ações das empresas)
   BOLSA: 'bolsa',
   CARTEIRA: 'carteira',
@@ -497,6 +498,11 @@ export const FUN_COMMAND_ALIASES = Object.freeze({
   conquista: FUN_COMMANDS.ACHIEVEMENTS,
   achievements: FUN_COMMANDS.ACHIEVEMENTS,
   badges: FUN_COMMANDS.ACHIEVEMENTS,
+  rankconquistas: FUN_COMMANDS.RANK_ACHIEVEMENTS,
+  rankbadges: FUN_COMMANDS.RANK_ACHIEVEMENTS,
+  topconquistas: FUN_COMMANDS.RANK_ACHIEVEMENTS,
+  topbadges: FUN_COMMANDS.RANK_ACHIEVEMENTS,
+  rankachievements: FUN_COMMANDS.RANK_ACHIEVEMENTS,
   armamento: FUN_COMMANDS.WEAPONS,
   assaltar: FUN_COMMANDS.ASSAULT,
   assalto: FUN_COMMANDS.ASSAULT,
@@ -1443,75 +1449,8 @@ export const DEFAULT_FUN_CONFIG = Object.freeze({
   },
 });
 
-/**
- * Catálogo de conquistas (metas recalibradas à economia real).
- * @type {Readonly<Record<string, { id: string, name: string, description: string, icon: string }>>}
- */
-export const ACHIEVEMENTS = Object.freeze({
-  coins_2k: {
-    id: 'coins_2k',
-    name: 'Bolso gordo',
-    description: 'Ter 2.000 coins no saldo',
-    icon: '💰',
-  },
-  first_share: {
-    id: 'first_share',
-    name: 'O Investidor',
-    description: 'Comprar a primeira ação na bolsa',
-    icon: '📈',
-  },
-  crash_unlucky_5: {
-    id: 'crash_unlucky_5',
-    name: 'Viciado em Crash',
-    description: 'Perder 5 vezes seguidas no Crash',
-    icon: '🚀',
-  },
-  longshot_win: {
-    id: 'longshot_win',
-    name: 'A Sorte do Azarado',
-    description: 'Vencer no Crash com multiplicador ≥ 5×',
-    icon: '🎰',
-  },
-  cancel_10: {
-    id: 'cancel_10',
-    name: 'O Coringa',
-    description: 'Cancelar 10 pessoas',
-    icon: '🤡',
-  },
-  divorce_3: {
-    id: 'divorce_3',
-    name: 'Coração de Pedra',
-    description: 'Divorciar 3 vezes',
-    icon: '💔',
-  },
-  marry_3: {
-    id: 'marry_3',
-    name: 'Casamenteiro',
-    description: 'Casar 3 vezes',
-    icon: '💍',
-  },
-  assault_win_15: {
-    id: 'assault_win_15',
-    name: 'O Assaltante',
-    description: '15 assaltos bem-sucedidos',
-    icon: '🔫',
-  },
-  assault_fail_10: {
-    id: 'assault_fail_10',
-    name: 'Presidiário',
-    description: 'Falhar 10 assaltos',
-    icon: '🚓',
-  },
-  first_property: {
-    id: 'first_property',
-    name: 'Patrãozinho',
-    description: 'Comprar o primeiro negócio',
-    icon: '🏪',
-  },
-  collect_500: {
-    id: 'collect_500',
-    name: 'Caixa cheia',
-    description: 'Coletar 500c de renda de negócios',
-    icon: '💵',
-  },
-});
+export {
+  ACHIEVEMENTS,
+  ACHIEVEMENT_RARITIES,
+  ACHIEVEMENT_CATEGORIES,
+} from './achievements/catalog.js';

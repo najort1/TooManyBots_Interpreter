@@ -148,11 +148,20 @@ export const COMMAND_CATALOG = Object.freeze([
   {
     id: FUN_COMMANDS.ACHIEVEMENTS,
     name: 'Conquistas (Badges)',
-    description: 'Lista as conquistas desbloqueadas pelo jogador no bot',
+    description: 'Resumo, categorias, progresso, segredos e detalhes das 75 conquistas do bot',
     category: 'perfil',
     defaultEnabled: true,
     isNsfw: false,
-    examples: ['/conquistas', '/achievements'],
+    examples: ['/conquistas', '/conquistas faltam', '/conquistas economia', '/conquistas rank'],
+  },
+  {
+    id: FUN_COMMANDS.RANK_ACHIEVEMENTS,
+    name: 'Ranking de Conquistas',
+    description: 'Exibe o placar de pontos, conquistas desbloqueadas e pioneirismos do grupo',
+    category: 'perfil',
+    defaultEnabled: true,
+    isNsfw: false,
+    examples: ['/rankconquistas', '/topconquistas', '/rankbadges'],
   },
   {
     id: FUN_COMMANDS.CADASTRAR,

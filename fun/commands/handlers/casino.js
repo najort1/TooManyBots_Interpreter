@@ -9,6 +9,7 @@ import { pickDealer } from '../../casino/rouletteDealer.js';
 import { choiceLabel } from '../../casino/rouletteParser.js';
 import { computeStats } from '../../casino/rouletteStats.js';
 import { buildResultMessage, buildHelpMessage } from '../../casino/rouletteMessages.js';
+import { announceAchievements, checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 function colorLabel(c) {
   if (c === 'red') return 'vermelho';
@@ -25,6 +26,8 @@ export async function handleRouletteCommand({
   userJid,
   scopeKey,
   casinoService,
+  achievementService = null,
+  getContactDisplayName,
   funConfig,
   reply,
   args,
@@ -110,6 +113,57 @@ export async function handleRouletteCommand({
 
   await reply(msg);
 
+  if (achievementService) {
+    try {
+      const unlocked = [];
+      unlocked.push(
+        ...(achievementService.check(
+          userJid,
+          scopeKey,
+          'roulette_spin',
+          {
+            win: Boolean(result.win),
+            ball: result.ball,
+            laPartage: Boolean(result.laPartage),
+            coins: result.coins,
+            recheckCoins: Boolean(result.win),
+          },
+          funConfig
+        ) || [])
+      );
+      if (Number(result.jackpotHit) > 0) {
+        unlocked.push(
+          ...(achievementService.check(
+            userJid,
+            scopeKey,
+            'jackpot_hit',
+            {
+              jackpotHit: result.jackpotHit,
+              coins:
+                result.coins != null
+                  ? Number(result.coins) + Number(result.jackpotHit)
+                  : undefined,
+              recheckCoins: true,
+            },
+            funConfig
+          ) || [])
+        );
+      }
+      if (unlocked.length) {
+        await announceAchievements({
+          achievementService,
+          unlocked,
+          userJid,
+          getContactDisplayName,
+          reply,
+          funConfig,
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
   return { handled: true, result };
 }
 
@@ -117,6 +171,8 @@ export async function handleSlotCommand({
   userJid,
   scopeKey,
   casinoService,
+  achievementService = null,
+  getContactDisplayName,
   funConfig,
   reply,
   args,
@@ -192,6 +248,54 @@ export async function handleSlotCommand({
       .filter(Boolean)
       .join('\n')
   );
+  if (achievementService) {
+    try {
+      const unlocked = [];
+      unlocked.push(
+        ...(achievementService.check(
+          userJid,
+          scopeKey,
+          'slot_spin',
+          {
+            mult: result.mult,
+            coins: result.coins,
+            recheckCoins: Boolean(result.win),
+          },
+          funConfig
+        ) || [])
+      );
+      if (Number(result.jackpotHit) > 0) {
+        unlocked.push(
+          ...(achievementService.check(
+            userJid,
+            scopeKey,
+            'jackpot_hit',
+            {
+              jackpotHit: result.jackpotHit,
+              coins:
+                result.coins != null
+                  ? Number(result.coins) + Number(result.jackpotHit)
+                  : undefined,
+              recheckCoins: true,
+            },
+            funConfig
+          ) || [])
+        );
+      }
+      if (unlocked.length) {
+        await announceAchievements({
+          achievementService,
+          unlocked,
+          userJid,
+          getContactDisplayName,
+          reply,
+          funConfig,
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
   return { handled: true, result };
 }
 
@@ -353,6 +457,7 @@ export async function handleCashoutCommand({
   flavorService,
   achievementService = null,
   newsService = null,
+  getContactDisplayName,
   groupMemoryService,
   profileService,
 }) {
@@ -390,19 +495,26 @@ export async function handleCashoutCommand({
         .join('\n')
     );
     try {
-      const unlocked =
-        achievementService?.check?.(userJid, scopeKey, 'crash_loss', {}, funConfig) || [];
       if ((result.stake || 0) >= 40) {
         newsService?.log?.(scopeKey, 'crash_loss', {
           userJid,
           payload: { amount: result.stake },
         });
       }
-      if (unlocked.length) {
-        await reply(unlocked.map((u) => `🏆 *${u.icon} ${u.name}*`).join('\n'));
-      }
     } catch {
       /* ignore */
+    }
+    if (achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'crash_loss',
+        ctx: { crashPoint: result.crashPoint ?? result.crashAt },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
     }
   } else {
     await reply(
@@ -418,17 +530,6 @@ export async function handleCashoutCommand({
         .join('\n')
     );
     try {
-      const unlocked =
-        achievementService?.check?.(
-          userJid,
-          scopeKey,
-          'crash_win',
-          { mult: Number(result.currentMult) || 0 },
-          funConfig
-        ) || [];
-      if (unlocked.length) {
-        await reply(unlocked.map((u) => `🏆 *${u.icon} ${u.name}*`).join('\n'));
-      }
       if ((result.payout || 0) > 0) {
         newsService?.log?.(scopeKey, 'casino_win', {
           userJid,
@@ -438,6 +539,22 @@ export async function handleCashoutCommand({
     } catch {
       /* ignore */
     }
+    if (achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'crash_win',
+        ctx: {
+          mult: result.mult ?? result.currentMult,
+          coins: result.coins,
+          recheckCoins: true,
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
   }
   return { handled: true, result };
 }
@@ -446,6 +563,8 @@ export async function handleBlackjackCommand({
   userJid,
   scopeKey,
   casinoService,
+  achievementService = null,
+  getContactDisplayName,
   funConfig,
   reply,
   args,
@@ -504,6 +623,26 @@ export async function handleBlackjackCommand({
         `Saldo: *${result.coins}*`,
       ].join('\n')
     );
+    if (achievementService) {
+      const isNaturalBj = result.result === 'blackjack';
+      const win = isNaturalBj || result.result === 'win';
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'bj_finish',
+        ctx: {
+          natural: isNaturalBj,
+          win,
+          playerTotal: Number(result.pTotal ?? result.playerTotal) || 0,
+          coins: result.coins,
+          recheckCoins: Boolean(win),
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -522,6 +661,8 @@ export async function handleHitCommand({
   userJid,
   scopeKey,
   casinoService,
+  achievementService = null,
+  getContactDisplayName,
   funConfig,
   reply,
 }) {
@@ -538,6 +679,24 @@ export async function handleHitCommand({
         `−${result.stake} coins · saldo *${result.coins}*`,
       ].join('\n')
     );
+    if (achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'bj_finish',
+        ctx: {
+          natural: false,
+          win: false,
+          playerTotal: Number(result.pTotal ?? result.playerTotal) || 0,
+          coins: result.coins,
+          recheckCoins: false,
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
   await reply(
@@ -555,6 +714,8 @@ export async function handleStandCommand({
   userJid,
   scopeKey,
   casinoService,
+  achievementService = null,
+  getContactDisplayName,
   funConfig,
   reply,
   flavorService,
@@ -604,6 +765,25 @@ export async function handleStandCommand({
       .filter(Boolean)
       .join('\n')
   );
+  if (achievementService) {
+    const win = result.result === 'win';
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'bj_finish',
+      ctx: {
+        natural: false,
+        win,
+        playerTotal: Number(result.pTotal ?? result.playerTotal) || 0,
+        coins: result.coins,
+        recheckCoins: Boolean(win),
+      },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, result };
 }
 
@@ -611,6 +791,7 @@ export async function handleTournamentCommand({
   userJid,
   scopeKey,
   casinoService,
+  achievementService = null,
   funConfig,
   getContactDisplayName,
   reply,
@@ -679,6 +860,19 @@ export async function handleTournamentCommand({
         .filter(Boolean)
         .join('\n')
     );
+    const champJid = result.winnerJid || result.championJid || t?.winnerJid;
+    if (achievementService && champJid) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid: champJid,
+        scopeKey,
+        event: 'tournament_win',
+        ctx: { recheckCoins: true },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -809,10 +1003,43 @@ function parseBingoArgs(args = []) {
   return { kind: 'join', fee, askedClassic, rest: tokens };
 }
 
+async function announceBingoWinners({
+  achievementService,
+  result,
+  scopeKey,
+  funConfig,
+  getContactDisplayName,
+  reply,
+}) {
+  if (!achievementService || !result || result.refund) return;
+  const winners = Array.isArray(result.winners) ? result.winners : [];
+  if (!winners.length) return;
+  const playersCount = Number(result.players?.length) || 0;
+  for (const w of winners) {
+    if (!w?.jid) continue;
+    await checkAndAnnounce({
+      achievementService,
+      userJid: w.jid,
+      scopeKey,
+      event: 'bingo_win',
+      ctx: {
+        full: Boolean(w.full),
+        playersCount,
+        coins: w.coins,
+        recheckCoins: true,
+      },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
+}
+
 export async function handleBingoCommand({
   userJid,
   scopeKey,
   casinoService,
+  achievementService = null,
   funConfig,
   getContactDisplayName,
   reply,
@@ -923,6 +1150,14 @@ export async function handleBingoCommand({
     }
 
     await reply(formatBingoResultMessage(result, getContactDisplayName));
+    await announceBingoWinners({
+      achievementService,
+      result,
+      scopeKey,
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
     return { handled: true, result };
   }
 
@@ -977,6 +1212,23 @@ export async function handleBingoCommand({
         `Saldo: *${result.coins}*`,
       ].join('\n')
     );
+    if (achievementService && (result.full || result.hasLine || Number(result.payout) > 0)) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'bingo_win',
+        ctx: {
+          full: Boolean(result.full),
+          playersCount: 1,
+          coins: result.coins,
+          recheckCoins: true,
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -1015,6 +1267,14 @@ export async function handleBingoCommand({
 
   if (result.finished) {
     await reply(formatBingoResultMessage(result, getContactDisplayName));
+    await announceBingoWinners({
+      achievementService,
+      result,
+      scopeKey,
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
     return { handled: true, result };
   }
 

@@ -70,15 +70,79 @@ function generateMathChallenge(random) {
   return { expression, answer: total };
 }
 
+export function checkPurgaAssaultWin({
+  achievementService,
+  attackerJid,
+  scopeKey,
+  stolen = 0,
+  targetIsTop1Coins = false,
+  scopeUsersCount = 0,
+  coins = undefined,
+  funConfig = {},
+  now = Date.now(),
+} = {}) {
+  if (!achievementService || !attackerJid || !scopeKey) return [];
+  const unlocked = [];
+  try {
+    unlocked.push(
+      ...(achievementService.check(
+        attackerJid,
+        scopeKey,
+        'purga_assault_win',
+        {},
+        funConfig,
+        now
+      ) || [])
+    );
+    const assaultCtx = {
+      wantedLevel: 0,
+      isNuclear: false,
+      mode: 'purga',
+      isNpc: false,
+      stolen: Number(stolen) || 0,
+      targetIsTop1Coins: Boolean(targetIsTop1Coins),
+      scopeUsersCount: Number(scopeUsersCount) || 0,
+      recheckCoins: true,
+    };
+    if (coins !== undefined && coins !== null) {
+      assaultCtx.coins = coins;
+    }
+    unlocked.push(
+      ...(achievementService.check(
+        attackerJid,
+        scopeKey,
+        'assault_win',
+        assaultCtx,
+        funConfig,
+        now
+      ) || [])
+    );
+  } catch {
+    // best-effort
+  }
+  return unlocked;
+}
+
 export function createChaosEventService({
   repository,
   eventRepository,
   getMarketService = null,
   random = Math.random,
   getNewsService = null,
+  achievementService = null,
+  getConfig = null,
 } = {}) {
   if (!repository) throw new Error('[fun/chaosEventService] repository required');
   if (!eventRepository) throw new Error('[fun/chaosEventService] eventRepository required');
+
+  function resolveEffectiveFunConfig(funConfig) {
+    if (funConfig && Object.keys(funConfig).length > 0) return funConfig;
+    try {
+      return typeof getConfig === 'function' ? (getConfig() || {}) : {};
+    } catch {
+      return {};
+    }
+  }
 
   /** @type {Map<string, { attackers: Map<string,number>, victims: Map<string,number>, startAt: number }>} */
   const leaderboards = new Map();
@@ -395,12 +459,44 @@ export function createChaosEventService({
    * Transferência atômica o bastante para pico de concorrência:
    * relê saldo live (ignora snapshot stale) e nunca lança exceção para cima.
    */
-  function executeAssaultTransfer(scopeKey, attackerJid, targetJid, desired, tCoinsSnapshot, now, maxDebt = 100) {
+  function captureTop1Snapshot(scopeKey, targetJid) {
+    let targetIsTop1Coins = false;
+    let scopeUsersCount = 0;
+    try {
+      const top = repository?.getCoinsLeaderboard?.(scopeKey, 1) || [];
+      const top1Jid = top[0]?.userJid || '';
+      targetIsTop1Coins = Boolean(top1Jid && top1Jid === targetJid);
+      scopeUsersCount = Number(repository?.countUsersInScope?.(scopeKey)) || 0;
+    } catch {
+      targetIsTop1Coins = false;
+      scopeUsersCount = 0;
+    }
+    return { targetIsTop1Coins, scopeUsersCount };
+  }
+
+  function executeAssaultTransfer(
+    scopeKey,
+    attackerJid,
+    targetJid,
+    desired,
+    tCoinsSnapshot,
+    now,
+    maxDebt = 100,
+    funConfig = null
+  ) {
     try {
       const debtCap = Math.max(0, Math.floor(Number(maxDebt) || 0));
       const want = Math.max(0, Math.floor(Number(desired) || 0));
+      const preTop1 = captureTop1Snapshot(scopeKey, targetJid);
       if (want <= 0) {
-        return { stolen: 0, stolenFromWallet: 0, stolenFromDebt: 0 };
+        return {
+          stolen: 0,
+          stolenFromWallet: 0,
+          stolenFromDebt: 0,
+          targetIsTop1Coins: preTop1.targetIsTop1Coins,
+          scopeUsersCount: preTop1.scopeUsersCount,
+          unlockedAchievements: [],
+        };
       }
 
       let tCoins = Number(tCoinsSnapshot);
@@ -448,9 +544,47 @@ export function createChaosEventService({
         markVictimRobbed(scopeKey, targetJid, now);
       }
 
-      return { stolen: totalStolen, stolenFromWallet: finalTaken, stolenFromDebt: finalDebt };
+      const attackerCoins = Number(repository.getUserStats(attackerJid, scopeKey)?.coins) || 0;
+
+      // Conquistas da Purga só contam quando há transferência efetiva (stolen > 0).
+      // Se achievementService não foi injetado neste serviço (testes legados),
+      // mantém unlockedAchievements = undefined para fallback externo.
+      let unlockedAchievements;
+      if (totalStolen <= 0) {
+        unlockedAchievements = [];
+      } else if (achievementService) {
+        unlockedAchievements = checkPurgaAssaultWin({
+          achievementService,
+          attackerJid,
+          scopeKey,
+          stolen: totalStolen,
+          targetIsTop1Coins: preTop1.targetIsTop1Coins,
+          scopeUsersCount: preTop1.scopeUsersCount,
+          coins: attackerCoins,
+          funConfig: resolveEffectiveFunConfig(funConfig),
+          now,
+        });
+      }
+
+      return {
+        stolen: totalStolen,
+        stolenFromWallet: finalTaken,
+        stolenFromDebt: finalDebt,
+        targetIsTop1Coins: preTop1.targetIsTop1Coins,
+        scopeUsersCount: preTop1.scopeUsersCount,
+        attackerCoins,
+        unlockedAchievements,
+      };
     } catch {
-      return { stolen: 0, stolenFromWallet: 0, stolenFromDebt: 0, error: true };
+      return {
+        stolen: 0,
+        stolenFromWallet: 0,
+        stolenFromDebt: 0,
+        targetIsTop1Coins: false,
+        scopeUsersCount: 0,
+        unlockedAchievements: [],
+        error: true,
+      };
     }
   }
 
@@ -547,6 +681,7 @@ export function createChaosEventService({
       }
 
       // Alvo já sob desafio: não sobrescreve (evita roubo silencioso do 1º atacante)
+      let expiredResolution = null;
       const scopeChallenges = challenges.get(String(scopeKey || ''));
       const existing = scopeChallenges?.get(t);
       if (existing) {
@@ -559,18 +694,29 @@ export function createChaosEventService({
           };
         }
         // hard-expirado e ainda na map: liquida antes de novo assalto
-        resolveChallenge({
+        expiredResolution = resolveChallenge({
           scopeKey,
           targetJid: t,
           answer: 'timeout',
           now: clock,
           eventTime: hard + 1,
+          funConfig,
         });
         // O resolve acima pode ter roubado a vítima (atacante antigo) e aplicado
         // escudo via markVictimRobbed. Re-checa antes de prosseguir — evita duplo
         // roubo na mesma vítima no mesmo instante.
         if (isVictimSilentAfterRob(String(scopeKey || ''), t, clock)) {
-          return { ok: false, reason: 'victim-silent-after-rob' };
+          return {
+            ok: false,
+            reason: 'victim-silent-after-rob',
+            ...(expiredResolution?.ok
+              ? {
+                  expiredResolution,
+                  expiredAttackerJid: expiredResolution.attackerJid,
+                  expiredUnlockedAchievements: expiredResolution.unlockedAchievements,
+                }
+              : {}),
+          };
         }
       }
 
@@ -620,6 +766,14 @@ export function createChaosEventService({
       // Cooldown após tentativa (sucesso, falha ou pending) — anti-flood no pico
       setAssaultCooldown(scopeKey, a, funConfig, clock);
 
+      const expiredMeta = expiredResolution?.ok
+        ? {
+            expiredResolution,
+            expiredAttackerJid: expiredResolution.attackerJid,
+            expiredUnlockedAchievements: expiredResolution.unlockedAchievements,
+          }
+        : {};
+
       if (!success) {
         return {
           ok: true, success: false, mode: 'crime_event',
@@ -627,19 +781,37 @@ export function createChaosEventService({
           stolen: 0, reason: 'failed',
           cooldownMs: o.assaultCooldownMs,
           coins: repository.getUserStats(a, scopeKey)?.coins || 0,
+          ...expiredMeta,
         };
       }
 
       if (!o.defenseEnabled) {
-        const transfer = executeAssaultTransfer(scopeKey, a, t, desired, tCoins, clock, o.maxDebt);
+        const transfer = executeAssaultTransfer(
+          scopeKey,
+          a,
+          t,
+          desired,
+          tCoins,
+          clock,
+          o.maxDebt,
+          funConfig
+        );
         return {
-          ok: true, success: true, mode: 'crime_event',
+          ok: !transfer.error,
+          ...(transfer.error ? { reason: 'transfer-error' } : {}),
+          success: !transfer.error, mode: 'crime_event',
           event: true, chance, weapon: wCol || null, fists: usedFists,
+          attackerJid: a, targetJid: t, scopeKey: String(scopeKey || ''),
           stolen: transfer.stolen, stolenFromWallet: transfer.stolenFromWallet,
           stolenFromDebt: transfer.stolenFromDebt, targetCoins: tCoins,
+          targetIsTop1Coins: transfer.targetIsTop1Coins,
+          scopeUsersCount: transfer.scopeUsersCount,
+          unlockedAchievements: transfer.unlockedAchievements,
+          error: transfer.error,
           targetAfter: Number(repository.getUserStats(t, scopeKey)?.coins) || 0,
           coins: repository.getUserStats(a, scopeKey)?.coins || 0,
           cooldownMs: o.assaultCooldownMs,
+          ...expiredMeta,
         };
       }
 
@@ -654,6 +826,7 @@ export function createChaosEventService({
         amount: desired,
         tCoins,
         maxDebt: o.maxDebt,
+        funConfig,
         expression: challenge.expression,
         answer: challenge.answer,
         expiresAt,
@@ -683,6 +856,7 @@ export function createChaosEventService({
           defenseTimeoutMs: o.defenseTimeoutMs,
         },
         coins: repository.getUserStats(a, scopeKey)?.coins || 0,
+        ...expiredMeta,
       };
     } catch (err) {
       return {
@@ -725,6 +899,7 @@ export function createChaosEventService({
     answer,
     now = Date.now(),
     eventTime = null,
+    funConfig = null,
   }) {
     try {
       const t = String(targetJid || '');
@@ -745,47 +920,67 @@ export function createChaosEventService({
       if (scopeChallenges.size === 0) challenges.delete(s);
 
       const debtCap = Number.isFinite(Number(c.maxDebt)) ? Number(c.maxDebt) : 100;
+      const cfg = funConfig || c.funConfig || null;
       const timedOut = fairTime > Number(c.expiresAt);
 
       if (timedOut) {
-        const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap);
+        const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap, cfg);
         return {
           ok: true, defended: false, timedOut: true,
-          attackerJid: c.attackerJid, expression: c.expression, correctAnswer: c.answer,
+          attackerJid: c.attackerJid, targetJid: t, scopeKey: s,
+          expression: c.expression, correctAnswer: c.answer,
           stolen: transfer.stolen,
           stolenFromWallet: transfer.stolenFromWallet,
           stolenFromDebt: transfer.stolenFromDebt,
+          targetIsTop1Coins: transfer.targetIsTop1Coins,
+          scopeUsersCount: transfer.scopeUsersCount,
+          attackerCoins: transfer.attackerCoins,
+          unlockedAchievements: transfer.unlockedAchievements,
+          error: transfer.error,
         };
       }
 
       const parsed = Math.floor(Number(answer));
       if (!Number.isFinite(parsed)) {
-        const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap);
+        const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap, cfg);
         return {
           ok: true, defended: false, invalid: true,
-          attackerJid: c.attackerJid, expression: c.expression, correctAnswer: c.answer,
+          attackerJid: c.attackerJid, targetJid: t, scopeKey: s,
+          expression: c.expression, correctAnswer: c.answer,
           stolen: transfer.stolen,
           stolenFromWallet: transfer.stolenFromWallet,
           stolenFromDebt: transfer.stolenFromDebt,
+          targetIsTop1Coins: transfer.targetIsTop1Coins,
+          scopeUsersCount: transfer.scopeUsersCount,
+          attackerCoins: transfer.attackerCoins,
+          unlockedAchievements: transfer.unlockedAchievements,
+          error: transfer.error,
         };
       }
 
       if (parsed === c.answer) {
         return {
           ok: true, defended: true,
-          attackerJid: c.attackerJid, expression: c.expression, correctAnswer: c.answer,
+          attackerJid: c.attackerJid, targetJid: t, scopeKey: s,
+          expression: c.expression, correctAnswer: c.answer,
           stolen: 0,
         };
       }
 
-      const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap);
+      const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap, cfg);
       return {
         ok: true, defended: false,
-        attackerJid: c.attackerJid, expression: c.expression, correctAnswer: c.answer,
+        attackerJid: c.attackerJid, targetJid: t, scopeKey: s,
+        expression: c.expression, correctAnswer: c.answer,
         givenAnswer: parsed,
         stolen: transfer.stolen,
         stolenFromWallet: transfer.stolenFromWallet,
         stolenFromDebt: transfer.stolenFromDebt,
+        targetIsTop1Coins: transfer.targetIsTop1Coins,
+        scopeUsersCount: transfer.scopeUsersCount,
+        attackerCoins: transfer.attackerCoins,
+        unlockedAchievements: transfer.unlockedAchievements,
+        error: transfer.error,
       };
     } catch (err) {
       return { ok: false, reason: 'internal-error', message: err?.message || 'resolve-error' };
@@ -796,7 +991,7 @@ export function createChaosEventService({
    * Liquida desafios cujo hardExpiresAt (wall + grace Baileys) já passou.
    * Não usa expiresAt fair — senão roubaria antes da msg atrasada chegar.
    */
-  function processExpiredChallenges(scopeKey, now = Date.now()) {
+  function processExpiredChallenges(scopeKey, now = Date.now(), funConfig = null) {
     try {
       const scopeChallenges = challenges.get(String(scopeKey || ''));
       if (!scopeChallenges) return [];
@@ -811,12 +1006,21 @@ export function createChaosEventService({
           scopeChallenges.delete(targetJid);
           const debtCap = Number.isFinite(Number(c.maxDebt)) ? Number(c.maxDebt) : 100;
           const transfer = executeAssaultTransfer(
-            String(scopeKey), c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap
+            String(scopeKey), c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap, funConfig || c.funConfig || null
           );
           results.push({
-            targetJid: t, attackerJid: c.attackerJid,
-            expression: c.expression, correctAnswer: c.answer,
-            stolen: transfer.stolen, timedOut: true,
+            targetJid: t,
+            attackerJid: c.attackerJid,
+            scopeKey: String(scopeKey || ''),
+            expression: c.expression,
+            correctAnswer: c.answer,
+            stolen: transfer.stolen,
+            targetIsTop1Coins: transfer.targetIsTop1Coins,
+            scopeUsersCount: transfer.scopeUsersCount,
+            attackerCoins: transfer.attackerCoins,
+            unlockedAchievements: transfer.unlockedAchievements,
+            error: transfer.error,
+            timedOut: true,
           });
         }
       }
@@ -965,7 +1169,7 @@ export function createChaosEventService({
    * @param {number} [now] — preferir msgTimeMs do Baileys (hora em que o user enviou).
    *   Atraso de entrega no wall-clock NÃO deve invalidar defesa no prazo.
    */
-  function checkMessageForChallenge(scopeKey, senderJid, text, now = Date.now()) {
+  function checkMessageForChallenge(scopeKey, senderJid, text, now = Date.now(), funConfig = null) {
     try {
       const t = String(senderJid || '');
       const s = String(scopeKey || '');
@@ -989,6 +1193,7 @@ export function createChaosEventService({
           answer: 'timeout',
           now: fairTime,
           eventTime: fairTime,
+          funConfig,
         });
         return { matched: true, result };
       }
@@ -1005,6 +1210,7 @@ export function createChaosEventService({
           answer: parsed,
           now: fairTime,
           eventTime: fairTime,
+          funConfig,
         });
         return { matched: true, result };
       }
@@ -1017,6 +1223,7 @@ export function createChaosEventService({
           answer: 'timeout',
           now: fairTime,
           eventTime: fairTime,
+          funConfig,
         });
         return { matched: true, result };
       }

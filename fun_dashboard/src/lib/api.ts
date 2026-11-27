@@ -17,6 +17,7 @@ import type {
   FunGroup,
   GroupSettings,
   CommandCatalogResponse,
+  LeaderboardKind,
   Overview,
   RankEntry,
   HouseView,
@@ -120,8 +121,8 @@ export const funApi = {
     return request<Overview>(`/api/fun/overview${q}`);
   },
 
-  leaderboard: (scope: string, kind: "xp" | "coins" | "messages" = "xp", limit = 15) =>
-    request<{ scope: string; kind: string; entries: RankEntry[]; total: number }>(
+  leaderboard: (scope: string, kind: LeaderboardKind = "xp", limit = 15) =>
+    request<{ scope: string; kind: LeaderboardKind | string; entries: RankEntry[]; total: number }>(
       `/api/fun/leaderboard?scope=${encodeURIComponent(scope)}&kind=${kind}&limit=${limit}`
     ),
 

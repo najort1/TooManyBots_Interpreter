@@ -241,6 +241,7 @@ export function createDailyChallengeService(deps = {}) {
   const identityMap = deps.identityMap || null;
   const logger = deps.getLogger?.() || null;
   const random = deps.random || Math.random;
+  const achievementService = deps.achievementService || null;
 
   const log = (...args) => {
     try {
@@ -1843,7 +1844,8 @@ export function createDailyChallengeService(deps = {}) {
     }
 
     /* acertou — apenas primeiro ganha */
-    const solveTimeSec = Math.max(0, Math.round((ts - challenge.launchedAt) / 1000));
+    const solveTimeMs = Math.max(0, ts - challenge.launchedAt);
+    const solveTimeSec = Math.max(0, Math.round(solveTimeMs / 1000));
     const rewardType = pickRewardType();
     const mult = computeSpeedMultiplier(solveTimeSec, c.dailyChallengeSpeedBonus);
     const reward = applyReward(userJid, scopeKey, rewardType, mult);
@@ -1862,6 +1864,15 @@ export function createDailyChallengeService(deps = {}) {
       await revealPokemonImage(challenge, sendImage, sharp);
     }
 
+    const unlockedAchievements = _fireAchievementHooks({
+      userJid,
+      scopeKey,
+      solveTimeMs,
+      solveTimeSec,
+      funConfig: c,
+      now: ts,
+    });
+
     return {
       ok: true,
       message:
@@ -1869,6 +1880,7 @@ export function createDailyChallengeService(deps = {}) {
           `Voce acertou o desafio em ${formatSolveTime(solveTimeSec)}!\n` +
           `${REWARD_EMOJI[reward.type] || '🎁'} Recompensa: ${reward.label}\n\n` +
           `📊 Voce foi o mais rapido do dia!`,
+      unlockedAchievements,
     };
   }
 
@@ -2165,8 +2177,31 @@ export function createDailyChallengeService(deps = {}) {
     };
   }
 
-  /* ---------- hook de conquistas (vazio por enquanto) ---------- */
-  function _fireAchievementHooks() { /* futuro: achievementService.unlock(...) */ }
+  /* ---------- hook de conquistas ---------- */
+  function _fireAchievementHooks({
+    userJid,
+    scopeKey,
+    solveTimeMs = null,
+    solveTimeSec = null,
+    funConfig = {},
+    now = Date.now(),
+  } = {}) {
+    if (!achievementService || !userJid || !scopeKey) return [];
+    try {
+      return (
+        achievementService.check(
+          userJid,
+          scopeKey,
+          'challenge_win',
+          { solveTimeMs, solveTimeSec },
+          funConfig,
+          now
+        ) || []
+      );
+    } catch {
+      return [];
+    }
+  }
 
   return {
     tryLaunchToday,

@@ -354,6 +354,33 @@ function drawBadge(ctx, cx, cy, color, ring) {
   ctx.stroke();
 }
 
+function drawTrophy(ctx, cx, cy, color, accent) {
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.strokeStyle = accent || color;
+  ctx.lineWidth = 2.2;
+  // Taça principal
+  ctx.beginPath();
+  ctx.moveTo(cx - 10, cy - 11);
+  ctx.lineTo(cx + 10, cy - 11);
+  ctx.lineTo(cx + 7, cy + 2);
+  ctx.quadraticCurveTo(cx, cy + 7, cx, cy + 7);
+  ctx.quadraticCurveTo(cx, cy + 7, cx - 7, cy + 2);
+  ctx.closePath();
+  ctx.fill();
+  // Alças laterais
+  ctx.beginPath();
+  ctx.arc(cx - 10, cy - 5, 4.5, Math.PI * 0.5, Math.PI * 1.5);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx + 10, cy - 5, 4.5, -Math.PI * 0.5, Math.PI * 0.5);
+  ctx.stroke();
+  // Haste e base
+  ctx.fillRect(cx - 2.2, cy + 5, 4.4, 6);
+  fillRoundRect(ctx, cx - 8, cy + 10, 16, 4, 2, accent || color);
+  ctx.restore();
+}
+
 /** Confete / neve / bandeirinhas / sparkles */
 function drawFestiveDecor(ctx, width, height, festive) {
   if (!festive?.decor) return;
@@ -471,6 +498,10 @@ function drawCommandGlyph(ctx, symbol, x, y, theme) {
   }
   if (symbol === 'badge') {
     drawBadge(ctx, x, y, a, a2);
+    return;
+  }
+  if (symbol === 'trophy') {
+    drawTrophy(ctx, x, y, a, a2);
   }
 }
 
@@ -575,6 +606,10 @@ export function renderLeaderboardPng({
   else if (commandId === 'casino') {
     ctx.fillText('JOGOS', padX + contentW, yCol);
     ctx.fillText('LUCRO', padX + contentW - 110, yCol);
+  } else if (commandId === 'achievements') {
+    ctx.fillText('PONTOS', padX + contentW, yCol);
+    ctx.fillText('CONQUISTAS', padX + contentW - 115, yCol);
+    ctx.fillText('PIONEIRO', padX + contentW - 220, yCol);
   } else {
     ctx.fillText('XP', padX + contentW, yCol);
     ctx.fillText('NÍVEL', padX + contentW - 110, yCol);
@@ -634,6 +669,17 @@ export function renderLeaderboardPng({
         ctx.fillText(`${sign}${fmtNum(profit)}`, padX + contentW - 110, midY);
         ctx.fillStyle = t.muted;
         ctx.fillText(`${fmtNum(entry.games)} jogos`, padX + contentW, midY);
+      } else if (commandId === 'achievements') {
+        const pioneers = Math.max(0, Math.floor(Number(entry.pioneerCount) || 0));
+        const unlockedCount = Math.max(0, Math.floor(Number(entry.unlockedCount) || 0));
+        const totalCatalog = Math.max(1, Math.floor(Number(entry.totalCatalog) || 75));
+        const points = Math.max(0, Math.floor(Number(entry.points) || 0));
+        ctx.fillStyle = pioneers > 0 ? (t.medal1 || t.accent) : t.muted;
+        ctx.fillText(pioneers > 0 ? `👑 ${pioneers}` : '—', padX + contentW - 220, midY);
+        ctx.fillStyle = t.muted;
+        ctx.fillText(`${unlockedCount}/${totalCatalog}`, padX + contentW - 115, midY);
+        ctx.fillStyle = t.accent;
+        ctx.fillText(`${fmtNum(points)} pts`, padX + contentW, midY);
       } else {
         ctx.fillStyle = t.muted;
         ctx.fillText(`Nv ${entry.level ?? '—'}`, padX + contentW - 110, midY);
@@ -715,6 +761,18 @@ function drawBadgeIcon(ctx, kind, cx, cy, color) {
     ctx.lineTo(cx - 5, cy);
     ctx.closePath();
     ctx.fill();
+  } else if (kind === 'trophy') {
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(cx - 6, cy - 7);
+    ctx.lineTo(cx + 6, cy - 7);
+    ctx.lineTo(cx + 4, cy + 2);
+    ctx.quadraticCurveTo(cx, cy + 5, cx, cy + 5);
+    ctx.quadraticCurveTo(cx, cy + 5, cx - 4, cy + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillRect(cx - 1.5, cy + 4, 3, 4);
+    ctx.fillRect(cx - 5, cy + 7, 10, 2.5);
   }
   ctx.restore();
 }
@@ -997,6 +1055,8 @@ export function renderProfileCardPng({
   favoriteCard = null,
   /** @type {{ wantedLevel?: number, heat?: number, immune?: boolean }|null} */
   police = null,
+  /** @type {{ unlockedCount?: number, totalCatalog?: number, totalCount?: number, totalPoints?: number, points?: number, pioneerCount?: number }|null} */
+  achievementSummary = null,
   nowMs = Date.now(),
 } = {}) {
   const t = resolveCardTheme('profile', nowMs);
@@ -1092,6 +1152,25 @@ export function renderProfileCardPng({
       sub: `Cassino · ${fmtNum(casino.games)} jogos`,
       label: `${sign}${fmtNum(profit)} coins`,
       color: profit >= 0 ? t.success : t.danger,
+    });
+  }
+  if (achievementSummary && typeof achievementSummary === 'object') {
+    const unlocked = Math.max(0, Math.floor(Number(achievementSummary.unlockedCount) || 0));
+    const totalCat = Math.max(
+      1,
+      Math.floor(Number(achievementSummary.totalCatalog ?? achievementSummary.totalCount) || 75)
+    );
+    const pts = Math.max(
+      0,
+      Math.floor(Number(achievementSummary.totalPoints ?? achievementSummary.points) || 0)
+    );
+    const pioneers = Math.max(0, Math.floor(Number(achievementSummary.pioneerCount) || 0));
+    const pioneerBit = pioneers > 0 ? ` · 👑 ${pioneers}` : '';
+    chips.push({
+      icon: 'trophy',
+      sub: `Conquistas · ${unlocked}/${totalCat}`,
+      label: `${fmtNum(pts)} pts${pioneerBit}`,
+      color: t.medal1 || t.accent,
     });
   }
   // Wanted / Heat — chip compacto na ficha

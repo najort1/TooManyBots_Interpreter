@@ -9,14 +9,15 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsPanel, type TabItem } from "@/components/ui/tabs";
 import { useApiQuery } from "@/hooks/useApiQuery";
 import { funApi } from "@/lib/api";
-import type { RankEntry } from "@/lib/types";
+import type { LeaderboardKind, RankEntry } from "@/lib/types";
 
-type Kind = "xp" | "coins" | "messages";
+type Kind = LeaderboardKind;
 
 const KIND_TABS: TabItem[] = [
   { id: "xp", label: "XP" },
   { id: "coins", label: "Coins" },
   { id: "messages", label: "Msgs" },
+  { id: "achievements", label: "Conquistas" },
 ];
 
 function RankingBody() {

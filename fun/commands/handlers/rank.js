@@ -1,11 +1,13 @@
 import { formatLeaderboard } from '../../formatters/rankCard.js';
 import { renderLeaderboardPng } from '../../formatters/rankCardImage.js';
 import { displayNameOnly } from '../../utils/userLabel.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 export async function handleRankCommand({
   userJid,
   scopeKey,
   rankService,
+  achievementService = null,
   funConfig,
   getContactDisplayName,
   reply,
@@ -28,6 +30,32 @@ export async function handleRankCommand({
     limit,
   });
 
+  const maybeAnnounceRankAchievement = async () => {
+    const level = Number(position?.stats?.level) || 1;
+    if (
+      achievementService &&
+      position?.rank === 1 &&
+      Number(position?.total) >= 5 &&
+      level >= 5
+    ) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'rank_check',
+        ctx: {
+          kind: 'xp',
+          rank: position.rank,
+          level,
+          totalUsers: position.total,
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
+  };
+
   if (funConfig.rankCardImage !== false && typeof replyImage === 'function' && enriched.length > 0) {
     try {
       const png = renderLeaderboardPng({
@@ -38,6 +66,7 @@ export async function handleRankCommand({
         yourTotal: position.total,
       });
       await replyImage(png, `🏆 Top ${limit} XP`);
+      await maybeAnnounceRankAchievement();
       return { handled: true, image: true };
     } catch {
       // fallback texto
@@ -45,5 +74,6 @@ export async function handleRankCommand({
   }
 
   await reply(text);
+  await maybeAnnounceRankAchievement();
   return { handled: true };
 }

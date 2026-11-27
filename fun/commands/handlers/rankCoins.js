@@ -1,10 +1,12 @@
 import { nameOf, displayNameOnly } from '../../utils/userLabel.js';
 import { renderLeaderboardPng } from '../../formatters/rankCardImage.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 export async function handleRankCoinsCommand({
   userJid,
   scopeKey,
   rankService,
+  achievementService = null,
   funConfig,
   getContactDisplayName,
   reply,
@@ -37,6 +39,32 @@ export async function handleRankCoinsCommand({
     );
   }
 
+  const maybeAnnounceCoinsAchievement = async () => {
+    const coins = Number(position?.stats?.coins) || 0;
+    if (
+      achievementService &&
+      position?.rank === 1 &&
+      Number(position?.total) >= 5 &&
+      coins >= 1000
+    ) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'rank_check',
+        ctx: {
+          kind: 'coins',
+          rank: position.rank,
+          coins,
+          totalUsers: position.total,
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
+  };
+
   if (funConfig.rankCardImage !== false && typeof replyImage === 'function' && entries.length > 0) {
     try {
       const enriched = entries.map((e) => ({
@@ -52,6 +80,7 @@ export async function handleRankCoinsCommand({
         yourExtra: position.stats ? `${position.stats.coins || 0}C` : '',
       });
       await replyImage(png, `🪙 Top ${limit} coins`);
+      await maybeAnnounceCoinsAchievement();
       return { handled: true, image: true };
     } catch {
       // fallback texto
@@ -59,5 +88,6 @@ export async function handleRankCoinsCommand({
   }
 
   await reply(lines.join('\n'));
+  await maybeAnnounceCoinsAchievement();
   return { handled: true };
 }

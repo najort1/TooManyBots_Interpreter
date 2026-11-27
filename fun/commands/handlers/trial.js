@@ -3,11 +3,13 @@ import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf } from '../../utils/userLabel.js';
 import { fmt } from '../../messages/index.js';
 import { DEFAULT_TRIAL_BAIL } from '../../services/trialService.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 export async function handleTrialCommand({
   userJid,
   scopeKey,
   trialService,
+  achievementService = null,
   getContactDisplayName,
   listContacts,
   reply,
@@ -75,7 +77,11 @@ export async function handleTrialCommand({
       return { handled: true };
     }
     const resolved = trialService.resolveTrial(active.id);
-    return announceVerdict(resolved, active, getContactDisplayName, reply);
+    return announceVerdict(resolved, active, getContactDisplayName, reply, {
+      scopeKey,
+      achievementService,
+      funConfig,
+    });
   }
 
   // 3. /tribunal @alvo [motivo da queixa]
@@ -226,7 +232,13 @@ export async function handleVoteCommand({
   return { handled: true, result: voteRes };
 }
 
-async function announceVerdict(resolved, active, getContactDisplayName, reply) {
+async function announceVerdict(
+  resolved,
+  active,
+  getContactDisplayName,
+  reply,
+  { scopeKey = '', achievementService = null, funConfig = {} } = {}
+) {
   const accuserName = nameOf(getContactDisplayName, active.accuserJid);
   const defendantName = nameOf(getContactDisplayName, active.defendantJid);
 
@@ -267,6 +279,36 @@ async function announceVerdict(resolved, active, getContactDisplayName, reply) {
         `A acusação foi julgada infundada. *${accuserName}* perdeu a caução judicial de 150 coins, transferida integralmente a *${defendantName}* como indenização por danos morais!`,
       ].join('\n')
     );
+  }
+  if (
+    achievementService &&
+    !resolved?.alreadyResolved &&
+    (resolved?.status === 'convicted' || resolved?.status === 'acquitted') &&
+    active?.accuserJid
+  ) {
+    const penaltyCoins =
+      resolved.status === 'acquitted'
+        ? Number(
+            resolved.penaltyCoins ||
+              resolved.compensationToDefendant ||
+              active.bailAmount ||
+              0
+          )
+        : Number(resolved.penaltyCoins || 0);
+    await checkAndAnnounce({
+      achievementService,
+      userJid: active.accuserJid,
+      scopeKey: scopeKey || active.scopeKey,
+      event: 'trial_resolved',
+      ctx: {
+        status: resolved.status,
+        penaltyCoins,
+        recheckCoins: resolved.status === 'convicted',
+      },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
   }
   return { handled: true, result: resolved };
 }

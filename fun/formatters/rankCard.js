@@ -204,6 +204,8 @@ export function formatXpProfile({
   favoriteCard = null,
   /** @type {{ wantedLevel?: number, wantedPoints?: number, heat?: number, suspicion?: number, immune?: boolean, immunityUsesLeft?: number, immunityExpiresAt?: number }|null} */
   police = null,
+  /** @type {{ unlockedCount?: number, totalCatalog?: number, totalCount?: number, totalPoints?: number, points?: number, pioneerCount?: number }|null} */
+  achievementSummary = null,
 }) {
   const xp = Number(stats?.xp) || 0;
   const progress = progressInLevel(xp);
@@ -255,6 +257,31 @@ export function formatXpProfile({
       : null,
     stats?.lastXpAt
       ? `• Último XP: ${formatRelative(stats.lastXpAt)}`
+      : null,
+    achievementSummary && typeof achievementSummary === 'object'
+      ? (() => {
+          const unlocked = Math.max(
+            0,
+            Math.floor(Number(achievementSummary.unlockedCount) || 0)
+          );
+          const totalCat = Math.max(
+            1,
+            Math.floor(
+              Number(achievementSummary.totalCatalog ?? achievementSummary.totalCount) || 75
+            )
+          );
+          const pts = Math.max(
+            0,
+            Math.floor(
+              Number(achievementSummary.totalPoints ?? achievementSummary.points) || 0
+            )
+          );
+          const pioneers = Math.max(
+            0,
+            Math.floor(Number(achievementSummary.pioneerCount) || 0)
+          );
+          return `🏆 Conquistas: *${unlocked}/${totalCat}* (*${pts} pts* · 👑 *${pioneers}*)`;
+        })()
       : null,
   ].filter((l) => l != null);
 

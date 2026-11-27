@@ -8,6 +8,18 @@ export type FunGroup = {
   settings: Record<string, unknown> | null;
 };
 
+export type LeaderboardKind = "xp" | "coins" | "messages" | "achievements";
+
+export type AchievementLeaderboardEntry = {
+  rank: number;
+  userJid: string;
+  displayName?: string;
+  points: number;
+  unlockedCount: number;
+  pioneerCount: number;
+  legendaryCount: number;
+};
+
 export type RankEntry = {
   rank: number;
   userJid: string;
@@ -21,6 +33,10 @@ export type RankEntry = {
   lost?: number;
   games?: number;
   profit?: number;
+  points?: number;
+  unlockedCount?: number;
+  pioneerCount?: number;
+  legendaryCount?: number;
 };
 
 export type Overview = {

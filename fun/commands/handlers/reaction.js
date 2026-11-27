@@ -6,6 +6,7 @@ import {
   getReactionKind,
   normalizeReactionAction,
 } from '../../services/reactionMediaService.js';
+import { announceAchievements, checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 const ACTION_LABELS = Object.freeze({
   kiss: 'beijou',
@@ -91,6 +92,7 @@ export async function handleReactionCommand({
   bondService,
   socialHooks,
   statsRepository,
+  achievementService = null,
 }) {
   const action = normalizeReactionAction(parseCommandHead(text, funConfig?.prefix || '/'));
   const kind = getReactionKind(action);
@@ -140,6 +142,7 @@ export async function handleReactionCommand({
 
   let isCounterSlap = false;
   let procResult = null;
+  let bondRes = null;
   const actorName = nameOf(getContactDisplayName, userJid);
   const targetName = targetJid && isCanonicalUserJid(targetJid) ? nameOf(getContactDisplayName, targetJid) : '';
 
@@ -162,13 +165,13 @@ export async function handleReactionCommand({
 
     // 3. Registra ação no motor de vínculos se não foi esquivado/bloqueado
     if (!procResult?.blocked) {
-      bondService.recordAction?.({
+      bondRes = bondService.recordAction?.({
         scopeKey,
         actorJid: userJid,
         targetJid,
         action,
         now: Date.now(),
-      });
+      }) || null;
     }
 
     // 4. Integração com socialHooks para bridgeService, panelinhas e missões mistas
@@ -226,6 +229,80 @@ export async function handleReactionCommand({
     await replyImageUrl(media.url, caption, media.mimeType || '');
   } else {
     await reply(`${caption}\n${media.url}`);
+  }
+
+  if (achievementService && funConfig?.achievementsEnabled !== false) {
+    const archetypeKey = bondRes?.archetype?.key || bondRes?.bond?.archetype || '';
+    const hasTrackedArchetype =
+      archetypeKey === 'soulmates' || archetypeKey === 'archnemesis';
+
+    const actorUnlocked = [];
+    try {
+      if (isCounterSlap && !procResult?.blocked) {
+        actorUnlocked.push(
+          ...(achievementService.check(
+            userJid,
+            scopeKey,
+            'reaction_counter_slap',
+            { isCounterSlap: true },
+            funConfig
+          ) || [])
+        );
+      }
+      if (procResult?.procType === 'critical_reaction') {
+        actorUnlocked.push(
+          ...(achievementService.check(
+            userJid,
+            scopeKey,
+            'reaction_critical',
+            { procType: 'critical_reaction' },
+            funConfig
+          ) || [])
+        );
+      }
+      if (hasTrackedArchetype) {
+        actorUnlocked.push(
+          ...(achievementService.check(
+            userJid,
+            scopeKey,
+            'bond_archetype',
+            { archetypeKey },
+            funConfig
+          ) || [])
+        );
+      }
+    } catch {
+      /* best-effort */
+    }
+
+    if (actorUnlocked.length) {
+      await announceAchievements({
+        achievementService,
+        unlocked: actorUnlocked,
+        userJid,
+        getContactDisplayName,
+        reply,
+        funConfig,
+      });
+    }
+
+    if (
+      hasTrackedArchetype &&
+      targetJid &&
+      isCanonicalUserJid(targetJid) &&
+      targetJid !== userJid
+    ) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid: targetJid,
+        scopeKey,
+        event: 'bond_archetype',
+        ctx: { archetypeKey },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
   }
 
   return { handled: true, result: media };

@@ -812,6 +812,8 @@ export function buildFunSchemaSql() {
       scope_key        TEXT    NOT NULL,
       achievement_id   TEXT    NOT NULL,
       unlocked_at      INTEGER NOT NULL,
+      unlock_order     INTEGER NOT NULL DEFAULT 0,
+      is_pioneer       INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (user_jid, scope_key, achievement_id)
     );
 
@@ -1951,6 +1953,34 @@ export function ensureFunSchema(db) {
     }
   } catch {
     // ignore
+  }
+
+  // Migra colunas de pioneirismo e ordem de desbloqueio em conquistas (schema v38)
+  const achCols = db.prepare(`PRAGMA ${ANALYTICS_SCHEMA}.table_info(fun_achievements)`).all();
+  const achNames = new Set(achCols.map((c) => String(c.name || '')));
+  const execIgnoreDuplicateColumn = (sql) => {
+    try {
+      db.exec(sql);
+    } catch (err) {
+      if (!/duplicate column name/i.test(String(err?.message || ''))) {
+        throw err;
+      }
+    }
+  };
+  if (achNames.size && !achNames.has('unlock_order')) {
+    execIgnoreDuplicateColumn(
+      `ALTER TABLE ${ANALYTICS_SCHEMA}.fun_achievements ADD COLUMN unlock_order INTEGER NOT NULL DEFAULT 0`
+    );
+  }
+  if (achNames.size && !achNames.has('is_pioneer')) {
+    execIgnoreDuplicateColumn(
+      `ALTER TABLE ${ANALYTICS_SCHEMA}.fun_achievements ADD COLUMN is_pioneer INTEGER NOT NULL DEFAULT 0`
+    );
+  }
+  if (achNames.size) {
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS ${ANALYTICS_SCHEMA}.idx_fun_achievements_scope_id ON fun_achievements(scope_key, achievement_id, unlock_order)`
+    );
   }
 
   const upsertMeta = db.prepare(`

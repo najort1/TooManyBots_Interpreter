@@ -19,6 +19,11 @@ import {
   normalizeJid,
   resolveJid,
 } from '../services/personaTriggerDetector.js';
+import {
+  announceAchievements,
+  checkAndAnnounce,
+} from '../commands/helpers/announceAchievements.js';
+import { checkPurgaAssaultWin } from '../services/chaosEventService.js';
 
 const reportDebug = (hypothesisId, location, msg, data = {}) => { void Promise.resolve().then(() => fetch(process.env.DEBUG_SERVER_URL || 'http://127.0.0.1:7777/event', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: process.env.DEBUG_SESSION_ID || 'persona-runtime-signals', runId: 'pre-fix', hypothesisId, location, msg: `[DEBUG] ${msg}`, data, ts: Date.now() }) })).catch(() => {}); };
 const jidDomain = (jid) => String(jid || '').includes('@') ? `@${String(jid).split('@').pop()}` : '';
@@ -994,7 +999,8 @@ export async function handleFunIncomingMessage(deps, ctx) {
         scope.scopeKey,
         userJid,
         challengeText,
-        msgTimeMs || Date.now()
+        msgTimeMs || Date.now(),
+        funConfig
       );
       if (challengeResult?.matched) {
         const r = challengeResult.result;
@@ -1003,6 +1009,20 @@ export async function handleFunIncomingMessage(deps, ctx) {
         }
         if (r?.defended) {
           await reply('🧮 *Conta certa!* Você se defendeu e o assalto foi bloqueado.');
+          if (achievementService) {
+            await runWithUserLabels(userFmt, () =>
+              checkAndAnnounce({
+                achievementService,
+                userJid,
+                scopeKey: scope.scopeKey,
+                event: 'purga_defend',
+                ctx: { defended: true },
+                funConfig,
+                getContactDisplayName,
+                reply,
+              })
+            );
+          }
         } else if (r?.timedOut) {
           await reply(
             `⏰ *Tempo esgotou!* Perdeu *${r.stolen ?? 0}* coins.` +
@@ -1013,6 +1033,41 @@ export async function handleFunIncomingMessage(deps, ctx) {
             `❌ *Conta errada.* Perdeu *${r.stolen ?? 0}* coins.` +
             (r.expression != null ? ` (A conta era: ${r.expression} = ${r.correctAnswer})` : '')
           );
+        }
+        if (
+          achievementService &&
+          r?.ok !== false &&
+          r?.defended === false &&
+          r?.attackerJid
+        ) {
+          const unlocked = Array.isArray(r.unlockedAchievements)
+            ? r.unlockedAchievements
+            : r.unlockedAchievements === undefined &&
+                !r?.error &&
+                Number(r.stolen) > 0
+              ? checkPurgaAssaultWin({
+                  achievementService,
+                  attackerJid: r.attackerJid,
+                  scopeKey: r.scopeKey || scope.scopeKey,
+                  stolen: r.stolen ?? 0,
+                  targetIsTop1Coins: Boolean(r.targetIsTop1Coins),
+                  scopeUsersCount: Number(r.scopeUsersCount) || 0,
+                  coins: r.attackerCoins,
+                  funConfig,
+                })
+              : [];
+          if (unlocked.length) {
+            await runWithUserLabels(userFmt, () =>
+              announceAchievements({
+                achievementService,
+                unlocked,
+                userJid: r.attackerJid,
+                getContactDisplayName,
+                reply,
+                funConfig,
+              })
+            );
+          }
         }
         return { handled: true, skipFlows: true, reason: 'challenge-answered' };
       }
@@ -1275,6 +1330,78 @@ export async function handleFunIncomingMessage(deps, ctx) {
         }
         await reply(text);
       });
+    }
+
+    const msgCountIncremented =
+      award?.reason !== 'xp-morto' &&
+      award?.xpBlocked !== true &&
+      award?.blocked !== true &&
+      !award?.xpBlockedUntil;
+    const hitMsg1000 = msgCountIncremented && award?.messageCount === 1000;
+
+    if (
+      achievementService &&
+      funConfig?.achievementsEnabled !== false &&
+      (award?.leveledUp === true || hitMsg1000)
+    ) {
+      const awardUnlocked = [];
+      try {
+        if (award?.leveledUp === true) {
+          awardUnlocked.push(
+            ...(achievementService.check(
+              userJid,
+              scope.scopeKey,
+              'level_up',
+              { level: award.level },
+              funConfig
+            ) || [])
+          );
+          if (Number(award.level) >= 5 && rankService?.getUserRankPosition) {
+            const pos = rankService.getUserRankPosition(userJid, scope.scopeKey);
+            if (pos && Number(pos.rank) === 1 && Number(pos.total) >= 5) {
+              awardUnlocked.push(
+                ...(achievementService.check(
+                  userJid,
+                  scope.scopeKey,
+                  'rank_check',
+                  {
+                    kind: 'xp',
+                    rank: pos.rank,
+                    level: award.level,
+                    totalUsers: pos.total,
+                  },
+                  funConfig
+                ) || [])
+              );
+            }
+          }
+        }
+        if (hitMsg1000) {
+          awardUnlocked.push(
+            ...(achievementService.check(
+              userJid,
+              scope.scopeKey,
+              'message_milestone',
+              { messageCount: award.messageCount },
+              funConfig
+            ) || [])
+          );
+        }
+      } catch {
+        /* conquistas best-effort nunca quebram o pipeline */
+      }
+      if (awardUnlocked.length) {
+        await runWithUserLabels(userFmt, () =>
+          announceAchievements({
+            achievementService,
+            unlocked: awardUnlocked,
+            userJid,
+            getContactDisplayName,
+            reply,
+            funConfig,
+          })
+        );
+      }
     }
 
     // evento surpresa + mercado + QMP em mensagem normal do grupo

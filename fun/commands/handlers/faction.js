@@ -1,6 +1,7 @@
 import { formatPanelinhaGuide } from '../../formatters/panelinhaGuide.js';
 import { nameOf } from '../../utils/userLabel.js';
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 function pct(score) {
   return `${Math.round((Number(score) || 0) * 100)}%`;
@@ -89,6 +90,7 @@ export async function handleFactionCommand({
   reply,
   args,
   flavorService,
+  achievementService = null,
 }) {
   if (funConfig.factionsEnabled === false) {
     await reply('Panelinhas desligadas neste bot.');
@@ -184,6 +186,18 @@ export async function handleFactionCommand({
         .filter(Boolean)
         .join('\n')
     );
+    if (achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'faction_create',
+        ctx: {},
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -289,6 +303,18 @@ export async function handleFactionCommand({
         `Seu saldo: *${result.coins}*`,
       ].join('\n')
     );
+    if (achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'faction_donate',
+        ctx: { amount: Number(result.amount) || 0 },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -331,6 +357,31 @@ export async function handleFactionCommand({
       lines.push(`${role} ${nameOf(getContactDisplayName, m.userJid)}`);
     }
     await reply(lines.join('\n'));
+    const isMember =
+      Array.isArray(result.members) &&
+      result.members.some((m) => m.userJid === userJid);
+    if (
+      achievementService &&
+      isMember &&
+      result.bridge?.ready &&
+      !result.bridge.debuff &&
+      Number(result.bridge.score) >= 0.6
+    ) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'faction_bridge_ok',
+        ctx: {
+          ready: true,
+          debuff: Boolean(result.bridge.debuff),
+          score: Number(result.bridge.score),
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -379,7 +430,9 @@ export async function handlePonteCommand({
   factionService,
   bridgeService,
   funConfig,
+  getContactDisplayName,
   reply,
+  achievementService = null,
 }) {
   const p = funConfig.prefix || '/';
   const uf = factionService.getUserFaction(scopeKey, userJid);
@@ -403,5 +456,26 @@ export async function handlePonteCommand({
     );
   }
   await reply(lines.join('\n'));
+  if (
+    achievementService &&
+    bridge?.ready &&
+    !bridge.debuff &&
+    Number(bridge.score) >= 0.6
+  ) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'faction_bridge_ok',
+      ctx: {
+        ready: true,
+        debuff: Boolean(bridge.debuff),
+        score: Number(bridge.score),
+      },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true };
 }

@@ -7,6 +7,8 @@ import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf, displayNameOnly } from '../../utils/userLabel.js';
 import { fmt } from '../../messages/index.js';
 import { tierLabel } from '../../shop/cards.js';
+import { announceAchievements, checkAndAnnounce } from '../helpers/announceAchievements.js';
+import { checkPurgaAssaultWin } from '../../services/chaosEventService.js';
 
 function arrow(trend) {
   if (trend === 'up') return '↑';
@@ -132,6 +134,8 @@ export async function handleBazaarCommand({
   scopeKey,
   marketService,
   cardService = null,
+  achievementService = null,
+  funConfig = {},
   getContactDisplayName,
   reply,
   args = [],
@@ -182,6 +186,40 @@ export async function handleBazaarCommand({
             `de ${nameOf(getContactDisplayName, result.sellerJid)} · saldo *${result.coins}*`,
           ].join('\n')
         );
+        if (achievementService) {
+          await checkAndAnnounce({
+            achievementService,
+            userJid,
+            scopeKey,
+            event: 'bazaar_trade',
+            ctx: {
+              price: result.price,
+              sellerJid: result.sellerJid,
+              buyerJid: userJid,
+              tier: result.card?.tier,
+            },
+            funConfig,
+            getContactDisplayName,
+            reply,
+          });
+          if (result.sellerJid) {
+            await checkAndAnnounce({
+              achievementService,
+              userJid: result.sellerJid,
+              scopeKey,
+              event: 'bazaar_trade',
+              ctx: {
+                price: result.price,
+                sellerJid: result.sellerJid,
+                buyerJid: userJid,
+                recheckCoins: true,
+              },
+              funConfig,
+              getContactDisplayName,
+              reply,
+            });
+          }
+        }
         return { handled: true, result };
       }
     }
@@ -222,6 +260,39 @@ export async function handleBazaarCommand({
         `de ${nameOf(getContactDisplayName, result.sellerJid)} · saldo *${result.coins}*`,
       ].join('\n')
     );
+    if (achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'bazaar_trade',
+        ctx: {
+          price: result.price,
+          sellerJid: result.sellerJid,
+          buyerJid: userJid,
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+      if (result.sellerJid) {
+        await checkAndAnnounce({
+          achievementService,
+          userJid: result.sellerJid,
+          scopeKey,
+          event: 'bazaar_trade',
+          ctx: {
+            price: result.price,
+            sellerJid: result.sellerJid,
+            buyerJid: userJid,
+            recheckCoins: true,
+          },
+          funConfig,
+          getContactDisplayName,
+          reply,
+        });
+      }
+    }
     return { handled: true, result };
   }
 
@@ -513,10 +584,30 @@ function assaultScenario(result) {
   return ok ? 'assault_player_win' : 'assault_player_fail';
 }
 
+function resolveTop1AssaultMeta({ rankService, repository, scopeKey, targetJid }) {
+  let targetIsTop1Coins = false;
+  let scopeUsersCount = 0;
+  try {
+    const top =
+      rankService?.getCoinsLeaderboard?.(scopeKey, 1) ||
+      repository?.getCoinsLeaderboard?.(scopeKey, 1) ||
+      [];
+    const top1Jid = top[0]?.userJid || '';
+    targetIsTop1Coins = Boolean(top1Jid && top1Jid === targetJid);
+    scopeUsersCount = Number(repository?.countUsersInScope?.(scopeKey)) || 0;
+  } catch {
+    targetIsTop1Coins = false;
+    scopeUsersCount = 0;
+  }
+  return { targetIsTop1Coins, scopeUsersCount };
+}
+
 export async function handleAssaultCommand({
   userJid,
   scopeKey,
   marketService,
+  rankService = null,
+  repository = null,
   funConfig,
   getContactDisplayName,
   listContacts,
@@ -561,6 +652,12 @@ export async function handleAssaultCommand({
     // msgTimeMs NÃO entra aqui — se Baileys atrasar o /crime, o alvo ainda ganha os N s cheios.
     // A defesa (resposta numérica) sim usa msgTimeMs no pipeline.
     const crimeNow = Date.now();
+    const prePurgaTop1 = resolveTop1AssaultMeta({
+      rankService,
+      repository,
+      scopeKey,
+      targetJid: target,
+    });
     let result;
     try {
       result = chaosEventService.doCrimeAssault({
@@ -571,6 +668,43 @@ export async function handleAssaultCommand({
       await reply('Falha ao processar o crime. Tente de novo em instantes.');
       return { handled: true };
     }
+
+    const announceOpportunisticPurga = async () => {
+      if (!achievementService || !result?.expiredAttackerJid) return;
+      try {
+        const exp = result.expiredResolution;
+        const expUnlocked = Array.isArray(result.expiredUnlockedAchievements)
+          ? result.expiredUnlockedAchievements
+          : exp &&
+              exp.unlockedAchievements === undefined &&
+              !exp.error &&
+              Number(exp.stolen) > 0
+            ? checkPurgaAssaultWin({
+                achievementService,
+                attackerJid: result.expiredAttackerJid,
+                scopeKey: exp.scopeKey || scopeKey,
+                stolen: exp.stolen,
+                targetIsTop1Coins: Boolean(exp.targetIsTop1Coins),
+                scopeUsersCount: Number(exp.scopeUsersCount) || 0,
+                coins: exp.attackerCoins,
+                funConfig,
+                now: crimeNow,
+              })
+            : [];
+        if (expUnlocked.length) {
+          await announceAchievements({
+            achievementService,
+            unlocked: expUnlocked,
+            userJid: result.expiredAttackerJid,
+            getContactDisplayName,
+            reply,
+            funConfig,
+          });
+        }
+      } catch {
+        /* ignore hooks */
+      }
+    };
 
     if (!result?.ok) {
       if (result?.reason === 'invalid-target') {
@@ -583,6 +717,7 @@ export async function handleAssaultCommand({
         await reply(
           '🔇 Esse alvo *já foi roubado* e ainda não falou no chat. Espere ele mandar uma mensagem.'
         );
+        await announceOpportunisticPurga();
       } else if (result?.reason === 'cooldown') {
         const sec = Math.max(1, Math.ceil((result.remainingMs || 0) / 1000));
         await reply(`⏳ Aguarde *${sec}s* para assaltar de novo.`);
@@ -604,6 +739,7 @@ export async function handleAssaultCommand({
         `🧮 Defenda-se! Resolva: *${result.challenge.expression}*\n` +
         `⏱️ Você tem ${timeoutSec}s para digitar o número.`
       );
+      await announceOpportunisticPurga();
       return { handled: true };
     }
 
@@ -620,6 +756,19 @@ export async function handleAssaultCommand({
         `💨 O alvo escapou.\n` +
         `Saldo: *${result.coins}*`
       );
+      await announceOpportunisticPurga();
+      if (achievementService) {
+        await checkAndAnnounce({
+          achievementService,
+          userJid,
+          scopeKey,
+          event: 'assault_fail',
+          ctx: { wantedLevel: 0, waivedByLawyer: false },
+          funConfig,
+          getContactDisplayName,
+          reply,
+        });
+      }
       return { handled: true };
     }
 
@@ -630,6 +779,46 @@ export async function handleAssaultCommand({
       (result.stolenFromDebt > 0 ? ` (${result.stolenFromDebt} em dívida)` : '') +
       `\nSaldo: *${result.coins}*`
     );
+    await announceOpportunisticPurga();
+    if (achievementService) {
+      try {
+        const unlocked = Array.isArray(result.unlockedAchievements)
+          ? result.unlockedAchievements
+          : result.unlockedAchievements === undefined &&
+              !result.error &&
+              Number(result.stolen) > 0
+            ? checkPurgaAssaultWin({
+                achievementService,
+                attackerJid: userJid,
+                scopeKey,
+                stolen: result.stolen,
+                targetIsTop1Coins:
+                  result.targetIsTop1Coins != null
+                    ? Boolean(result.targetIsTop1Coins)
+                    : prePurgaTop1.targetIsTop1Coins,
+                scopeUsersCount:
+                  result.scopeUsersCount != null
+                    ? Number(result.scopeUsersCount) || 0
+                    : prePurgaTop1.scopeUsersCount,
+                coins: result.coins,
+                funConfig,
+                now: crimeNow,
+              })
+            : [];
+        if (unlocked.length) {
+          await announceAchievements({
+            achievementService,
+            unlocked,
+            userJid,
+            getContactDisplayName,
+            reply,
+            funConfig,
+          });
+        }
+      } catch {
+        /* ignore hooks */
+      }
+    }
     return { handled: true };
   }
 
@@ -659,6 +848,8 @@ export async function handleAssaultCommand({
 
   let result;
   let pvpName = '';
+  let pvpTargetJid = '';
+  let prePvpTop1 = null;
 
   // Extrai token de arma (opcional): último arg que referencia uma arma do catálogo.
   // Ex: `/assaltar banco faca` · `/assaltar @alvo pistola` · `/assaltar 5511... rifle`
@@ -711,7 +902,14 @@ export async function handleAssaultCommand({
       );
       return { handled: true };
     }
+    pvpTargetJid = target;
     pvpName = nameOf(getContactDisplayName, target);
+    prePvpTop1 = resolveTop1AssaultMeta({
+      rankService,
+      repository,
+      scopeKey,
+      targetJid: target,
+    });
     const weaponToken = extractWeaponToken(args);
     result = marketService.assault({
       attackerJid: userJid,
@@ -771,10 +969,11 @@ export async function handleAssaultCommand({
   const heistLabel =
     result.heistLabel || (result.mode === 'bank' ? 'Banco central' : 'Lojinha da esquina');
   // Roteiro LLM precisa de NOME legível (não @JID) — senão inventa "Marlison"
+  const targetJid = result.targetJid || pvpTargetJid;
   const attackerStoryName = displayNameOnly(getContactDisplayName, userJid);
   const targetStoryName = isNpc
     ? heistLabel
-    : (pvpName || displayNameOnly(getContactDisplayName, result.targetJid || ''));
+    : (pvpName || displayNameOnly(getContactDisplayName, targetJid || ''));
   const weaponLabel = [result.weapon?.emoji, result.weapon?.name].filter(Boolean).join(' ').trim();
 
   let attackerVehicle = '';
@@ -806,13 +1005,13 @@ export async function handleAssaultCommand({
   let groupLore = '';
   try {
     groupLore = groupMemoryService?.buildLoreContext?.(scopeKey, {
-      userJids: [userJid, result.targetJid].filter(Boolean),
+      userJids: [userJid, targetJid].filter(Boolean),
       limit: Infinity,
       funConfig,
     }) || '';
     const identityBlock = profileService?.buildIdentityBlock?.(
       scopeKey,
-      [userJid, result.targetJid].filter(Boolean),
+      [userJid, targetJid].filter(Boolean),
       funConfig
     ) || '';
     if (identityBlock) groupLore = groupLore ? `${groupLore}\n${identityBlock}` : identityBlock;
@@ -933,28 +1132,103 @@ export async function handleAssaultCommand({
   // hooks: conquistas + jornal + recompensas + vínculos
   try {
     if (result.success) {
-      if (!isNpc && result.targetJid) {
+      const unlocked = [];
+      let claim = null;
+      if (!isNpc && targetJid) {
         if (bondService?.recordAction) {
-          bondService.recordAction({
+          const bondRes = bondService.recordAction({
             scopeKey,
             actorJid: userJid,
-            targetJid: result.targetJid,
+            targetJid,
             action: 'assault',
           });
+          const archetypeKey = bondRes?.archetype?.key || bondRes?.bond?.archetype || '';
+          if (archetypeKey === 'archnemesis' && achievementService) {
+            unlocked.push(
+              ...(achievementService.check(
+                userJid,
+                scopeKey,
+                'bond_archetype',
+                { archetypeKey },
+                funConfig
+              ) || [])
+            );
+            if (targetJid !== userJid) {
+              await checkAndAnnounce({
+                achievementService,
+                userJid: targetJid,
+                scopeKey,
+                event: 'bond_archetype',
+                ctx: { archetypeKey },
+                funConfig,
+                getContactDisplayName,
+                reply,
+              });
+            }
+          }
         }
         if (bountyService?.claimOnAssault) {
-          const claim = bountyService.claimOnAssault({
+          claim = bountyService.claimOnAssault({
             scopeKey,
             hunterJid: userJid,
-            targetJid: result.targetJid,
+            targetJid,
             stolenCoins: result.stolen || 0,
           });
           if (claim?.claimed) {
             await reply(`🎯 *CONTRATO DE CAÇA RESGATADO!* Recompensa de *+${claim.rewardAmount}* coins embolsada pela captura do procurado!`);
+            if (achievementService) {
+              unlocked.push(
+                ...(achievementService.check(
+                  userJid,
+                  scopeKey,
+                  'bounty_claimed',
+                  { claimed: true },
+                  funConfig
+                ) || [])
+              );
+            }
           }
         }
       }
-      achievementService?.check?.(userJid, scopeKey, 'assault_win', {}, funConfig);
+      if (achievementService) {
+        const topMeta =
+          !isNpc && Number(result.stolen) >= 20 && targetJid
+            ? (prePvpTop1 || resolveTop1AssaultMeta({ rankService, repository, scopeKey, targetJid }))
+            : { targetIsTop1Coins: false, scopeUsersCount: 0 };
+        const effectiveCoins =
+          claim?.claimed && result.coins != null
+            ? Number(result.coins) + (Number(claim.rewardAmount) || 0)
+            : result.coins;
+        unlocked.push(
+          ...(achievementService.check(
+            userJid,
+            scopeKey,
+            'assault_win',
+            {
+              wantedLevel: result.wantedLevel,
+              isNuclear: Boolean(result.isNuclear),
+              mode: result.mode,
+              isNpc,
+              stolen: result.stolen,
+              targetIsTop1Coins: topMeta.targetIsTop1Coins,
+              scopeUsersCount: topMeta.scopeUsersCount,
+              coins: effectiveCoins,
+              recheckCoins: true,
+            },
+            funConfig
+          ) || [])
+        );
+        if (unlocked.length) {
+          await announceAchievements({
+            achievementService,
+            unlocked,
+            userJid,
+            getContactDisplayName,
+            reply,
+            funConfig,
+          });
+        }
+      }
       newsService?.log?.(scopeKey, 'assault_win', {
         userJid,
         payload: {
@@ -972,8 +1246,20 @@ export async function handleAssaultCommand({
           },
         });
       }
-    } else {
-      achievementService?.check?.(userJid, scopeKey, 'assault_fail', {}, funConfig);
+    } else if (achievementService) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'assault_fail',
+        ctx: {
+          wantedLevel: result.wantedLevel,
+          waivedByLawyer: Boolean(result.lawyerSaved || result.waivedByLawyer),
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
     }
   } catch {
     /* ignore hooks */

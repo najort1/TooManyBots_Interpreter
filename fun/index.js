@@ -51,7 +51,7 @@ import { openaiChatComplete } from './llm/openaiClient.js';
 import { setLlmMetricsRepository } from './llm/llmMetrics.js';
 import { createReactionMediaService } from './services/reactionMediaService.js';
 import { createChaosService } from './services/chaosService.js';
-import { createChaosEventService } from './services/chaosEventService.js';
+import { createChaosEventService, checkPurgaAssaultWin } from './services/chaosEventService.js';
 import { createPropertyService } from './services/propertyService.js';
 import { createHouseService } from './services/houseService.js';
 import { createHouseLinkService } from './services/houseLinkService.js';
@@ -284,6 +284,12 @@ export function createFunModule(deps = {}) {
       cardRepository,
       actionRepository,
     });
+  const achievementService =
+    deps.achievementService ||
+    createAchievementService({
+      achievementRepository,
+      repository,
+    });
   const qmpRepository =
     deps.qmpRepository || createFunQmpRepository({ getDatabase });
   const qmpService =
@@ -293,6 +299,34 @@ export function createFunModule(deps = {}) {
       profileService,
       getLogger,
       generateZen: effectiveGenerateZen,
+      achievementService,
+      getConfig: () => resolveFunConfig(getConfig() || {}),
+      onAchievementsUnlocked: async ({ scopeKey, unlockedAchievements }) => {
+        if (!achievementService || !scopeKey || !Array.isArray(unlockedAchievements)) return;
+        const sock = getSock?.();
+        if (!sock || typeof sendText !== 'function') return;
+        const funConfig = resolveFunConfig(getConfig() || {});
+        if (funConfig.achievementsEnabled === false) return;
+        const userFmt = createUserFormatter({
+          getContactDisplayName: resolveContactName,
+          mentionUsers: funConfig.mentionUsers !== false,
+          resolveNickname: (jid) => profileService?.getNickname?.(jid, scopeKey) || '',
+        });
+        await runWithUserLabels(userFmt, async () => {
+          for (const item of unlockedAchievements) {
+            if (!item?.userJid || !Array.isArray(item.unlocked) || !item.unlocked.length) continue;
+            try {
+              const label = nameOf(resolveContactName, item.userJid);
+              const text = achievementService.formatAnnounce(item.unlocked, label);
+              if (!text) continue;
+              const mentions = userFmt?.takeMentions?.() || [];
+              await sendText(sock, scopeKey, text, mentions.length ? { mentions } : undefined);
+            } catch {
+              // best-effort por ganhador
+            }
+          }
+        });
+      },
     });
   const shopService = createShopService({
     repository,
@@ -390,6 +424,7 @@ export function createFunModule(deps = {}) {
     factionRepository,
     repository,
     bridgeService,
+    achievementService,
   });
   const jobService =
     deps.jobService ||
@@ -406,6 +441,8 @@ export function createFunModule(deps = {}) {
       getMarketService: () => marketService,
       random: Math.random,
       getNewsService: () => newsService,
+      achievementService,
+      getConfig: () => resolveFunConfig(getConfig() || {}),
     });
   const socialHooks = createSocialHooks({ bridgeService, missionService });
   const chaosService =
@@ -524,12 +561,6 @@ export function createFunModule(deps = {}) {
       getConfig: () => resolveFunConfig(getConfig() || {}),
       getLogger,
     });
-  const achievementService =
-    deps.achievementService ||
-    createAchievementService({
-      achievementRepository,
-      repository,
-    });
   const roastService =
     deps.roastService ||
     createRoastService({
@@ -571,6 +602,7 @@ export function createFunModule(deps = {}) {
       generateZen: effectiveGenerateZen,
       getConfig: () => resolveFunConfig(getConfig() || {}),
       getLogger,
+      achievementService,
     });
 
   const accountRepository =
@@ -589,6 +621,7 @@ export function createFunModule(deps = {}) {
     createGameManager({
       factionRepository,
       accountRepository,
+      achievementService,
       funConfig: resolveFunConfig(getConfig() || {}),
       sendGroupMessage: async (toJid, msg) => {
         const s = getSock?.();
@@ -598,6 +631,7 @@ export function createFunModule(deps = {}) {
       },
       now: Date.now,
       getConfig: () => resolveFunConfig(getConfig() || {}),
+      getContactDisplayName: resolveContactName,
     });
 
   const imageGenerationRepository =
@@ -1531,17 +1565,55 @@ export function createFunModule(deps = {}) {
         // A transferência acontece sempre; o anúncio respeita a flag do grupo.
         if (chaosEventService?.processExpiredChallenges) {
           try {
-            const expired = chaosEventService.processExpiredChallenges(scopeKey, now);
+            const expired = chaosEventService.processExpiredChallenges(scopeKey, now, funConfig);
             const announced = granularEvents.crimeChallengeExpiryAutoEnabled !== false;
             for (const exp of expired) {
               if (announced) {
-                const vTag = nameOf(nameResolver, exp.targetJid);
-                const aTag = nameOf(nameResolver, exp.attackerJid);
-                const msg = [
-                  `⏰ *Tempo esgotou!* ${vTag} não respondeu ao desafio.`,
-                  `${aTag} levou *${exp.stolen}* coins. (Conta: ${exp.expression} = ${exp.correctAnswer})`,
-                ].join('\n');
-                await postWithMentions(scopeKey, msg, userFmt);
+                try {
+                  const vTag = nameOf(nameResolver, exp.targetJid);
+                  const aTag = nameOf(nameResolver, exp.attackerJid);
+                  const msg = [
+                    `⏰ *Tempo esgotou!* ${vTag} não respondeu ao desafio.`,
+                    `${aTag} levou *${exp.stolen}* coins. (Conta: ${exp.expression} = ${exp.correctAnswer})`,
+                  ].join('\n');
+                  await postWithMentions(scopeKey, msg, userFmt);
+                } catch {
+                  // falha de envio não interrompe próximos itens do tick
+                }
+              }
+              if (
+                achievementService &&
+                funConfig?.achievementsEnabled !== false &&
+                exp?.attackerJid
+              ) {
+                try {
+                  const unlocked = Array.isArray(exp.unlockedAchievements)
+                    ? exp.unlockedAchievements
+                    : exp.unlockedAchievements === undefined &&
+                        !exp.error &&
+                        Number(exp.stolen) > 0
+                      ? checkPurgaAssaultWin({
+                          achievementService,
+                          attackerJid: exp.attackerJid,
+                          scopeKey: exp.scopeKey || scopeKey,
+                          stolen: exp.stolen,
+                          targetIsTop1Coins: Boolean(exp.targetIsTop1Coins),
+                          scopeUsersCount: Number(exp.scopeUsersCount) || 0,
+                          coins: exp.attackerCoins,
+                          funConfig,
+                          now,
+                        })
+                      : [];
+                  if (unlocked.length) {
+                    const aLabel = nameOf(nameResolver, exp.attackerJid);
+                    const achText = achievementService.formatAnnounce(unlocked, aLabel);
+                    if (achText) {
+                      await postWithMentions(scopeKey, achText, userFmt);
+                    }
+                  }
+                } catch {
+                  // falha de envio de conquista não interrompe próximos itens do tick
+                }
               }
               results.push({
                 scopeKey,
@@ -1813,6 +1885,8 @@ export function createFunModule(deps = {}) {
       journalMessageRepository,
       changelogService,
       achievementService,
+      getSock,
+      sendText,
       cardService,
       cardRepository,
       qmpService,

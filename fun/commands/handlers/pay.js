@@ -2,6 +2,7 @@ import { parseAmountFromArgs, resolveUserTarget } from '../../utils/mentions.js'
 import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf } from '../../utils/userLabel.js';
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 export async function handlePayCommand({
   userJid,
@@ -17,6 +18,7 @@ export async function handlePayCommand({
   identityMap,
   socialHooks,
   bondService = null,
+  achievementService = null,
   funConfig,
   messageId = '',
   messageKey = null,
@@ -129,5 +131,32 @@ export async function handlePayCommand({
       .filter(Boolean)
       .join('\n')
   );
+  if (!result.replayed && achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'coins_pay',
+      ctx: {
+        amount: result.amount,
+        replayed: Boolean(result.replayed),
+      },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+    await checkAndAnnounce({
+      achievementService,
+      userJid: target,
+      scopeKey,
+      event: 'coins',
+      ctx: {
+        coins: result.toCoins ?? result.targetBalance,
+      },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, result, target };
 }

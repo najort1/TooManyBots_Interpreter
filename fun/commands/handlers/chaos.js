@@ -7,6 +7,7 @@ import { resolveUserTarget } from '../../utils/mentions.js';
 import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf } from '../../utils/userLabel.js';
 import { fmt } from '../../messages/index.js';
+import { checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 /**
  * Cascata IA (Zen→Ollama→template). Prefer chaosLine; senão line; senão template local.
@@ -144,6 +145,7 @@ export async function handlePullCommand({
   flavorService,
   groupMemoryService,
   profileService,
+  achievementService = null,
 }) {
   if (!isGroup) {
     await reply('`/puxar` só funciona na roleta do *grupo*.');
@@ -188,6 +190,21 @@ export async function handlePullCommand({
         .filter(Boolean)
         .join('\n')
     );
+    if (achievementService && !result.virtual) {
+      await checkAndAnnounce({
+        achievementService,
+        userJid,
+        scopeKey,
+        event: 'russian_pull',
+        ctx: {
+          died: true,
+          pullsCount: Number(result.pulls ?? result.pullsCount ?? 0),
+        },
+        funConfig,
+        getContactDisplayName,
+        reply,
+      });
+    }
     return { handled: true, result };
   }
 
@@ -209,6 +226,21 @@ export async function handlePullCommand({
       .filter(Boolean)
       .join('\n')
   );
+  if (achievementService && !result.virtual) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'russian_pull',
+      ctx: {
+        died: false,
+        pullsCount: Number(result.pulls ?? result.pullsCount ?? 0),
+      },
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, result };
 }
 
@@ -270,15 +302,17 @@ export async function handleCancelCommand({
   await reply(
     ['🚫 *Cancelamento*', body, '', '_Motivo 100% absurdo. Não é sério._'].filter(Boolean).join('\n')
   );
-  try {
-    const unlocked = achievementService?.check?.(userJid, scopeKey, 'cancel', {}, funConfig) || [];
-    if (unlocked.length) {
-      await reply(
-        unlocked.map((u) => `🏆 *${u.icon} ${u.name}* — ${u.description}`).join('\n')
-      );
-    }
-  } catch {
-    /* ignore */
+  if (achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'cancel',
+      ctx: {},
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
   }
   return { handled: true, provider: flavorService?.lastProvider?.() };
 }
@@ -427,11 +461,13 @@ export async function handleOracleCommand({
   scopeKey,
   chaosService,
   funConfig,
+  getContactDisplayName,
   reply,
   args,
   flavorService,
   groupMemoryService,
   profileService,
+  achievementService = null,
 }) {
   if (!chaosService) {
     await reply(fmt.notAvailable({ command: 'oraculo' }));
@@ -466,6 +502,18 @@ export async function handleOracleCommand({
   );
 
   await reply(['🔮 *Oráculo maluco*', '', body].join('\n'));
+  if (achievementService) {
+    await checkAndAnnounce({
+      achievementService,
+      userJid,
+      scopeKey,
+      event: 'oracle',
+      ctx: {},
+      funConfig,
+      getContactDisplayName,
+      reply,
+    });
+  }
   return { handled: true, provider: flavorService?.lastProvider?.() };
 }
 

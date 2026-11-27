@@ -13,6 +13,7 @@ import { nameOf, displayNameOnly } from '../../utils/userLabel.js';
 import { isGroupAdmin } from '../../utils/groupMembership.js';
 import { formatBirthdayDisplay } from '../../services/profileService.js';
 import { tierLabel } from '../../shop/cards.js';
+import { announceAchievements } from '../helpers/announceAchievements.js';
 
 function normSub(s) {
   return String(s || '')
@@ -64,6 +65,7 @@ export async function handleXpCommand({
   profileService,
   marketService = null,
   cardService = null,
+  achievementService = null,
   getContactDisplayName,
   listContacts,
   reply,
@@ -398,6 +400,85 @@ export async function handleXpCommand({
     police = null;
   }
 
+  const newlyUnlocked = [];
+  if (
+    isSelf &&
+    achievementService &&
+    (typeof achievementService.enabled !== 'function' || achievementService.enabled(funConfig))
+  ) {
+    try {
+      const msgCount = Number(stats.messageCount) || 0;
+      if (msgCount >= 1000) {
+        newlyUnlocked.push(
+          ...(achievementService.check(
+            userJid,
+            scopeKey,
+            'message_milestone',
+            { messageCount: msgCount },
+            funConfig
+          ) || [])
+        );
+      }
+      const myLevel = Number(stats.level) || 1;
+      if (profile.rank === 1 && (Number(profile.total) || 0) >= 5 && myLevel >= 5) {
+        newlyUnlocked.push(
+          ...(achievementService.check(
+            userJid,
+            scopeKey,
+            'rank_check',
+            {
+              kind: 'xp',
+              rank: profile.rank,
+              level: myLevel,
+              totalUsers: profile.total,
+            },
+            funConfig
+          ) || [])
+        );
+      }
+      const coinsTotal = Number(profile.coinsTotal ?? profile.total) || 0;
+      const myCoins = Number(stats.coins) || 0;
+      if (profile.coinsRank === 1 && coinsTotal >= 5 && myCoins >= 1000) {
+        newlyUnlocked.push(
+          ...(achievementService.check(
+            userJid,
+            scopeKey,
+            'rank_check',
+            {
+              kind: 'coins',
+              rank: profile.coinsRank,
+              coins: myCoins,
+              totalUsers: coinsTotal,
+            },
+            funConfig
+          ) || [])
+        );
+      }
+    } catch {
+      // conquistas nunca derrubam o /perfil
+    }
+  }
+
+  let achievementSummary = null;
+  try {
+    if (
+      achievementService &&
+      (typeof achievementService.enabled !== 'function' || achievementService.enabled(funConfig)) &&
+      typeof achievementService.getUserSummary === 'function'
+    ) {
+      const rawSum = achievementService.getUserSummary(scopeKey, targetJid);
+      if (rawSum) {
+        achievementSummary = {
+          ...rawSum,
+          totalCatalog: rawSum.totalCatalog ?? rawSum.totalCount ?? 75,
+          totalPoints: rawSum.totalPoints ?? rawSum.points ?? 0,
+        };
+      }
+    }
+  } catch {
+    achievementSummary = null;
+  }
+
   const plainName = displayNameOnly(getContactDisplayName, targetJid);
   const profileOpts = {
     displayName: name,
@@ -420,6 +501,7 @@ export async function handleXpCommand({
     customProfile,
     favoriteCard,
     police,
+    achievementSummary,
   };
 
   if (funConfig.rankCardImage !== false && typeof replyImage === 'function') {
@@ -444,6 +526,7 @@ export async function handleXpCommand({
         customProfile,
         favoriteCard,
         police,
+        achievementSummary,
       });
       await replyImage(png, isSelf ? '📊 Seu perfil' : '📊 Perfil');
       // Foto trunca bio/extras — manda identidade completa em texto
@@ -490,6 +573,16 @@ export async function handleXpCommand({
           /* ignore card render fail */
         }
       }
+      if (newlyUnlocked.length) {
+        await announceAchievements({
+          achievementService,
+          unlocked: newlyUnlocked,
+          userJid,
+          getContactDisplayName,
+          reply,
+          funConfig,
+        });
+      }
       return { handled: true, targetJid, isSelf, image: true };
     } catch {
       // fallback texto
@@ -497,5 +590,15 @@ export async function handleXpCommand({
   }
 
   await reply(formatXpProfile(profileOpts));
+  if (newlyUnlocked.length) {
+    await announceAchievements({
+      achievementService,
+      unlocked: newlyUnlocked,
+      userJid,
+      getContactDisplayName,
+      reply,
+      funConfig,
+    });
+  }
   return { handled: true, targetJid, isSelf };
 }

@@ -103,8 +103,13 @@ export function startFunDashboardServer(deps = {}) {
   const funModule = deps.funModule;
   const getContactDisplayName = deps.getContactDisplayName || (() => '');
   const getLogger = deps.getLogger || (() => null);
-  const getSock = typeof deps.getSock === 'function' ? deps.getSock : () => null;
-  const sendText = deps.sendText || null;
+  const getSock =
+    typeof deps.getSock === 'function'
+      ? deps.getSock
+      : typeof funModule?._services?.getSock === 'function'
+        ? funModule._services.getSock
+        : () => null;
+  const sendText = deps.sendText || funModule?._services?.sendText || null;
   const isSocketReady =
     typeof deps.isSocketReady === 'function'
       ? deps.isSocketReady
@@ -224,7 +229,50 @@ export function startFunDashboardServer(deps = {}) {
     llmRepository = null,
     gameManager = null,
     gameAuthService = null,
+    achievementService = null,
   } = funModule._services;
+
+  async function checkAndAnnounceDashboardAchievements({
+    userJid,
+    scopeKey,
+    event,
+    ctx = {},
+    funConfig = getConfig(),
+  }) {
+    if (!achievementService || !userJid || !scopeKey) return [];
+    if (funConfig?.achievementsEnabled === false) return [];
+    let unlocked = [];
+    try {
+      unlocked = achievementService.check(userJid, scopeKey, event, ctx, funConfig) || [];
+    } catch {
+      return [];
+    }
+    if (unlocked.length) {
+      try {
+        const sock = getSock?.();
+        if (sock && typeof sendText === 'function' && String(scopeKey).endsWith('@g.us')) {
+          const label =
+            getContactDisplayName(userJid) || String(userJid).split('@')[0] || 'Alguém';
+          const text = achievementService.formatAnnounce(unlocked, label);
+          if (text) {
+            const guard = getDefaultOutboundGuard();
+            const gate = await guard
+              .acquire(scopeKey, { text, kind: 'achievement', skipTyping: true })
+              .catch(() => ({ ok: true }));
+            if (gate?.ok !== false) {
+              await sendText(sock, scopeKey, text);
+            }
+          }
+        }
+      } catch (err) {
+        getLogger?.()?.warn?.(
+          { err: err?.message || err },
+          'falha ao anunciar conquista via dashboard'
+        );
+      }
+    }
+    return unlocked;
+  }
 
   const effectiveLlmRepo = llmRepository || createFunLlmRepository();
 
@@ -414,11 +462,33 @@ export function startFunDashboardServer(deps = {}) {
     return `user_****${safeTail.padStart(4, '*')}`;
   }
 
+  function sanitizePublicDisplayName(displayName, rawJid) {
+    const name = String(displayName || '').trim();
+    if (!name) return '';
+    if (name.includes('@')) return maskUserJid(rawJid || name);
+    if (/^[\s+\-().0-9]{8,}$/.test(name)) return maskUserJid(rawJid || name);
+    const embeddedPhones = name.match(/\d[\d\s\-().]{6,}\d/g);
+    if (embeddedPhones && embeddedPhones.some((seg) => seg.replace(/\D/g, '').length >= 8)) {
+      return maskUserJid(rawJid || name);
+    }
+    const nameDigits = name.replace(/\D/g, '');
+    const jidDigits = String(rawJid || '').split('@')[0].replace(/\D/g, '');
+    if (
+      nameDigits.length >= 8 &&
+      jidDigits.length >= 8 &&
+      (nameDigits === jidDigits || jidDigits.includes(nameDigits) || nameDigits.includes(jidDigits))
+    ) {
+      return maskUserJid(rawJid);
+    }
+    return name;
+  }
+
   function publicLeaderboardEntry(entry) {
     if (!entry) return entry;
     return {
       ...entry,
       userJid: maskUserJid(entry.userJid),
+      displayName: sanitizePublicDisplayName(entry.displayName, entry.userJid),
     };
   }
 
@@ -958,17 +1028,47 @@ export function startFunDashboardServer(deps = {}) {
         }
         if (req.method === 'PUT' && action === 'items/move') {
           const result = houseService.move({ scopeKey: target.scopeKey, userJid: target.userJid, itemInstanceId: body.itemId, x: body.x, y: body.y, rotation: body.rotation, rotated: body.rotated });
-          sendJson(res, result.ok ? 200 : 400, result.ok ? { ok: true, item: publicHouseItem(result.item) } : { error: result.reason });
+          let unlockedAchievements = [];
+          if (result.ok) {
+            unlockedAchievements = await checkAndAnnounceDashboardAchievements({
+              userJid: target.userJid,
+              scopeKey: target.scopeKey,
+              event: 'studio_house_decorate',
+              ctx: { action: 'items/move', itemId: body.itemId },
+              funConfig: cfg,
+            });
+          }
+          sendJson(res, result.ok ? 200 : 400, result.ok ? { ok: true, item: publicHouseItem(result.item), unlockedAchievements } : { error: result.reason });
           return;
         }
         if (req.method === 'PUT' && action === 'styles/apply') {
           const result = houseService.applyStyle({ scopeKey: target.scopeKey, userJid: target.userJid, itemId: body.itemId, funConfig: cfg });
-          sendJson(res, result.ok ? 200 : 400, result.ok ? { ok: true, house: result.house, coins: result.coins, purchased: result.purchased } : { error: result.reason, need: result.need, coins: result.coins });
+          let unlockedAchievements = [];
+          if (result.ok) {
+            unlockedAchievements = await checkAndAnnounceDashboardAchievements({
+              userJid: target.userJid,
+              scopeKey: target.scopeKey,
+              event: 'studio_house_decorate',
+              ctx: { action: 'styles/apply', itemId: body.itemId, purchased: Boolean(result.purchased) },
+              funConfig: cfg,
+            });
+          }
+          sendJson(res, result.ok ? 200 : 400, result.ok ? { ok: true, house: result.house, coins: result.coins, purchased: result.purchased, unlockedAchievements } : { error: result.reason, need: result.need, coins: result.coins });
           return;
         }
         if (req.method === 'POST' && action === 'items/place') {
           const result = houseService.place({ scopeKey: target.scopeKey, userJid: target.userJid, itemId: body.itemId, x: body.x, y: body.y, funConfig: cfg });
-          sendJson(res, result.ok ? 200 : 400, result.ok ? { ok: true, item: publicHouseItem(result.item), coins: result.coins } : { error: result.reason, need: result.need, coins: result.coins });
+          let unlockedAchievements = [];
+          if (result.ok) {
+            unlockedAchievements = await checkAndAnnounceDashboardAchievements({
+              userJid: target.userJid,
+              scopeKey: target.scopeKey,
+              event: 'studio_house_decorate',
+              ctx: { action: 'items/place', itemId: body.itemId },
+              funConfig: cfg,
+            });
+          }
+          sendJson(res, result.ok ? 200 : 400, result.ok ? { ok: true, item: publicHouseItem(result.item), coins: result.coins, unlockedAchievements } : { error: result.reason, need: result.need, coins: result.coins });
           return;
         }
         if (req.method === 'POST' && action === 'items/sell') {
@@ -1109,6 +1209,17 @@ export function startFunDashboardServer(deps = {}) {
             sendJson(res, status, { error: result.reason, need: result.need, coins: result.coins, errors: result.errors });
             return;
           }
+          const cost = Number(result.debited) || 0;
+          let unlockedAchievements = [];
+          if (result.ok && !result.replayed && cost > 0) {
+            unlockedAchievements = await checkAndAnnounceDashboardAchievements({
+              userJid: target.userJid,
+              scopeKey: target.scopeKey,
+              event: 'studio_car_tune',
+              ctx: { cost, replayed: false },
+              funConfig: cfg,
+            });
+          }
           sendJson(res, 200, {
             ok: true,
             state: result.state,
@@ -1116,6 +1227,7 @@ export function startFunDashboardServer(deps = {}) {
             debited: result.debited,
             purchased: result.purchased,
             replayed: result.replayed,
+            unlockedAchievements,
           });
           return;
         }
@@ -1618,6 +1730,7 @@ export function startFunDashboardServer(deps = {}) {
 
       if (req.method === 'GET' && path === '/api/fun/leaderboard') {
         const isAdmin = hasAdminAccess(req);
+        const isExplicitAdmin = Boolean(dashboardApiKey) && isAdmin;
         const scope = String(url.searchParams.get('scope') || '').trim();
         const limit = Number(url.searchParams.get('limit') || 10);
         const kind = String(url.searchParams.get('kind') || 'xp').trim().toLowerCase();
@@ -1630,15 +1743,35 @@ export function startFunDashboardServer(deps = {}) {
           entries = repository.getCoinsLeaderboard?.(scope, limit) || [];
         } else if (kind === 'messages' || kind === 'msg') {
           entries = repository.getMessagesLeaderboard?.(scope, limit) || [];
+        } else if (kind === 'achievements') {
+          const raw = achievementService?.getLeaderboard?.(scope, limit) || [];
+          entries = raw.map((e) => ({
+            rank: e.rank,
+            userJid: e.userJid,
+            displayName: '',
+            points: Number(e.points) || 0,
+            unlockedCount: Number(e.unlockedCount) || 0,
+            pioneerCount: Number(e.pioneerCount) || 0,
+            legendaryCount: Number(e.legendaryCount) || 0,
+          }));
         } else {
           entries = repository.getLeaderboard(scope, limit) || [];
         }
-        entries = entries.map((e) => withDisplayName(getContactDisplayName, e));
-        if (!isAdmin) {
-          entries = entries.map(publicLeaderboardEntry);
+        const exposeRaw = kind === 'achievements' ? isExplicitAdmin : isAdmin;
+        if (!exposeRaw) {
+          entries = entries.map((e) =>
+            kind === 'achievements'
+              ? {
+                  ...publicLeaderboardEntry(e),
+                  displayName: maskUserJid(e.userJid),
+                }
+              : publicLeaderboardEntry(withDisplayName(getContactDisplayName, e))
+          );
+        } else {
+          entries = entries.map((e) => withDisplayName(getContactDisplayName, e));
         }
         sendJson(res, 200, {
-          scope: isAdmin ? scope : publicGroupJid(scope),
+          scope: exposeRaw ? scope : publicGroupJid(scope),
           kind,
           entries,
           total: repository.countUsersInScope(scope),
@@ -2450,6 +2583,20 @@ export function startFunDashboardServer(deps = {}) {
           sendJson(res, 400, { ok: false, reason: finished.reason });
           return;
         }
+        let unlockedAchievements = [];
+        if (
+          finished.passed === true &&
+          finished.attempt?.userJid &&
+          finished.attempt?.scopeKey
+        ) {
+          unlockedAchievements = await checkAndAnnounceDashboardAchievements({
+            userJid: finished.attempt.userJid,
+            scopeKey: finished.attempt.scopeKey,
+            event: 'job_passed',
+            ctx: { jobId: finished.job?.id || finished.attempt?.jobId, passed: true },
+            funConfig: cfg,
+          });
+        }
         sendJson(res, 200, {
           ok: true,
           passed: finished.passed,
@@ -2460,6 +2607,7 @@ export function startFunDashboardServer(deps = {}) {
           salary: finished.salary ?? null,
           workers: finished.workers ?? null,
           score: finished.attempt?.score,
+          unlockedAchievements,
         });
         return;
       }

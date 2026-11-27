@@ -6,6 +6,7 @@ import { formatQmpWeeklyLeaderboard } from '../../formatters/rankCard.js';
 import { renderLeaderboardPng } from '../../formatters/rankCardImage.js';
 import { parseFunCommand } from '../router.js';
 import { FUN_COMMANDS } from '../../constants.js';
+import { announceAchievements, checkAndAnnounce } from '../helpers/announceAchievements.js';
 
 async function resolveQmpParticipants({ sock, scopeKey, identityMap, userJid }) {
   const members = await listCanonicalGroupParticipantJids(sock, scopeKey, identityMap);
@@ -80,6 +81,7 @@ export async function handleQmpCommand({
   mentionedJids = [],
   sock,
   identityMap,
+  achievementService = null,
 }) {
   if (!qmpService) {
     await reply('QMP indisponível no momento.');
@@ -245,6 +247,46 @@ export async function handleQmpCommand({
         nameOf: label,
       })
     );
+    if (achievementService) {
+      if (Array.isArray(closed.unlockedAchievements)) {
+        for (const item of closed.unlockedAchievements) {
+          if (item?.userJid && Array.isArray(item.unlocked) && item.unlocked.length) {
+            await announceAchievements({
+              achievementService,
+              unlocked: item.unlocked,
+              userJid: item.userJid,
+              getContactDisplayName,
+              reply,
+              funConfig,
+            });
+          }
+        }
+      } else if (
+        closed.unlockedAchievements === undefined &&
+        Number(closed.totalVotes) >= 3 &&
+        Array.isArray(closed.tally) &&
+        closed.tally.length
+      ) {
+        const topVotes = Number(closed.tally[0]?.votes) || 0;
+        if (topVotes > 0) {
+          const winners = closed.tally
+            .filter((r) => Number(r.votes) === topVotes && r.userJid)
+            .map((r) => r.userJid);
+          for (const winnerJid of winners) {
+            await checkAndAnnounce({
+              achievementService,
+              userJid: winnerJid,
+              scopeKey,
+              event: 'qmp_win',
+              ctx: { totalVotes: Number(closed.totalVotes) },
+              funConfig,
+              getContactDisplayName,
+              reply,
+            });
+          }
+        }
+      }
+    }
     return { handled: true, sub: 'close', closed: true };
   }
 

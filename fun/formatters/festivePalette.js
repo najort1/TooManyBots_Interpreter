@@ -282,6 +282,24 @@ export const COMMAND_BASE = Object.freeze({
     danger: '#f87171',
     symbol: 'wallet',
   }),
+  achievements: Object.freeze({
+    id: 'achievements',
+    title: 'Rank Conquistas',
+    canvas: '#160d24',
+    raise: '#221438',
+    raise2: '#3b1d66',
+    border: '#fbbf24',
+    accent: '#fbbf24',
+    accent2: '#c084fc',
+    text: '#fefce8',
+    muted: '#e9d5ff',
+    medal1: '#fde047',
+    medal2: '#e2e8f0',
+    medal3: '#fb923c',
+    success: '#4ade80',
+    danger: '#f87171',
+    symbol: 'trophy',
+  }),
 });
 
 /**
@@ -320,4 +338,5 @@ export const LEADERBOARD_THEMES = Object.freeze({
   coins: COMMAND_BASE.coins,
   messages: COMMAND_BASE.messages,
   casino: COMMAND_BASE.casino,
+  achievements: COMMAND_BASE.achievements,
 });

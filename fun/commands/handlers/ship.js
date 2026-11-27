@@ -2,6 +2,7 @@ import { resolveUserTarget } from '../../utils/mentions.js';
 import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf, displayNameOnly } from '../../utils/userLabel.js';
 import { flavorWithLore } from '../../utils/flavorLore.js';
+import { announceAchievements } from '../helpers/announceAchievements.js';
 
 export async function handleShipCommand({
   userJid,
@@ -20,6 +21,7 @@ export async function handleShipCommand({
   flavorService,
   groupMemoryService,
   profileService,
+  achievementService = null,
 }) {
   const contacts = typeof listContacts === 'function' ? listContacts() : [];
   const mentions = Array.isArray(mentionedJids) ? [...mentionedJids] : [];
@@ -113,6 +115,7 @@ export async function handleShipCommand({
   const bar = '█'.repeat(filled) + '░'.repeat(barLen - filled);
 
   let extra = null;
+  let missionRes = null;
   if (typeof socialHooks?.onSocialPair === 'function') {
     const hook = socialHooks.onSocialPair({
       scopeKey,
@@ -121,6 +124,7 @@ export async function handleShipCommand({
       kind: 'ship',
       funConfig,
     });
+    missionRes = hook?.mission || null;
     if (hook?.eventBonus) {
       extra = `⚡ Evento cross-panelinha: +${hook.eventBonus.bonusCoins} coins pra ambos`;
     }
@@ -160,6 +164,19 @@ export async function handleShipCommand({
   ].filter(Boolean);
 
   await reply(messageLines.join('\n'));
+  if (achievementService && missionRes?.completed && missionRes.unlockedAchievements?.length) {
+    for (const entry of missionRes.unlockedAchievements) {
+      if (!entry?.userJid || !entry?.unlocked?.length) continue;
+      await announceAchievements({
+        achievementService,
+        unlocked: entry.unlocked,
+        userJid: entry.userJid,
+        getContactDisplayName,
+        reply,
+        funConfig,
+      });
+    }
+  }
   // diagnosis é mantido em result para consumidores programáticos/APIs,
   // mesmo não sendo exibido em messageLines (onde usamos flavor text dinâmico de LLM).
   return { handled: true, result: { ok: true, percent, label, diagnosis } };

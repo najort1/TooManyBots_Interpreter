@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { getPublicBaseUrl } from '../utils/publicUrl.js';
+import { nameOf } from '../utils/userLabel.js';
 import { createQuizRoyaleEngine } from './engines/quizRoyaleEngine.js';
 import { createGridCtfEngine } from './engines/gridCtfEngine.js';
 import { createKingOfTheHillEngine } from './engines/kingOfTheHillEngine.js';
@@ -47,10 +48,12 @@ export const ROOM_STATUS = Object.freeze({
 export function createGameManager({
   factionRepository,
   accountRepository,
+  achievementService = null,
   funConfig = {},
   sendGroupMessage = async () => {},
   now = Date.now,
   getConfig = null,
+  getContactDisplayName = null,
 } = {}) {
   /** @type {Map<string, object>} */
   const rooms = new Map();
@@ -490,11 +493,72 @@ export function createGameManager({
       '_Parabéns a todos os participantes!_',
     ].filter(Boolean).join('\n');
 
+    // Conquistas da partida multiplayer (best-effort)
+    const activeFunConfig =
+      (typeof getConfig === 'function' ? getConfig() : null) || funConfig || {};
+    const playersCount = room.players.size;
+    const achievementAnnouncements = [];
+    if (
+      achievementService &&
+      !room.isTest &&
+      playersCount >= 2 &&
+      winningFaction &&
+      activeFunConfig.achievementsEnabled !== false
+    ) {
+      try {
+        const winnerJids = new Set(
+          Array.isArray(winningFaction.members) ? winningFaction.members.filter(Boolean) : []
+        );
+        if (!winnerJids.size) {
+          for (const p of room.players.values()) {
+            if (p.faction?.id === winningFaction.id && p.userJid) {
+              winnerJids.add(p.userJid);
+            }
+          }
+        }
+        const resolveWinnerLabel = (jid) => {
+          const fromContact =
+            typeof getContactDisplayName === 'function' ? getContactDisplayName(jid) : '';
+          if (fromContact) return fromContact;
+          return room.players.get(jid)?.username || '';
+        };
+        for (const winnerJid of winnerJids) {
+          try {
+            const unlocked =
+              achievementService.check(
+                winnerJid,
+                room.scopeKey,
+                'game_event_win',
+                { playersCount },
+                activeFunConfig,
+                room.finishedAt || now()
+              ) || [];
+            if (unlocked.length) {
+              const label = nameOf(resolveWinnerLabel, winnerJid);
+              const text = achievementService.formatAnnounce(unlocked, label);
+              if (text) achievementAnnouncements.push(text);
+            }
+          } catch {
+            // best-effort por vencedor
+          }
+        }
+      } catch {
+        // best-effort: conquista nunca quebra finishGame
+      }
+    }
+
     if (room.announce && !room.isTest) {
       try {
         await sendGroupMessage(room.scopeKey, winMsg);
       } catch (err) {
         console.error('[gameManager] Erro ao enviar resultado no grupo:', err?.message || err);
+      }
+      if (achievementAnnouncements.length) {
+        try {
+          await sendGroupMessage(room.scopeKey, achievementAnnouncements.join('\n\n'));
+        } catch (err) {
+          console.error('[gameManager] Erro ao enviar conquista no grupo:', err?.message || err);
+        }
       }
     }
 

@@ -7,6 +7,7 @@ export function createMissionService({
   factionRepository,
   repository,
   bridgeService = null,
+  achievementService = null,
 } = {}) {
   if (!missionRepository) throw new Error('[fun/missionService] missionRepository required');
   if (!factionRepository) throw new Error('[fun/missionService] factionRepository required');
@@ -92,6 +93,7 @@ export function createMissionService({
     kind,
     otherJid = '',
     now = Date.now(),
+    funConfig = {},
   }) {
     const mission = missionRepository.getActive(scopeKey, now);
     if (!mission) return { ok: false, reason: 'no-mission' };
@@ -142,16 +144,23 @@ export function createMissionService({
     let next = missionRepository.updateProgress(mission.id, progress, now);
 
     if (allGoalsDone(next)) {
-      next = completeAndReward(next, now);
-      return { ok: true, mission: next, updated: true, completed: true };
+      const rewardRes = completeAndReward(next, now, funConfig);
+      return {
+        ok: true,
+        mission: rewardRes.mission,
+        updated: true,
+        completed: true,
+        unlockedAchievements: rewardRes.unlockedAchievements,
+      };
     }
 
     return { ok: true, mission: next, updated: true, completed: false };
   }
 
-  function completeAndReward(mission, now = Date.now()) {
+  function completeAndReward(mission, now = Date.now(), funConfig = {}) {
     const completed = missionRepository.complete(mission.id, now);
     const reward = Math.floor(Number(mission.rewardEach) || 30);
+    const unlockedByMember = [];
     for (const m of mission.members || []) {
       repository.addCoins({
         userJid: m.userJid,
@@ -173,8 +182,29 @@ export function createMissionService({
           });
         }
       }
+      if (achievementService) {
+        try {
+          const unlocked =
+            achievementService.check(
+              m.userJid,
+              mission.scopeKey,
+              'mission_complete',
+              { recheckCoins: true },
+              funConfig,
+              now
+            ) || [];
+          if (unlocked.length) {
+            unlockedByMember.push({ userJid: m.userJid, unlocked });
+          }
+        } catch {
+          /* best-effort: não interrompe premiação dos demais membros */
+        }
+      }
     }
-    return completed;
+    return {
+      mission: completed,
+      unlockedAchievements: unlockedByMember,
+    };
   }
 
   function statusForUser(scopeKey, userJid, now = Date.now()) {
