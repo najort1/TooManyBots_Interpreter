@@ -12,6 +12,7 @@ import { getLlmFeaturesStatus, normalizeLlmFeatures, normalizeLlmModels, resolve
 import { listProviders, detectProviderFromUrl } from '../llm/providers.js';
 import { createHouseRealtimeHub } from '../services/houseRealtimeService.js';
 import { getPublicBaseUrl } from '../utils/publicUrl.js';
+import { syncGroupSubjects } from '../utils/groupNameSync.js';
 import { createGameRoutes, DEFAULT_GAME_TEST_KEY } from '../games/routes.js';
 import { GAME_TYPES } from '../games/gameManager.js';
 import {
@@ -108,6 +109,18 @@ export function startFunDashboardServer(deps = {}) {
     typeof deps.isSocketReady === 'function'
       ? deps.isSocketReady
       : () => Boolean(getSock()?.user?.id || getSock()?.authState?.creds?.me?.id);
+
+  // Auto-cura do nome real do grupo (subject vive em groupMetadata, não no
+  // contacts do Baileys). Evita tentar o mesmo JID a cada request quando o nome
+  // não vem — bot fora do grupo, socket instável, etc.
+  const GROUP_NAME_ATTEMPT_TTL_MS = 5 * 60_000;
+  const groupNameAttempts = new Map();
+  function shouldAttemptGroupNameSync(jid, now = Date.now()) {
+    const last = groupNameAttempts.get(jid) || 0;
+    if (last && now - last < GROUP_NAME_ATTEMPT_TTL_MS) return false;
+    groupNameAttempts.set(jid, now);
+    return true;
+  }
 
   if (!funModule?._services) {
     throw new Error('[fun/dashboard] funModule com _services é obrigatório');
@@ -1352,6 +1365,27 @@ export function startFunDashboardServer(deps = {}) {
         const isAdmin = hasAdminAccess(req);
         const cfg = getConfig();
         const jids = Array.isArray(cfg.groupWhitelistJids) ? cfg.groupWhitelistJids : [];
+
+        // Nome real do grupo: se ainda não está persistido (ex.: grupo incluído
+        // na whitelist depois da conexão), busca uma vez e grava. Da próxima vez
+        // em diante é leitura direta de contact_profiles.
+        const missingNames = jids.filter(
+          (jid) => jid && !getContactDisplayName(jid) && shouldAttemptGroupNameSync(jid)
+        );
+        if (missingNames.length && isSocketReady()) {
+          try {
+            await syncGroupSubjects({
+              sock: getSock?.(),
+              jids: missingNames,
+              source: 'fun-dashboard-groups',
+              timeoutMs: 1_500,
+              logger: console,
+            });
+          } catch {
+            // mantém o fallback "Grupo •NNNNNN"; nunca quebra a listagem
+          }
+        }
+
         const groups = jids.map((jid) => {
           const settings = groupRepository.getGroupSettings(jid);
           const players = repository.countUsersInScope(jid);
