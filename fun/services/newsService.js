@@ -1,6 +1,6 @@
 /** Jornal das 23:59 — resumo conversacional de cada grupo. */
 
-import { collectDayConversation, conversationToSnapshotPayload } from './news/newsFacts.js';
+import { collectDayConversation, conversationToSnapshotPayload, dayBoundsInTimeZone } from './news/newsFacts.js';
 import { renderEdition } from './news/newsRender.js';
 import { composeLlmBits } from './news/newsLlm.js';
 import { createNewsCommentatorService, buildNewsQmpQuestion, formatNewsQmpAnnouncement } from './news/newsCommentatorService.js';
@@ -124,12 +124,18 @@ export function createNewsService({
   quoteQuizRepository = null,
   lettersRepository = null,
   imageGenerationService = null,
+  profileService = null,
+  profileRepository = null,
+  getProfileService = null,
 } = {}) {
   const resolveCurrentPersonaService = () =>
     personaService || (typeof getPersonaService === 'function' ? getPersonaService() : null);
 
   const resolveCurrentTtsService = () =>
     ttsService || (typeof getTtsService === 'function' ? getTtsService() : null);
+
+  const resolveCurrentProfileService = () =>
+    profileService || (typeof getProfileService === 'function' ? getProfileService() : null);
 
   const resolvedCommentatorService =
     commentatorService ||
@@ -397,6 +403,21 @@ export function createNewsService({
       resolvedCommentatorService?.resolveCommentator?.(scopeKey, { now, mood: conversation?.mood }) || null;
     const currentPersonaService = resolveCurrentPersonaService();
 
+    // Eventos diários do escopo no dia do jornal
+    const dayBounds = dayBoundsInTimeZone(now, timeZone);
+    let dailyEvents = [];
+    try {
+      if (typeof newsRepository?.listSince === 'function') {
+        dailyEvents = Array.isArray(newsRepository.listSince(scopeKey, dayBounds.since))
+          ? newsRepository.listSince(scopeKey, dayBounds.since)
+          : [];
+      }
+    } catch {
+      dailyEvents = [];
+    }
+
+    const currentProfileService = resolveCurrentProfileService();
+
     // Capa visual por IA: decola EM PARALELO com a composição do texto
     // (janela 23:59–00:04 é apertada). Prazo TOTAL (groupNewsCoverTimeoutMs,
     // padrão 90s) porque o backend de imagem pode tentar vários modelos em
@@ -417,6 +438,11 @@ export function createNewsService({
             commentator,
             funConfig,
             now,
+            dailyEvents,
+            profileService: currentProfileService,
+            profileRepository,
+            statsRepository,
+            groupMemoryService,
           }),
           coverDeadlineMs
         )
@@ -502,6 +528,7 @@ export function createNewsService({
           conversation,
           ttsService: effectiveTts,
           funConfig,
+          logger: console,
         });
         if (audioResult?.ok && audioResult.buffer) {
           audio = audioResult;
