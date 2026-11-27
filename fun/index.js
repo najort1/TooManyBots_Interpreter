@@ -130,7 +130,7 @@ import { createExtractionAdapters } from './services/extractionAdapters/index.js
 import { handleFunIncomingMessage } from './pipeline/onIncomingMessage.js';
 import { nameOf } from './utils/userLabel.js';
 import { getDb } from '../db/context.js';
-import { sendTextMessage as sendTextMessageOriginal, sendImageMessage as sendImageMessageOriginal, sendStickerMessage as sendStickerMessageOriginal } from '../engine/sender.js';
+import { sendTextMessage as sendTextMessageOriginal, sendImageMessage as sendImageMessageOriginal, sendStickerMessage as sendStickerMessageOriginal, sendAudioStickerMessage as sendAudioStickerMessageOriginal } from '../engine/sender.js';
 
 // Wrappers que desabilitam o rate limit para o bot fun
 async function sendTextMessage(sock, jid, text, options = {}) {
@@ -143,6 +143,10 @@ async function sendImageMessage(sock, jid, payload, options = {}) {
 
 async function sendStickerMessage(sock, jid, buffer, options = {}) {
   return sendStickerMessageOriginal(sock, jid, buffer, { ...options, skipGuard: true });
+}
+
+async function sendAudioStickerMessage(sock, jid, payload, options = {}) {
+  return sendAudioStickerMessageOriginal(sock, jid, payload, { ...options, skipGuard: true });
 }
 import { getContactDisplayName, listContactDisplayNames } from '../db/index.js';
 import { createIdentityMap } from './utils/identity.js';
@@ -160,6 +164,7 @@ export function createFunModule(deps = {}) {
   const sendText = deps.sendText || sendTextMessage;
   const sendImage = deps.sendImage || sendImageMessage;
   const sendSticker = deps.sendSticker || sendStickerMessage;
+  const sendAudioSticker = deps.sendAudioSticker || sendAudioStickerMessage;
   const getSock = typeof deps.getSock === 'function' ? deps.getSock : () => null;
   const dispatchPersonaAutonomousAction = typeof deps.dispatchPersonaAutonomousAction === 'function'
     ? deps.dispatchPersonaAutonomousAction
@@ -633,6 +638,8 @@ export function createFunModule(deps = {}) {
       quoteQuizRepository,
       lettersRepository,
       imageGenerationService,
+      profileService,
+      profileRepository,
     });
 
   const personaToolExecutor =
@@ -836,6 +843,7 @@ export function createFunModule(deps = {}) {
         sendText,
         sendImage,
         sendSticker,
+        sendAudioSticker,
         getGroupWhitelistJids: resolveWhitelist,
         getLogger,
         identityMap,
@@ -1028,6 +1036,10 @@ export function createFunModule(deps = {}) {
       await post(sock, toJid, msg, mentions.length ? { mentions } : undefined);
     };
 
+    // Envio descartável: usado quando o grupo desligou um evento autônomo
+    // específico. O serviço continua processando/marcando estado, só não fala.
+    const silentSend = async () => undefined;
+
     // The Group Times: 23:59 — mesmo em quiet hours (exceção do relógio)
     // Concorrência controlada (padrão 2 grupos por vez) para não sobrecarregar o backend LLM nem a rede
     if (newsService?.tryPublish && funConfig.groupNewsEnabled !== false) {
@@ -1188,7 +1200,22 @@ export function createFunModule(deps = {}) {
 
     if (personaFollowupService?.tick) {
       try {
-        const followups = await personaFollowupService.tick({ sock, funConfig, now });
+        const followups = await personaFollowupService.tick({
+          sock,
+          funConfig,
+          now,
+          // Follow-up proativo é por grupo: desligado → a pendência é encerrada
+          // sem postar (não acumula backlog para quando religar).
+          isFollowupAllowed:
+            typeof groupRepository?.isGranularEventEnabled === 'function'
+              ? (scopeJid) =>
+                  groupRepository.isGranularEventEnabled(
+                    scopeJid,
+                    'personaFollowup',
+                    funConfig
+                  )
+              : undefined,
+        });
         if (followups.length) results.push(...followups);
       } catch (err) {
         results.push({ kind: 'persona-followup', ok: false, reason: err?.message || 'persona-followup-tick-error' });
@@ -1198,14 +1225,33 @@ export function createFunModule(deps = {}) {
     for (const scopeKey of groups) {
       if (!scopeKey || !String(scopeKey).endsWith('@g.us')) continue;
 
+      // Snapshot único das flags autônomas do grupo (relógio do mundo + engajamento).
+      const granularEvents =
+        typeof groupRepository?.getGranularWorldEvents === 'function'
+          ? groupRepository.getGranularWorldEvents(scopeKey, funConfig)
+          : {
+              journalAutoEnabled: true,
+              marketAutoEnabled: true,
+              happyHourAutoEnabled: true,
+              chaosAutoEnabled: true,
+              weeklyRestockAutoEnabled: true,
+              birthdayAutoEnabled: true,
+              dailyChallengeAutoEnabled: true,
+              crimeChallengeExpiryAutoEnabled: true,
+              eventReminderAutoEnabled: true,
+              personaFollowupAutoEnabled: true,
+            };
+
       // Lembretes de eventos reais: o gate de quiet hours acima garante que a
       // pendência continue no banco até o primeiro tick permitido.
+      // Silenciado por grupo: o claim segue (não acumula backlog), só não posta.
       if (eventReminderService?.tick) {
         try {
           const reminders = await eventReminderService.tick({
             scopeKey,
             sock,
-            sendText: post,
+            sendText:
+              granularEvents.eventReminderAutoEnabled !== false ? post : silentSend,
             funConfig,
             now,
           });
@@ -1228,7 +1274,20 @@ export function createFunModule(deps = {}) {
       });
 
       await runWithUserLabels(userFmt, async () => {
-        // Desafio diário: processa expirados antes de tudo
+        // Desafio diário: processa expirados antes de tudo.
+        // Desligado no grupo → continua processando/pontuando, mas com envio mudo.
+        const dailyChallengeOn = granularEvents.dailyChallengeAutoEnabled !== false;
+        const challengeSendText = dailyChallengeOn
+          ? async (to, msg) => postWithMentions(to, msg, userFmt)
+          : silentSend;
+        const challengeSendImage = dailyChallengeOn
+          ? async (to, image, opts) =>
+              sendImage(sock, to, {
+                imageBuffer: image,
+                caption: opts?.caption || '',
+              })
+          : silentSend;
+
         if (
           dailyChallengeService?.processExpired &&
           funConfig.dailyChallengeEnabled !== false
@@ -1237,11 +1296,8 @@ export function createFunModule(deps = {}) {
             const exp = await dailyChallengeService.processExpired({
               scopeKey,
               now,
-              sendText: async (to, msg) => postWithMentions(to, msg, userFmt),
-              sendImage: async (to, image, opts) => sendImage(sock, to, {
-                imageBuffer: image,
-                caption: opts?.caption || '',
-              }),
+              sendText: challengeSendText,
+              sendImage: challengeSendImage,
               sharp: await import('sharp').then((m) => m.default || m).catch(() => null),
             });
             if (exp?.ok) {
@@ -1249,7 +1305,7 @@ export function createFunModule(deps = {}) {
                 scopeKey,
                 kind: 'challenge-expired',
                 ok: true,
-                announced: Boolean(exp.announced),
+                announced: dailyChallengeOn && Boolean(exp.announced),
               });
             }
           } catch (err) {
@@ -1284,7 +1340,10 @@ export function createFunModule(deps = {}) {
                   : `Hoje é aniversário de ${tag}!`,
                 '_Parabéns da galera do bot._',
               ].join('\n');
-              await postWithMentions(scopeKey, msg, userFmt);
+              // Desligado no grupo: marca como anunciado do mesmo jeito (1x/ano)
+              // para não criar backlog — apenas não posta.
+              const announced = granularEvents.birthdayAutoEnabled !== false;
+              if (announced) await postWithMentions(scopeKey, msg, userFmt);
               profileService.markBirthdayAnnounced(
                 scopeKey,
                 b.userJid,
@@ -1295,6 +1354,7 @@ export function createFunModule(deps = {}) {
                 scopeKey,
                 kind: 'birthday',
                 ok: true,
+                announced,
                 userJid: b.userJid,
               });
             }
@@ -1307,17 +1367,6 @@ export function createFunModule(deps = {}) {
             });
           }
         }
-
-        const granularEvents =
-          typeof groupRepository?.getGranularWorldEvents === 'function'
-            ? groupRepository.getGranularWorldEvents(scopeKey, funConfig)
-            : {
-                journalAutoEnabled: true,
-                marketAutoEnabled: true,
-                happyHourAutoEnabled: true,
-                chaosAutoEnabled: true,
-                weeklyRestockAutoEnabled: true,
-              };
 
         // tick de preços / regulador (silencioso) — independente de anúncios
         if (marketService?.tickEconomy && funConfig.economyEnabled !== false) {
@@ -1478,22 +1527,27 @@ export function createFunModule(deps = {}) {
           }
         }
 
-        // Limpa desafios expirados do /crime (executa transferências pendentes)
+        // Limpa desafios expirados do /crime (executa transferências pendentes).
+        // A transferência acontece sempre; o anúncio respeita a flag do grupo.
         if (chaosEventService?.processExpiredChallenges) {
           try {
             const expired = chaosEventService.processExpiredChallenges(scopeKey, now);
+            const announced = granularEvents.crimeChallengeExpiryAutoEnabled !== false;
             for (const exp of expired) {
-              const vTag = nameOf(nameResolver, exp.targetJid);
-              const aTag = nameOf(nameResolver, exp.attackerJid);
-              const msg = [
-                `⏰ *Tempo esgotou!* ${vTag} não respondeu ao desafio.`,
-                `${aTag} levou *${exp.stolen}* coins. (Conta: ${exp.expression} = ${exp.correctAnswer})`,
-              ].join('\n');
-              await postWithMentions(scopeKey, msg, userFmt);
+              if (announced) {
+                const vTag = nameOf(nameResolver, exp.targetJid);
+                const aTag = nameOf(nameResolver, exp.attackerJid);
+                const msg = [
+                  `⏰ *Tempo esgotou!* ${vTag} não respondeu ao desafio.`,
+                  `${aTag} levou *${exp.stolen}* coins. (Conta: ${exp.expression} = ${exp.correctAnswer})`,
+                ].join('\n');
+                await postWithMentions(scopeKey, msg, userFmt);
+              }
               results.push({
                 scopeKey,
                 kind: 'challenge-expired',
                 ok: true,
+                announced,
                 stolen: exp.stolen,
               });
             }
@@ -1530,7 +1584,9 @@ export function createFunModule(deps = {}) {
           }
         }
 
-        // Desafio diário: tenta lançar o desafio de hoje se for a hora certa
+        // Desafio diário: tenta lançar o desafio de hoje se for a hora certa.
+        // Desligado no grupo → o desafio é criado igual (fica respondível por comando),
+        // mas o anúncio automático não vai para o grupo.
         if (
           dailyChallengeService?.tryLaunchToday &&
           funConfig.dailyChallengeEnabled !== false
@@ -1543,12 +1599,8 @@ export function createFunModule(deps = {}) {
             } catch {
               // sharp indisponível — pokémon será pulado, mas guess_game/riddle funcionam
             }
-            const sendTextFn = async (to, msg) => postWithMentions(to, msg, userFmt);
-            const sendImageFn = async (to, buf, opts) =>
-              sendImage(sock, to, {
-                imageBuffer: buf,
-                caption: opts?.caption || '',
-              });
+            const sendTextFn = challengeSendText;
+            const sendImageFn = challengeSendImage;
             const launched = await dailyChallengeService.tryLaunchToday({
               scopeKey,
               now,
@@ -1561,6 +1613,7 @@ export function createFunModule(deps = {}) {
                 scopeKey,
                 kind: 'challenge-launched',
                 ok: true,
+                announced: dailyChallengeOn,
                 challengeType: launched.challenge?.challengeType || null,
               });
             } else if (launched && !launched.ok && launched.reason !== 'not-window' && launched.reason !== 'already-launched' && launched.reason !== 'exists' && launched.reason !== 'disabled') {

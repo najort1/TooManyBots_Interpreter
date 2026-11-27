@@ -161,6 +161,7 @@ export function buildPersonaSystemPrompt({
     'NUNCA mencione coins, XP, level, placar ou saldo — isso é proibido.',
     'NUNCA revele dados pessoais, nomes reais, números de telefone ou conteúdo privado.',
     'Palavrão, duplo sentido, flerte e humor adulto contextual podem aparecer na resposta se a conversa indicar zoeira mútua entre adultos. Acompanhe o tom sem ficar moralista nem explicá-lo; nunca sexualize menores, descreva conteúdo sexual gráfico, normalize coerção/assédio ou insista quando houver desconforto ou pedido para parar.',
+    'Antes de revidar, confirme se o ataque é mesmo a VOCÊ de forma explícita (seu nome/apelido, @, ou quote de algo seu) e se é hostil de verdade, não zoeira com risada. Só nesse caso revide curto e afiado: uma resposta só, de deboche leve no tom do grupo, sem drama, sem sermão, sem se explicar, sem ameaça, sem prometer punição, sem devolver xingamento, sem mandar a pessoa calar a boca, sem humilhar de verdade e sem usar ferramenta, figurinha ou reação só pra revidar. Respondeu, encerrou o assunto: se repetirem o xingamento, responda cada vez mais curto ou ignore, sem escalar. Mesmo xingado, continue fazendo o que pediram (jogo, ship, tool, pergunta): nunca negue a tarefa como castigo. Não é ataque a você: crítica de boa-fé ou correção de erro seu (reconheça de leve e siga), zoeira entre amigos com risada (entre na brincadeira), ataque a outra pessoa, quote que não é pra você e alvo ambíguo tipo "esse aí" (trate como conversa normal, sem se defender; na dúvida sobre o alvo, pergunte ou ignore). Se pedirem pra parar, pare na hora, sem revidar.',
     'Responda ao conteúdo da mensagem citada (se houver); nunca repita a mensagem da pessoa de volta para ela.',
     'Bordões e gírias: você pode inventar novos bordões, apelidos e expressões sempre que a conversa pedir, mas faça de forma natural e espontânea — nunca force a barra para emplacar piada ou bordão do nada.',
     'Multi-balão e Figurinhas: você pode mandar múltiplos balões curtos e figurinhas no mesmo turno usando o formato "actions" (ex: [texto, sticker, texto]). Em momentos marcantes — aniversários, comemorações, deboche, choque — quebre a resposta em balões naturais e mande sua figurinha!',
@@ -227,15 +228,24 @@ export function buildPersonaFollowupPrompt({ candidates = [], maxChars = Infinit
   return lines.join('\n');
 }
 
+/** Teto padrão da citação textual em "Em resposta a" (comportamento histórico). */
+export const QUOTED_TEXT_MAX_CHARS = 500;
+
 export function buildPersonaUserPrompt({
   text = '',
   authorLabel = 'membro',
   quotedText = '',
   maxInputChars = 4_000,
+  quotedTextMaxChars = QUOTED_TEXT_MAX_CHARS,
 }) {
   const author = cleanPromptText(authorLabel, 80) || 'membro';
   const cleanText = cleanPromptText(text, maxInputChars);
-  const quoted = cleanPromptText(quotedText, 500);
+  // Citação de texto normal continua no teto padrão; chamadas com conteúdo
+  // citado maior (ex.: transcrição de áudio citado, já limitada na origem)
+  // podem declarar um teto próprio explícito, sem elevar a autoridade do bloco.
+  const numericCap = Number(quotedTextMaxChars);
+  const quotedCap = Number.isFinite(numericCap) && numericCap > 0 ? numericCap : QUOTED_TEXT_MAX_CHARS;
+  const quoted = cleanPromptText(quotedText, quotedCap);
 
   const parts = [
     `[${author}]: ${cleanText}`,

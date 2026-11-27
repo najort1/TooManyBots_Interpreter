@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { GoogleGenAI } from '@google/genai';
 
 import { initDb } from '../db/index.js';
 import { getDb } from '../db/context.js';
+import { GEMINI_TTS_MODELS } from '../fun/constants.js';
 import {
   createGeminiTtsService,
   normalizeSpeechConfig,
@@ -371,43 +374,119 @@ test('sendNewsAudioWithRetry: desiste e retorna falha controlada após esgotar 3
   assert.match(result.reason, /Falha permanente de conexão/);
 });
 
-test('synthesizeNewsAudio: realiza retentativa automática com sucesso se a 1ª chamada ao TTS falhar', async () => {
-  let callCount = 0;
-  const mockTtsService = {
-    isAvailable: () => true,
-    synthesize: async () => {
-      callCount += 1;
-      if (callCount === 1) {
-        return { ok: false, reason: 'rate-limit-exceeded' };
+test('synthesizeNewsAudio: 429 e indisponibilidade avançam para outros modelos sem repetir chamadas', async () => {
+  const calls = [];
+  const service = createGeminiTtsService({
+    apiKey: 'test-api-key',
+    audioTranscoder: null,
+    generateClient: () => ({ models: { generateContent: async (request) => {
+      calls.push(request);
+      if (calls.length <= 2) {
+        throw Object.assign(new Error('provider error'), { status: calls.length === 1 ? 429 : 404 });
       }
-      return {
-        ok: true,
-        buffer: Buffer.from('audio-succeeded-on-retry'),
-        mimeType: 'audio/ogg; codecs=opus',
-      };
-    },
-  };
-
-  const delaysLogged = [];
-  const fakeSleep = async (ms) => {
-    delaysLogged.push(ms);
-  };
-
+      return { candidates: [{ content: { parts: [
+        { inlineData: { data: 'AAA=', mimeType: 'audio/L16;rate=24000' } },
+      ] } }] };
+    } } }),
+  });
   const result = await synthesizeNewsAudio({
     edition: { capa: 'Teste', intro: 'Intro' },
     commentator: { name: 'Doutor Fuxico', voiceName: 'Kore' },
-    ttsService: mockTtsService,
-    maxAttempts: 3,
-    delays: [15, 30],
-    sleepFn: fakeSleep,
-    logger: { warn: () => {} },
+    ttsService: service,
+    funConfig: { groupNewsAudioModel: 'gemini-3.8-flash' },
   });
 
   assert.equal(result.ok, true);
-  assert.equal(result.attempts, 2);
-  assert.equal(callCount, 2);
-  assert.equal(result.buffer.toString(), 'audio-succeeded-on-retry');
-  assert.deepEqual(delaysLogged, [15]);
+  assert.equal(result.attempts, 3);
+  assert.equal(result.model, 'gemini-3.1-flash-tts-preview');
+  assert.deepEqual(calls.map(({ model }) => model), GEMINI_TTS_MODELS.slice(0, 3));
+  for (const call of calls.slice(0, 2)) {
+    assert.deepEqual(call.contents[0].parts.map((part) => [part.speechMetadata.speaker, part.text]),
+      result.transcriptData.turns.map(({ speaker, text }) => [speaker, text]));
+    assert.match(call.contents[0].parts[1].speechMetadata.style, /relaxado e irônico/);
+    assert.equal(call.config.httpOptions.retryOptions.attempts, 1);
+  }
+  assert.deepEqual(calls[2].contents[0].parts, [{ text: result.transcriptData.prompt }]);
+});
+
+test('synthesizeNewsAudio: SDK transmite os speakers no v1beta e não repete HTTP 429', async (t) => {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({ path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()) });
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url.includes('/gemini-3.8-flash-tts:')) {
+      res.statusCode = 429;
+      res.end(JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Test quota' } }));
+      return;
+    }
+    res.end(JSON.stringify({ candidates: [{ content: { parts: [
+      { inlineData: { data: 'AAA=', mimeType: 'audio/L16;rate=24000' } },
+    ] } }] }));
+  });
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const result = await synthesizeNewsAudio({
+    edition: { capa: 'Teste do SDK' },
+    commentator: { name: 'Teste', voiceName: 'Zephyr' },
+    ttsService: createGeminiTtsService({
+      apiKey: 'test-api-key',
+      audioTranscoder: null,
+      generateClient: (apiKey) => new GoogleGenAI({ apiKey, httpOptions: { baseUrl } }),
+    }),
+    funConfig: { groupNewsAudioTimeoutMs: 4_000 },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.model, 'gemini-3.8-flash-lite-tts');
+  assert.deepEqual(requests.map(({ path }) => path), GEMINI_TTS_MODELS.slice(0, 2)
+    .map((model) => `/v1beta/models/${model}:generateContent`));
+  for (const { body } of requests) {
+    assert.deepEqual(body.generationConfig.responseModalities, ['AUDIO']);
+    assert.deepEqual(body.contents[0].parts.map((part) => part.speechMetadata?.speaker),
+      result.transcriptData.turns.map(({ speaker }) => speaker));
+  }
+});
+
+test('synthesizeNewsAudio: modelo TTS explícito vem primeiro e cada modelo só é tentado uma vez', async () => {
+  const calls = [];
+  const preferred = 'gemini-2.5-pro-preview-tts';
+  const result = await synthesizeNewsAudio({
+    ttsService: {
+      isAvailable: () => true,
+      synthesize: async (_prompt, { model, maxRetries }) => {
+        calls.push(model);
+        assert.equal(maxRetries, 0);
+        return { ok: false, reason: 'rate-limit-exceeded' };
+      },
+    },
+    funConfig: { groupNewsAudioModel: `models/${preferred}` },
+  });
+  assert.deepEqual(calls, [preferred, ...GEMINI_TTS_MODELS.filter((model) => model !== preferred)]);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'rate-limit-exceeded');
+  assert.equal(result.attempts, GEMINI_TTS_MODELS.length);
+});
+
+test('synthesizeNewsAudio: erro permanente não dispara chamadas para outros modelos', async () => {
+  let calls = 0;
+  const result = await synthesizeNewsAudio({
+    ttsService: {
+      isAvailable: () => true,
+      synthesize: async () => {
+        calls += 1;
+        throw Object.assign(new Error('invalid request'), { status: 400 });
+      },
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'generation-error');
 });
 
 test('buildNewsAudioTranscript: âncora introduz nominalmente o comentarista com gancho fluido', () => {

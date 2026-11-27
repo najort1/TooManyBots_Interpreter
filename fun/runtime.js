@@ -18,10 +18,19 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * Timeout do probe de IA no boot. `checkZenConnectivity` dispara uma
+ * micro-completion real, então valores curtos (1,5 s) davam falso negativo em
+ * modelos com latência normal (3-8 s) e jogavam o bot no modo econômico,
+ * desligando persona, memória e eventos até o próximo restart.
+ * O próprio checkZenConnectivity limita o valor a 10 s — não adianta passar mais.
+ */
+const ZEN_BOOT_PROBE_TIMEOUT_MS = 10_000;
+
 import { initDb, getContactDisplayName, upsertContactDisplayName } from '../db/index.js';
 import { useSqliteAuthState } from '../db/authState.js';
 import { parseMessage } from '../engine/messageParser.js';
-import { sendTextMessage as sendTextMessageOriginal, sendImageMessage as sendImageMessageOriginal, sendStickerMessage as sendStickerMessageOriginal } from '../engine/sender.js';
+import { sendTextMessage as sendTextMessageOriginal, sendImageMessage as sendImageMessageOriginal, sendStickerMessage as sendStickerMessageOriginal, sendAudioStickerMessage as sendAudioStickerMessageOriginal } from '../engine/sender.js';
 import { createCommandQueueManager } from '../runtime/commandQueue.js';
 import { createOutputQueue } from '../runtime/outputQueue.js';
 import { resolveCommandQueueRouting } from './commandQueueRouting.js';
@@ -72,6 +81,11 @@ async function sendStickerMessage(sock, jid, buffer, options = {}) {
   const opts = options && typeof options === 'object' ? { ...options } : {};
   return enqueueFunOutput(jid, opts, () => sendStickerMessageOriginal(sock, jid, buffer, { ...opts, skipGuard: true }));
 }
+
+async function sendAudioStickerMessage(sock, jid, payload, options = {}) {
+  const opts = options && typeof options === 'object' ? { ...options } : {};
+  return enqueueFunOutput(jid, opts, () => sendAudioStickerMessageOriginal(sock, jid, payload, { ...opts, skipGuard: true }));
+}
 import { resolveIncomingActorJid } from '../runtime/contactUtils.js';
 import { createLidIdentityMigrationService } from '../runtime/lidIdentityMigration.js';
 import { createInstanceLock } from '../runtime/instanceLock.js';
@@ -82,6 +96,7 @@ import { runFunSetupWizard, shouldRunFunWizard } from './wizard.js';
 import { startFunDashboardServer } from './dashboard/server.js';
 import { extractMentionedJids } from './utils/mentions.js';
 import { loadGroupIdentity, looksLikeOpaqueLid, resolveContactIdentity } from './utils/identity.js';
+import { syncGroupSubjects, syncGroupSubjectsFromEvents } from './utils/groupNameSync.js';
 import { createAuditBus } from './tui/auditBus.js';
 import { createRenderer } from './tui/renderer.js';
 import { createFunTui } from './tui/index.js';
@@ -393,7 +408,9 @@ export async function startFunBot(options = {}) {
     console.log('[fun] Modo de IA: MODO ECONÔMICO (100% templates estáticos em pt-BR, latência zero)');
   } else {
     try {
-      const zenCheck = await checkZenConnectivity(config, { timeoutMs: 1500 });
+      // O probe dispara uma micro-completion real: 1,5 s era curto demais e
+      // derrubava modelos com latência normal (3-8 s) para o modo econômico.
+      const zenCheck = await checkZenConnectivity(config, { timeoutMs: ZEN_BOOT_PROBE_TIMEOUT_MS });
       if (zenCheck.online) {
         console.log(`[fun] Modo de IA: ONLINE via ${zenCheck.baseUrl} (modelo: ${zenCheck.model})`);
       } else {
@@ -443,6 +460,7 @@ export async function startFunBot(options = {}) {
     sendText: sendTextMessage,
     sendImage: sendImageMessage,
     sendSticker: sendStickerMessage,
+    sendAudioSticker: sendAudioStickerMessage,
     dispatchPersonaAutonomousAction: async ({ sock, scopeKey, action, quoteSource, messageKey }) => {
       const priority = 'flavor';
       const coalesceKey = `persona-autonomy:${scopeKey}`;
@@ -1136,6 +1154,8 @@ export async function startFunBot(options = {}) {
       // Alguns estados multi-device marcam user sem emitir open de novo
       if (isSocketReady(sock)) {
         openGate?.signalOpen('user-ready');
+        // Backfill best-effort: nomes de grupo para o dashboard.
+        void syncGroupNamesForWhitelist(sock);
       }
     });
 
@@ -1151,6 +1171,42 @@ export async function startFunBot(options = {}) {
       }
       return persistedCount;
     };
+
+    /**
+     * Backfill dos nomes de grupo da whitelist. O subject só é obtido via
+     * groupMetadata (uma chamada bulk quando o socket suporta), então roda uma
+     * vez por conexão, sem bloquear o handler de conexão.
+     */
+    const groupNameSyncState = { generation: -1, running: false };
+    async function syncGroupNamesForWhitelist(activeSocket) {
+      if (!activeSocket || groupNameSyncState.running) return;
+      if (groupNameSyncState.generation === socketGeneration) return;
+
+      groupNameSyncState.running = true;
+      groupNameSyncState.generation = socketGeneration;
+      try {
+        const whitelist = Array.isArray(config?.groupWhitelistJids)
+          ? config.groupWhitelistJids
+          : [];
+        const result = await syncGroupSubjects({
+          sock: activeSocket,
+          jids: whitelist,
+          source: 'fun-runtime-group-metadata',
+          logger: console,
+        });
+        if (result.persisted > 0) {
+          console.log(
+            `[fun] nomes de grupos sincronizados: ${result.persisted}/${result.attempted}`
+          );
+        }
+      } catch (err) {
+        // libera nova tentativa na próxima conexão
+        groupNameSyncState.generation = -1;
+        console.warn(`[fun] sync de nomes de grupos falhou: ${err?.message || err}`);
+      } finally {
+        groupNameSyncState.running = false;
+      }
+    }
 
     const syncHistoricalMessageIdentities = (messages) => {
       if (!Array.isArray(messages)) return 0;
@@ -1192,6 +1248,18 @@ export async function startFunBot(options = {}) {
     sock.ev.on('contacts.update', (contacts) => {
       if (currentGeneration !== socketGeneration) return;
       syncContacts(contacts, 'fun-runtime-contacts-update');
+    });
+
+    // Nome de grupo vive em groupMetadata().subject, não nos handlers de contato.
+    // Sem isto o dashboard não tem como exibir o nome real do grupo.
+    sock.ev.on('groups.upsert', (groups) => {
+      if (currentGeneration !== socketGeneration) return;
+      syncGroupSubjectsFromEvents(groups, { source: 'fun-runtime-groups-upsert' });
+    });
+
+    sock.ev.on('groups.update', (groups) => {
+      if (currentGeneration !== socketGeneration) return;
+      syncGroupSubjectsFromEvents(groups, { source: 'fun-runtime-groups-update' });
     });
 
     sock.ev.on('messages.upsert', ({ messages, type: upsertType }) => {

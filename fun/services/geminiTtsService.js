@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { GEMINI_TTS_MODELS } from '../constants.js';
 import { createAudioTranscoder } from '../utils/audioTranscode.js';
 
 export const GEMINI_TTS_VOICES = Object.freeze({
@@ -208,6 +209,70 @@ export function formatMultiSpeakerPrompt({
   return sections.join('\n').trim();
 }
 
+function structuredSpeechParts(opts, speakerConfigs) {
+  if (!Array.isArray(opts.transcript) || !opts.transcript.length) return null;
+  const speakers = new Set(speakerConfigs.map(({ speaker }) => speaker));
+  const parts = [];
+  for (const turn of opts.transcript) {
+    const speaker = turn?.speaker;
+    const text = String(turn?.text || '').trim();
+    if (!text || !speakers.has(speaker)) return null;
+    const style = [opts.audioProfile?.[speaker], opts.directorNote?.[speaker], turn.tone]
+      .filter(Boolean)
+      .join(' ');
+    parts.push({ text, speechMetadata: { speaker, ...(style ? { style } : {}) } });
+  }
+  return parts;
+}
+
+function classifyTtsError(error) {
+  const status = Number(error?.status || error?.statusCode || error?.code);
+  if (status === 429) return 'rate-limit-exceeded';
+  if (status === 403 || status === 404) return 'model-unavailable';
+  if (status === 408 || error?.message === 'tts-timeout') return 'tts-timeout';
+  if (status >= 500 && status <= 599) return 'provider-unavailable';
+  return 'generation-error';
+}
+
+export async function synthesizeWithTtsFallback(ttsService, text, {
+  model: configuredModel,
+  timeoutMs = 60_000,
+  logger,
+  configKey = 'modelo TTS',
+  ...options
+} = {}) {
+  const preferred = String(configuredModel || '').trim().replace(/^models\//, '');
+  const recognized = GEMINI_TTS_MODELS.includes(preferred);
+  const models = recognized
+    ? [preferred, ...GEMINI_TTS_MODELS.filter((model) => model !== preferred)]
+    : GEMINI_TTS_MODELS;
+  if (preferred && !recognized) {
+    logger?.warn?.('[geminiTts] %s não reconhecido; usando apenas modelos Gemini TTS da cascata', configKey);
+  }
+  const deadline = performance.now() + timeoutMs;
+  let lastFailure;
+  for (const [index, model] of models.entries()) {
+    const remainingMs = Math.ceil(deadline - performance.now());
+    if (remainingMs <= 0) return { ok: false, reason: 'tts-timeout', attempts: index };
+    const attempts = index + 1;
+    let result;
+    try {
+      result = await ttsService.synthesize(text, { ...options, model, timeoutMs: remainingMs, maxRetries: 0 });
+    } catch (error) {
+      result = { ok: false, reason: classifyTtsError(error) };
+    }
+    if (result?.ok && result?.buffer?.length) {
+      if (index > 0) logger?.info?.('[geminiTts] %s: áudio gerado com fallback %s', configKey, model);
+      return { ...result, model, attempts };
+    }
+    const reason = result?.reason || 'synthesis-failed';
+    lastFailure = { ok: false, reason, model, attempts };
+    logger?.warn?.('[geminiTts] %s: modelo %s (%d/%d) falhou: %s', configKey, model, attempts, models.length, reason);
+    if (!['rate-limit-exceeded', 'model-unavailable', 'provider-unavailable'].includes(reason)) break;
+  }
+  return lastFailure;
+}
+
 export function createGeminiTtsService({
   apiKey = process.env.GEMINI_API_KEY,
   generateClient = (key) => new GoogleGenAI({ apiKey: key }),
@@ -248,6 +313,7 @@ export function createGeminiTtsService({
       if (!configured) return { ok: false, reason: 'missing-api-key' };
 
       const model = opts.model || 'gemini-3.1-flash-tts-preview';
+      const needsSpeechMetadata = /^(?:models\/)?gemini-3\.8-flash(?:-lite)?-tts$/.test(model);
       const temperature = typeof opts.temperature === 'number' ? opts.temperature : 1;
       const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
         ? Number(opts.timeoutMs)
@@ -259,6 +325,11 @@ export function createGeminiTtsService({
         return { ok: false, reason: 'too-many-speakers' };
       }
 
+      const inputParts = isMultiSpeaker && needsSpeechMetadata
+        ? structuredSpeechParts(opts, speechConfig.multiSpeakerVoiceConfig.speakerVoiceConfigs)
+        : [{ text: cleanText }];
+      if (!inputParts) return { ok: false, reason: 'invalid-speech-transcript' };
+
       const safetySettings = opts.safetySettings || [
         { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
         { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
@@ -266,10 +337,11 @@ export function createGeminiTtsService({
         { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
       ];
 
-      const maxAttempts = opts.maxRetries ? Math.max(1, opts.maxRetries + 1) : 2;
+      const maxAttempts = Math.max(1, (opts.maxRetries ?? 1) + 1);
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         try {
           const ai = generateClient(apiKey);
+          const controller = new AbortController();
           const generatePromise = ai.models.generateContent({
             model,
             config: {
@@ -277,13 +349,19 @@ export function createGeminiTtsService({
               responseModalities: ['AUDIO'],
               speechConfig,
               safetySettings,
+              abortSignal: controller.signal,
+              // GenAI 3.x defaults to v1, which does not expose these TTS fields.
+              httpOptions: { apiVersion: 'v1beta', retryOptions: { attempts: 1 } },
             },
-            contents: [{ role: 'user', parts: [{ text: cleanText }] }],
+            contents: [{ role: 'user', parts: inputParts }],
           });
 
         let timer = null;
         const timeoutPromise = new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('tts-timeout')), timeoutMs);
+          timer = setTimeout(() => {
+            reject(new Error('tts-timeout'));
+            controller.abort();
+          }, timeoutMs);
         });
 
         let response;
@@ -336,9 +414,14 @@ export function createGeminiTtsService({
           isMultiSpeaker,
         };
       } catch (error) {
-        logger?.debug?.('[personaTts] synthesis attempt %d failed: %s', attempt, String(error?.message || error));
-        if (attempt >= maxAttempts) {
-          return { ok: false, reason: 'generation-error' };
+        const reason = classifyTtsError(error);
+        const status = Number(error?.status || error?.statusCode || error?.code) || null;
+        // Log status and reason, not raw SDK errors (which may contain request data).
+        logger?.warn?.('[geminiTts] model=%s tentativa %d/%d falhou: %s (HTTP %s)',
+          model, attempt, maxAttempts, reason, status ?? '-');
+        const retryable = !status || status === 408 || reason === 'provider-unavailable';
+        if (!retryable || attempt >= maxAttempts) {
+          return { ok: false, reason, ...(status ? { status } : {}) };
         }
         await new Promise((r) => setTimeout(r, 400));
       }

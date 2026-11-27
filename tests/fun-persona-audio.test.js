@@ -8,6 +8,7 @@ import { createFunPersonaRepository } from '../fun/db/funPersonaRepository.js';
 import { createPersonaService } from '../fun/services/personaService.js';
 import { createPersonaToolExecutor } from '../fun/services/personaToolExecutor.js';
 import { createGeminiTtsService } from '../fun/services/geminiTtsService.js';
+import { normalizeFunConfig } from '../fun/config.js';
 import { createIdentityMap } from '../fun/utils/identity.js';
 
 await initDb();
@@ -125,6 +126,61 @@ test('persona audio: preserva a transcrição narrada na resposta e na thread', 
     assert.equal(repository.getActiveThread(scope, { now: 1_000_000 }).context.at(-1).text, 'A resposta narrada da persona.');
   });
 });
+
+for (const mode of ['audio', 'send_voice']) {
+  test(`persona audio: ${mode} troca de modelo após HTTP 429 e envia a nota de voz`, async () => {
+    await withLiveLlm(async () => {
+      const messages = [];
+      const calls = [];
+      const spokenText = 'Uma serenata para uma noite de verão.';
+      let generations = 0;
+      const { service } = createService({
+        generateZen: async () => {
+          if (mode === 'audio') return JSON.stringify({ type: 'audio', text: spokenText });
+          return ++generations === 1
+            ? JSON.stringify({ type: 'tool_call', name: 'send_voice', arguments: { text: spokenText } })
+            : '{"type":"reply","text":"Segue a serenata!"}';
+        },
+        personaTtsService: createGeminiTtsService({
+          apiKey: 'test-key',
+          audioTranscoder: { toOggOpus: async () => Buffer.from('ogg') },
+          generateClient: () => ({ models: { generateContent: async (request) => {
+            calls.push(request);
+            if (calls.length === 1) throw Object.assign(new Error('quota'), { status: 429 });
+            return { candidates: [{ content: { parts: [
+              { inlineData: { data: 'AAA=', mimeType: 'audio/L16;rate=24000' } },
+            ] } }] };
+          } } }),
+        }),
+      });
+
+      const result = await service.tryRespond({
+        scopeKey: uniqueGroup(),
+        authorJid: '551199999999@s.whatsapp.net',
+        text: 'bot manda uma serenata em áudio',
+        messageType: 'text',
+        funConfig: normalizeFunConfig({
+          groupNewsAudioModel: 'gemini-2.5-flash-preview-tts',
+          ...(mode === 'send_voice' ? { personaTtsModel: 'gemini-3.1-flash-tts-preview', personaTtsVoice: 'Kore' } : {}),
+        }),
+        sock: socket(messages),
+        identityMap: createIdentityMap(),
+        now: 1_025_000,
+      });
+      assert.equal(result.responded, true);
+      assert.deepEqual(calls.map(({ model }) => model), mode === 'audio'
+        ? ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']
+        : ['gemini-3.1-flash-tts-preview', 'gemini-3.8-flash-tts']);
+      for (const call of calls) {
+        assert.deepEqual(call.contents[0].parts, [{ text: spokenText }]);
+        assert.equal(call.config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName,
+          mode === 'audio' ? 'Puck' : 'Kore');
+      }
+      assert.equal(messages.filter((msg) => msg.ptt).length, 1);
+      assert.ok(!messages.some((msg) => msg.text?.includes('Tentou usar (audio) mas falhou')));
+    });
+  });
+}
 
 test('persona audio: a ação narrada longa chega inteira à síntese', async () => {
   await withLiveLlm(async () => {

@@ -38,11 +38,15 @@ function normalizeContent(content) {
 /**
  * Detecta rascunho / raciocínio incompleto (comum em DeepSeek free).
  * Ex.: "Mas \"cair duro\" pode ser" · "Assim, em português"
+ *
+ * `options.minChars` ajusta o piso de tamanho (default 12). A persona
+ * conversacional passa 1: "kkkk" e "oi" são respostas legítimas de grupo.
  */
-export function looksLikeIncompleteOrMeta(text) {
+export function looksLikeIncompleteOrMeta(text, options = {}) {
   const s = String(text || '').trim();
+  const minChars = Math.max(1, Math.floor(Number(options.minChars) || 12));
   if (!s) return true;
-  if (s.length < 12) return true;
+  if (s.length < minChars) return true;
 
   // meta / planning / raciocínio em inglês (DeepSeek thinking)
   if (
@@ -280,10 +284,14 @@ export function extractJsonFromChat(data) {
  * e deixar content vazio ou com fragmento — NÃO devolver rascunho.
  * Thinking models: JSON de invent costuma estar no content ou no fim do reasoning.
  */
-export function extractChatText(data) {
+export function extractChatText(data, options = {}) {
   if (!data || typeof data !== 'object') return '';
   const choice = Array.isArray(data.choices) ? data.choices[0] : null;
   if (!choice) return '';
+
+  // Persona conversacional responde curto de propósito ("kkkk", "oi"): nesse
+  // caminho o piso de tamanho cai para 1 e só as heurísticas de lixo barram.
+  const minChars = options.allowShortText === true ? 1 : 12;
 
   const msg = choice.message || {};
   const rawContent = normalizeContent(msg.content ?? choice.text ?? '');
@@ -300,7 +308,7 @@ export function extractChatText(data) {
   if (jsonFromContent) return jsonFromContent;
 
   // 2) Content limpo (flavor pt-BR, persona texto livre) — se o content é bom, usa ele!
-  if (content && !looksLikeIncompleteOrMeta(content)) return content;
+  if (content && !looksLikeIncompleteOrMeta(content, { minChars })) return content;
 
   // 3) Se o content era vazio ou meta/incompleto, tenta JSON no reasoning (thinking models como DeepSeek)
   const jsonFromReasoning = extractJsonBlob(reasoning);
@@ -354,6 +362,12 @@ export async function openaiChatComplete({
    */
   jsonOnly = false,
   /**
+   * Persona conversacional: aceita resposta curta ("kkkk", "oi") em vez de
+   * tratá-la como rascunho. Default false — tarefas criativas continuam
+   * exigindo >= 12 caracteres para não aceitar reasoning truncado.
+   */
+  allowShortText = false,
+  /**
    * false = não envia temperature/top_p (proxy com knobs fixos).
    * max_tokens ainda é enviado (orçamento de saída da completion, não “criatividade”).
    * default true; Fun passa false via config.zenSendSamplingParams.
@@ -368,6 +382,13 @@ export async function openaiChatComplete({
   logger = null,
   logFn = null,
   configPath = undefined,
+  /**
+   * Opt-in estreito para conteúdo sensível (ex.: transcrição de áudio):
+   * mantém model/status/duração/tokens na telemetria, mas zera os previews de
+   * prompt/resposta e a mensagem de erro persistida, e suprime os logs de debug
+   * que ecoariam o conteúdo. Default false — nenhum outro turno muda.
+   */
+  redactContent = false,
 } = {}) {
   const userText = String(prompt ?? '').trim();
   const rawImages = Array.isArray(images) ? images : (images ? [images] : []);
@@ -429,7 +450,9 @@ export async function openaiChatComplete({
   const ms = Math.max(500, Math.floor(Number(timeoutMs) || 20_000));
   const timer = setTimeout(() => controller.abort(), ms);
 
-  const isDebug = isLlmDebugActive({ debugMode, debug, logger, configPath });
+  // Conteúdo sensível (transcrição) não pode ir para log de debug: nesse caminho
+  // só a telemetria agregada (model/status/duração/tokens) permanece.
+  const isDebug = isLlmDebugActive({ debugMode, debug, logger, configPath }) && !redactContent;
   const requestUrl = joinUrl(baseUrl, '/v1/chat/completions');
   const effectiveModel = String(model || DEFAULT_FUN_CONFIG.zenModel);
   const startTime = Date.now();
@@ -490,7 +513,7 @@ export async function openaiChatComplete({
         if (content && content.includes('{')) resultText = content;
       }
     } else {
-      resultText = extractChatText(data);
+      resultText = extractChatText(data, { allowShortText });
     }
 
     if (isDebug) {
@@ -525,8 +548,10 @@ export async function openaiChatComplete({
         completionTokens,
         totalTokens,
         durationMs,
-        promptPreview: userText || system,
-        responsePreview: resultText,
+        // Conteúdo sensível: previews e erro persistidos ficam vazios; o resto
+        // (model/status/tokens/duração) continua observável.
+        promptPreview: redactContent ? '' : (userText || system),
+        responsePreview: redactContent ? '' : resultText,
         errorMessage: '',
       });
     } catch {
@@ -555,9 +580,10 @@ export async function openaiChatComplete({
         completionTokens: 0,
         totalTokens: estPromptTokens,
         durationMs,
-        promptPreview: userText || system,
+        promptPreview: redactContent ? '' : (userText || system),
         responsePreview: '',
-        errorMessage: reportedErr?.message || String(reportedErr),
+        // errBody de provedor pode ecoar o prompt; no caminho redigido não persiste.
+        errorMessage: redactContent ? '' : (reportedErr?.message || String(reportedErr)),
       });
     } catch {
       // Safe ignore

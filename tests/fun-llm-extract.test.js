@@ -9,6 +9,7 @@ import {
   extractJsonBlob,
   extractJsonFromChat,
   looksLikeIncompleteOrMeta,
+  openaiChatComplete,
 } from '../fun/llm/openaiClient.js';
 import { createFlavorService } from '../fun/llm/flavorService.js';
 
@@ -287,4 +288,53 @@ test('assaultStory aceita roteiro gerado com diálogos sem cair em template fall
     if (prev !== undefined) process.env.FUN_DISABLE_LIVE_LLM = prev;
     else process.env.FUN_DISABLE_LIVE_LLM = '1';
   }
+});
+
+test('looksLikeIncompleteOrMeta: minChars libera resposta curta de persona', () => {
+  // Piso padrão (12 chars): resposta curta é rascunho.
+  assert.equal(looksLikeIncompleteOrMeta('kkkk'), true);
+  assert.equal(looksLikeIncompleteOrMeta('oi'), true);
+
+  // Persona conversacional: "kkkk"/"oi"/"tá ligado" são fala legítima de grupo.
+  assert.equal(looksLikeIncompleteOrMeta('kkkk', { minChars: 1 }), false);
+  assert.equal(looksLikeIncompleteOrMeta('oi', { minChars: 1 }), false);
+  assert.equal(looksLikeIncompleteOrMeta('tá ligado', { minChars: 1 }), false);
+  assert.equal(looksLikeIncompleteOrMeta('demorou', { minChars: 1 }), false);
+
+  // As heurísticas de lixo continuam valendo mesmo com piso 1.
+  assert.equal(looksLikeIncompleteOrMeta('em português', { minChars: 1 }), true);
+  assert.equal(looksLikeIncompleteOrMeta('outra ideia', { minChars: 1 }), true);
+  assert.equal(looksLikeIncompleteOrMeta('', { minChars: 1 }), true);
+});
+
+test('extractChatText: allowShortText aceita fala curta sem afetar JSON', () => {
+  const shortReply = { choices: [{ message: { role: 'assistant', content: 'kkkk' } }] };
+  assert.equal(extractChatText(shortReply), '', 'default segue rejeitando rascunho curto');
+  assert.equal(extractChatText(shortReply, { allowShortText: true }), 'kkkk');
+
+  // Envelope JSON da persona é devolvido inteiro nas duas configurações.
+  const envelope = { choices: [{ message: { content: '{"type":"reply","text":"oi"}' } }] };
+  assert.match(extractChatText(envelope), /"type":"reply"/);
+  assert.match(extractChatText(envelope, { allowShortText: true }), /"type":"reply"/);
+});
+
+test('openaiChatComplete: repassa allowShortText para a extração', async () => {
+  const makeFetch = (content) => async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ choices: [{ message: { role: 'assistant', content } }] }),
+    text: async () => '',
+  });
+  const base = {
+    baseUrl: 'http://127.0.0.1:1/v1',
+    model: 'bot-zap',
+    apiKey: 'test-key',
+    prompt: 'responda apenas: kkk',
+    task: 'persona-test',
+    scopeKey: 'test@scope',
+    fetchImpl: makeFetch('kkkk'),
+  };
+
+  assert.equal(await openaiChatComplete(base), '', 'sem a flag, resposta curta é descartada');
+  assert.equal(await openaiChatComplete({ ...base, allowShortText: true }), 'kkkk');
 });

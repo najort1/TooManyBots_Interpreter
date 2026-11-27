@@ -93,6 +93,76 @@ Detalhes da UI: [`fun_dashboard/README.md`](../fun_dashboard/README.md).
 
 A persona preserva os gatilhos e fallback existentes, mas agora observa mensagens de grupo para manter threads por reply, fatos explícitos e uma identidade local. A recuperação é sempre isolada por `scope_key`: fatos confirmados são separados de sinais inferidos, e registros sensíveis, suprimidos ou expirados não entram no prompt. Configure `personaMemoryEnabled` e `personaMemoryMaxContextItems` em `fun/config.user.json` para desativar ou limitar essa camada.
 
+### Áudio da persona: rota remota + contingência local (opcional)
+
+Nota de voz tem **duas camadas distintas**, e a segunda é opt-in. O fluxo **não é 100% offline**: apenas a transcrição roda local; a resposta final continua sendo uma chamada **online** de texto no mesmo alias/endpoint.
+
+1. **Rota remota multimodal (padrão, sempre primeiro).** O áudio baixado é convertido para WAV e enviado ao mesmo alias/endpoint do turno (`llmModels.persona` → `zenModel` → `bot-zap`). Se essa rota responde, nada local é executado.
+2. **Contingência local (opcional).** Só entra quando o fallback está *armado* e a rota remota **falha, dá timeout, devolve resposta inutilizável** (ou sinaliza que não ouviu o áudio via etiqueta interna) **ou** quando a conversão WAV falha. Aí o áudio **original já baixado** é transcrito localmente (whisper.cpp via filtro `whisper` do ffmpeg, CPU, sem rede) e o turno vira **uma** chamada texto-only **online** no mesmo alias/endpoint.
+
+**Fronteira de provedor**: ASR = **offline** (ffmpeg/whisper.cpp local, sem rede); resposta final = **online** (mesmo `llmModels.persona`/`zenModel`). A restrição de não sair áudio vale para a **segunda solicitação** (contingência): ela **não reenvia o anexo de áudio** — em lugar do anexo, o payload online leva só a transcrição textual como fala do membro (com o contexto normal do turno). Atenção: se o primário chegou a enviar o áudio antes de falhar/dar timeout, esse envio remoto **já aconteceu**; a contingência simplesmente não o repete.
+
+Armar (operador) — o modelo ggml **é pré-provisionado, nunca baixado em runtime**:
+
+```json
+{
+  "personaTranscribeModelPath": "C:/whisper-models/ggml-base.bin",
+  "personaAudioFallbackEnabled": true,
+  "personaTranscribeTimeoutMs": 90000,
+  "personaAudioFallbackTimeoutMs": 30000
+}
+```
+
+`TMB_WHISPER_MODEL` (ver `.env.example`) fornece o mesmo caminho por ambiente; a config explícita tem precedência.
+
+**Orçamento de ASR**: `personaTranscribeTimeoutMs` é o **orçamento TOTAL de parede** da chamada (probe + decode + whisper somam dentro dele; cada passo recebe o restante) — não é orçamento por passo. Default 90 s; a faixa mín/máx é validada na config/consumidor (5 s–180 s) e o módulo respeita o valor recebido (o módulo em si não clampa). O timeout primário do turno (`personaTimeoutMs`) não muda e a chamada texto-only mantém o teto próprio (`personaAudioFallbackTimeoutMs`, limitada também por `personaTimeoutMs`): **não há promessa de pior caso mais rápido** — no turno armado o pior caso é primário (até `personaTimeoutMs`) + ASR (até este orçamento) + texto-only (até o menor dos dois tetos).
+
+Tuning medido neste host (CPU, `ggml-base` multilíngue, totalmente offline):
+
+| áudio | orçamento | duração ASR |
+| --- | --- | --- |
+| 10,49 s | 90 s | 19,7 s |
+| 35,02 s | 120 s | 53,7 s |
+| 55,47 s | 90 s | 71,7 s |
+
+Custo ≈ **7,5 s fixos + 1,16 × duração** do áudio (+ ~12% de variância com máquina ocupada) ⇒ regra prática `orçamento ≈ 10 s + 1,5 × audio_s`. O teto de duração aceito é do módulo (**60 s**, rejeitado no probe **antes** de decodificar/transcrever, custo ~0,2–0,5 s); para cobrir 60 s com folga use 100–110 s, e em CPU fria/lenta suba até 180 s (máximo da integração). Se quiser pior caso menor, o caminho é reduzir o teto de duração aceito (limite do módulo, não exposto como knob da persona).
+
+Modelo (pré-provisionado **fora do git**; nada é baixado em runtime):
+
+- asset oficial `ggml-base.bin` multilíngue do `ggerganov/whisper.cpp` (147.951.465 bytes), ex. em `%LOCALAPPDATA%\Temp\tmb-whisper-cache\models\ggml-base.bin`;
+- URL pinada por commit: `https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin`;
+- SHA256 (LFS oid publicado pelo host): `60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe`;
+- SHA1 da tabela oficial `models/README.md` do whisper.cpp: `465707469ff3a37a2b9b8d8f89f2f99de7299dac`.
+
+Bootstrap/checagem no host (sem rede, sem chamar LLM) — são checagens **complementares**:
+
+```powershell
+# 1) o build do ffmpeg precisa ter libwhisper (o full_build do Gyan tem; build minimalista não).
+#    Linha esperada: " .. whisper  A->A  Transcribe audio using whisper.cpp."
+ffmpeg -hide_banner -filters | Select-String whisper
+
+# 2) modelo presente/legível. Isto é só stat (isFile + tamanho > 0):
+#    NÃO valida o filtro, NÃO prova que o modelo carrega e NÃO spawna processo.
+node -e "import('./fun/utils/localTranscribe.js').then(({ describeLocalTranscriber }) => console.log(describeLocalTranscriber({ modelPath: process.env.TMB_WHISPER_MODEL || '' })))"
+```
+
+Nenhuma das duas checagens prova transcrição — só um e2e com áudio real prova (ver `tests/fun-local-transcribe.test.js`, opt-in com `TMB_WHISPER_TEST_AUDIO`). Filtro ausente ⇒ reason contratual `whisper-unsupported` (sem exceção) = contingência indisponível neste host.
+
+Limites do módulo (contrato): buffer original ≤ **16 MiB**; duração real do container ≤ **60 s**; **1 transcrição ativa por processo** (concorrente recebe `busy` fail-fast, sem fila); `timeoutMs` é o wall budget único descrito acima, medido por relógio monotônico (`performance.now()`). Entrada confinada: a mídia é lida só por demuxers autônomos (`-protocol_whitelist file` + `-format_whitelist`; família MOV/MP4 com `-enable_drefs 0`). Containers aceitos: **ogg** (nota de voz/Opus do WhatsApp), **wav**, **mp3**, **aac**, família **mp4/m4a/mov** (3gp, 3g2, mj2), **matroska**, **webm**; o WAV intermediário é lido só como `wav`. Container fora da lista → `audio-unreadable` (a integração trata como falha normal e pede reenvio em texto; **não** é "aceita qualquer container"). `getLocalTranscriberStatus()` devolve `{ active, wedged }`: `wedged === true` é o **único** estado de retenção (filho não confirmou `close`); se o `close` chegar atrasado a vaga volta sozinha, e **só** um filho que nunca fecha exige restart do processo. `busy` em uso normal só indica concorrência e a vaga é liberada ao fim, com sucesso ou falha. Demais reasons (`timeout`, `whisper-failed`, `audio-*`, `model-*`, `ffmpeg-missing`, `whisper-unsupported`, `empty-transcript`) são falhas normais e reutilizáveis.
+
+Comportamento do caminho de contingência:
+
+- **Uma** tentativa primária quando armado (sem retry cego de áudio), **até uma** transcrição e **no máximo uma** chamada inicial texto-only.
+- Payload texto-only vai **sem `input_audio` e sem imagens** (mídia dispara roteamento por capability no provedor). A transcrição entra como fala do membro (nível de usuário, nunca system prompt) e o `AUDIO_INPUT_PROMPT` do caminho remoto é omitido — prompt auxiliar nunca vira utterance.
+- **Autoria**: áudio citado em reply mantém a distinção — a transcrição é conteúdo **atribuído** a quem enviou o áudio (bloco "Em resposta a"), nunca pedido/fala do autor; reply ao áudio citado **sem texto** usa o marcador neutro `(enviou uma resposta sem texto ao áudio citado)` em vez de inventar fala em primeira pessoa. Áudio próprio com texto/legenda real preserva os **dois** (texto do autor + transcrição).
+- Quote/thread/system originais são preservados; envelope, validador, filtro de recusa e tool loop continuam os mesmos.
+- **Sem duplicar mutação**: se o primário já tentou uma tool com efeito externo, o fallback é bloqueado (sem ASR, sem replay) e o bot avisa de forma **neutra** que não conseguiu terminar agora (sem afirmar que ouviu o áudio).
+- Falhas degradam para mensagem curta e explícita de reenvio em texto (ou aviso de provedor quando a transcrição funcionou mas a resposta não veio); nunca vira resposta inventada. Sem bytes locais (download falhou) a resposta determinística de reenvio só vale com o LLM da persona operante; em modo econômico/master switch desligado/feature off o turno mantém o comportamento antigo (FALLBACK_LINES) **sem** LLM novo e **sem** ASR novo.
+- **Lock de turno**: o escopo é adquirido de forma síncrona antes dos awaits de mídia e liberado no `finally` apenas se **este** turno o adquiriu; early returns (in-flight, no-trigger, cooldown) não liberam lock alheio.
+- **Privacidade**: a transcrição em si não é gravada como mensagem do usuário nem como diagnóstico de LLM — as métricas da chamada de fallback usam `redactContent` (mantêm model/status/duração/tokens e zeram previews de prompt/resposta e mensagem de erro), o log de debug não ecoa o conteúdo e os bytes originais não são retidos (usados só naquele turno). A resposta do bot, porém, é registrada no histórico/thread como qualquer outra fala e pode refletir o que foi ouvido.
+
+Operação: é **opt-in** por config/env; aplicar exige reiniciar **apenas o seu próprio bot** para reler `fun/config.user.json`/ambiente — não é deploy. **Atenção a pin antigo**: se o seu `fun/config.user.json` já declara `personaTranscribeTimeoutMs` explicitamente (por exemplo o valor antigo `25000`), esse valor explícito **vence** o novo default de 90 s — antes do próximo restart, suba o pin para `90000` (ou remova a chave para herdar o default). Valide sempre em config sintética/teste; esta correção nunca edita a config pessoal. Rollback: `personaAudioFallbackEnabled: false` desliga sem apagar o caminho; remover `personaTranscribeModelPath`/`TMB_WHISPER_MODEL` desarma de vez. Em ambos os casos o turno de áudio volta ao comportamento remoto original (com os retries antigos).
+
 ## Auto-aprimoramento de dados
 
 O auto-aprimoramento audita periodicamente dados do grupo. A LLM apenas propõe achados estruturados; ela não recebe escrita no banco. A camada determinística valida schema, escopo e evidência antes de aplicar qualquer correção.
@@ -154,6 +224,14 @@ Cascata de sabor / eventos / zoeira:
 
 O fallback Ollama está descontinuado no runtime. Testes setam `FUN_DISABLE_LIVE_LLM=1` para não bater rede.
 
+### Narração do The Group Times
+
+`groupNewsAudioModel` define o primeiro modelo a tentar (padrão: `gemini-3.8-flash-tts`). A ordem padrão de fallback é **3.8 Flash TTS → 3.8 Flash-Lite TTS → 3.1 Flash TTS Preview → 2.5 Pro Preview TTS → 2.5 Flash Preview TTS**. Se você escolher outro modelo da lista, ele vem primeiro e não é repetido. IDs fora da lista não são enviados ao Gemini.
+
+Em caso de cota (`429`) ou indisponibilidade, o jornal tenta o próximo modelo da lista, mantendo as duas vozes. Se a síntese falhar, a edição ainda é publicada em texto.
+
+As notas de voz da persona (incluindo `send_voice`) usam a mesma cascata, mas com configuração independente: `personaTtsModel` (padrão: `gemini-3.8-flash-tts`) e `personaTtsVoice` (padrão: `Puck`). TTS narra a letra; não produz música com instrumental.
+
 ### Dados e isolamento
 
 - Default: `data/fun/` (via `TMB_DATA_DIR` definido em `start.js` **antes** de carregar o DB).
@@ -181,7 +259,7 @@ Ajuda no zap: `/ajuda` · `/ajuda economia` · `/ajuda mundo` · `/ajuda cassino
 | **Zoeira** | `/tarot` `/cancelar` `/fofoca` `/oraculo` `/illuminati` `/roast` `/lore` |
 | **Persona** | Cite `bot` ou marque o bot com `@` para ele responder como um membro do grupo. Respeita quiet hours, cooldown e toggle por grupo no dashboard. |
 | **Panelinhas** | `/panelinha` `/ponte` `/missao` `/squad` `/evento` |
-| **Mídia** | `/fig` (legenda na mídia ou reply) |
+| **Mídia** | `/fig` (legenda na mídia ou reply) `/figaudio` (vídeo → figurinha com o áudio do vídeo; foto respondendo um áudio também vale) |
 | **Privado** | `/grupo` (escopo do DM, se `allowDm`) |
 
 Lista viva e completa: `fun/formatters/helpGuide.js` + `fun/constants.js` (aliases).

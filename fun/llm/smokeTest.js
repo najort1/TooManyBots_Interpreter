@@ -211,12 +211,16 @@ export async function smokeTestLlm(options = {}) {
     headers['X-Title'] = 'TooManyBots Fun';
   }
 
+  // `stream: false` é obrigatório: gateways OpenAI-compatíveis podem assumir
+  // streaming quando o campo está ausente e responder 502 (ECONNREFUSED) no
+  // caminho de stream, fazendo o boot cair em MODO ECONÔMICO por falso negativo.
   const payload = {
     model,
     messages: [
       { role: 'user', content: prompt },
     ],
     max_tokens: 8,
+    stream: false,
   };
 
   if (shouldSendSampling) {

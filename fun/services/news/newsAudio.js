@@ -7,7 +7,7 @@
  * - Speaker 2: Comentarista residente do grupo (ex: Cachorro Chupetinha, Fiscal do Rolo)
  */
 
-import { formatMultiSpeakerPrompt, GEMINI_TTS_VOICES } from '../geminiTtsService.js';
+import { formatMultiSpeakerPrompt, GEMINI_TTS_VOICES, synthesizeWithTtsFallback } from '../geminiTtsService.js';
 import { deriveCommentatorMoodProfile } from './newsCommentatorService.js';
 
 function stripWhatsAppFormatting(text) {
@@ -372,6 +372,8 @@ export function buildNewsAudioTranscript({
   return {
     prompt,
     turns: cappedTurns,
+    audioProfile,
+    directorNote,
     speakers: [
       { speaker: 'Speaker 1', voiceName: anchorVoice },
       { speaker: 'Speaker 2', voiceName: commentatorVoice },
@@ -390,7 +392,8 @@ function defaultSleep(ms) {
 }
 
 /**
- * Executa a síntese de áudio multi-voz para a edição fornecida com até 3 tentativas.
+ * Executa a síntese multi-voz em ordem de preferência, uma chamada por modelo.
+ * Só avança quando a falha indica que outro modelo pode atender a solicitação.
  */
 export async function synthesizeNewsAudio({
   edition = {},
@@ -399,9 +402,6 @@ export async function synthesizeNewsAudio({
   ttsService = null,
   funConfig = {},
   logger = null,
-  maxAttempts = 3,
-  delays = [500, 1000, 2000],
-  sleepFn = defaultSleep,
 } = {}) {
   if (!ttsService || typeof ttsService.synthesize !== 'function') {
     return { ok: false, reason: 'missing-tts-service' };
@@ -426,7 +426,6 @@ export async function synthesizeNewsAudio({
     return { ok: false, reason: 'transcript-build-failed' };
   }
 
-  const model = funConfig.groupNewsAudioModel || 'gemini-3.1-flash-tts-preview';
   const temperature = Number.isFinite(Number(funConfig.groupNewsAudioTemperature))
     ? Number(funConfig.groupNewsAudioTemperature)
     : 1;
@@ -434,54 +433,20 @@ export async function synthesizeNewsAudio({
     ? Number(funConfig.groupNewsAudioTimeoutMs)
     : 90_000;
 
-  const attemptsTotal = Math.max(1, Math.floor(Number(maxAttempts) || 3));
-  let lastFailure = null;
-
-  for (let attempt = 1; attempt <= attemptsTotal; attempt += 1) {
-    try {
-      const result = await ttsService.synthesize(transcriptData.prompt, {
-        voices: transcriptData.speakers,
-        model,
-        temperature,
-        timeoutMs,
-      });
-
-      if (result?.ok && result?.buffer) {
-        return {
-          ok: true,
-          buffer: result.buffer,
-          mimeType: result.mimeType || 'audio/ogg; codecs=opus',
-          transcriptData,
-          attempts: attempt,
-        };
-      }
-
-      lastFailure = { ok: false, reason: result?.reason || 'synthesis-failed' };
-      logger?.warn?.(
-        '[newsAudio] tentativa %d/%d de síntese falhou: %s',
-        attempt,
-        attemptsTotal,
-        lastFailure.reason
-      );
-    } catch (error) {
-      lastFailure = { ok: false, reason: error?.message || 'generation-error' };
-      logger?.warn?.(
-        '[newsAudio] tentativa %d/%d erro na síntese: %s',
-        attempt,
-        attemptsTotal,
-        String(error?.message || error)
-      );
-    }
-
-    if (attempt < attemptsTotal) {
-      const delayMs = delays[attempt - 1] ?? 1000;
-      if (delayMs > 0) {
-        await sleepFn(delayMs);
-      }
-    }
-  }
-
-  return lastFailure || { ok: false, reason: 'generation-error' };
+  const result = await synthesizeWithTtsFallback(ttsService, transcriptData.prompt, {
+    voices: transcriptData.speakers,
+    transcript: transcriptData.turns,
+    audioProfile: transcriptData.audioProfile,
+    directorNote: transcriptData.directorNote,
+    model: funConfig.groupNewsAudioModel,
+    configKey: 'groupNewsAudioModel',
+    temperature,
+    timeoutMs,
+    logger,
+  });
+  return result.ok
+    ? { ...result, mimeType: result.mimeType || 'audio/ogg; codecs=opus', transcriptData }
+    : result;
 }
 
 /**
