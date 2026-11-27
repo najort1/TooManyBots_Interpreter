@@ -188,6 +188,8 @@ export function createImageGenerationService(deps = {}) {
       injectedAiClient ||
       new GoogleGenAI({
         apiKey,
+        // Preserve the Interactions endpoint used before GenAI 3.x defaulted to v1.
+        apiVersion: 'v1beta',
       });
 
     const rawModel = String(c.imageGenModel || 'models/gemini-3.1-flash-lite-image').trim();
