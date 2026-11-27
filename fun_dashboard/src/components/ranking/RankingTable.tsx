@@ -95,7 +95,7 @@ export function RankingTable({ entries, kind, empty = "Nada por aqui ainda." }: 
                 )}
                 {kind === "achievements" && (
                   <>
-                    <td className="px-3 py-2.5 tabular-nums font-medium text-amber-600 dark:text-amber-400">
+                    <td className="px-3 py-2.5 tabular-nums font-medium text-amber-700 dark:text-amber-400">
                       {formatNumber((row as AchievementLeaderboardEntry).points ?? 0)}
                     </td>
                     <td className="px-3 py-2.5 tabular-nums dark:text-zinc-300">
