@@ -52,6 +52,7 @@ import {
 } from './handlers/casino.js';
 import { handleGroupScopeCommand } from './handlers/groupScope.js';
 import { handleStickerCommand } from './handlers/sticker.js';
+import { handleFigAudioCommand } from './handlers/figAudio.js';
 import { handleReactionCommand } from './handlers/reaction.js';
 import { handleTarotCommand } from './handlers/tarot.js';
 import {
@@ -258,6 +259,7 @@ export async function routeFunCommand(ctx) {
     messageType,
     mediaMimeType,
     replySticker,
+    sendAudioSticker,
     getLogger,
     nsfwVoteRepository,
     nsfwService,
@@ -395,6 +397,7 @@ export async function routeFunCommand(ctx) {
     messageType: messageType || '',
     mediaMimeType: mediaMimeType || '',
     replySticker,
+    sendAudioSticker,
     getLogger,
     nsfwVoteRepository,
     nsfwService,
@@ -536,6 +539,8 @@ export async function routeFunCommand(ctx) {
       return handleGroupScopeCommand(base);
     case FUN_COMMANDS.STICKER:
       return handleStickerCommand(base);
+    case FUN_COMMANDS.STICKER_AUDIO:
+      return handleFigAudioCommand(base);
     case FUN_COMMANDS.REACTION:
       return handleReactionCommand(base);
     case FUN_COMMANDS.RUSSIAN:

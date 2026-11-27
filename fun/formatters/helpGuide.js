@@ -358,6 +358,8 @@ function topicMidia(p) {
     '*Figurinhas*',
     `\`${p}fig\` / \`${p}figurinha\` — vira sticker`,
     '• legenda na mídia *ou* responda a mídia com o comando',
+    `\`${p}figaudio\` — figurinha *com som*: mande o vídeo (legenda \`${p}figaudio\`) ou responda um vídeo`,
+    `• foto também vale: responda um áudio e use a legenda \`${p}figaudio\` na foto`,
     '',
     '*Geração de imagem*',
     `\`${p}gerar <prompt>\` / \`${p}imaginar <prompt>\` — gera imagem por IA`,

@@ -52,7 +52,7 @@ Ele reaproveita o core do monorepo (parser de mensagem, sender, conexão Baileys
 - **Vida social**: panelinhas (facções), índice de ponte, missões mistas, tribunal do povo, contratos de caça, casamento e divórcio, química 4D, `/ship`, perfis e despedidas.
 - **Empregos**: cargos CLT, freela, expediente, simulador tático de bombeiro e desafio de firewall.
 - **Mundo virtual**: casas 2D e 3D, avatares customizáveis, carros tunados, visitas, presentes e roubos.
-- **Mídia**: figurinhas, geração de imagem por IA, reações e áudio de voz.
+- **Mídia**: figurinhas, figurinha com áudio (`/figaudio` — o som sai do próprio vídeo), geração de imagem por IA, reações e áudio de voz.
 - **Persona viva**: o bot responde como um membro do grupo, com humor, memória do grupo, lore aprendida, autonomia limitada e voz sintetizada.
 - **Relógio do mundo**: mercado, eventos, happy hour, jornal das 23:59, lembretes e auditoria de dados rodando sozinhos.
 
@@ -64,7 +64,7 @@ Ele reaproveita o core do monorepo (parser de mensagem, sender, conexão Baileys
 - npm.
 - Uma conta de WhatsApp para parear o bot (o pareamento é feito por QR code no terminal).
 - Opcional: um endpoint de IA (veja [Configuração](#configuração)) e chaves de API para voz, imagem, figurinhas animadas e som.
-- Opcional: `ffmpeg` no PATH, para áudio Opus e figurinha animada.
+- Opcional: `ffmpeg`, para áudio Opus e figurinha animada de vídeo. Instalação no Windows: `winget install Gyan.FFmpeg` (reabra o terminal depois). O bot procura o binário no PATH, em variáveis de ambiente e em instalações conhecidas — não precisa estar no PATH se você informar `stickerFfmpegPath` na configuração.
 
 ---
 
@@ -169,7 +169,7 @@ O prefixo padrão é `/` e sai de `fun/config.user.json` (`prefix`). A lista com
 | Social | `/marry @user`, `/aceitar`, `/recusar`, `/divorce`, `/ship @a @b`, `/relacao @user`, `/despedir @user` |
 | Panelinhas | `/panelinha criar Nome`, `/ponte`, `/missao`, `/squad`, `/evento`, `/tribunal @user motivo`, `/bounty @user 200` |
 | Casas e avatares | `/casa`, `/avatar`, `/meucarro`, `/carro` |
-| Zoeira e mídia | `/tarot`, `/fofoca`, `/oraculo`, `/roast`, `/illuminati`, `/lore`, `/fig`, `/gerar` |
+| Zoeira e mídia | `/tarot`, `/fofoca`, `/oraculo`, `/roast`, `/illuminati`, `/lore`, `/fig`, `/figaudio`, `/gerar` |
 
 Regras gerais:
 

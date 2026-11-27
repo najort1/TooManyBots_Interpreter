@@ -1,6 +1,7 @@
 import { downloadAllResolvedMedia } from '../../utils/mediaDownload.js';
 import { convertToSticker, isStickerMediaType } from '../../utils/stickerConvert.js';
 import { fmt } from '../../messages/index.js';
+import { describeFfmpegAvailability } from '../../../utils/ffmpegBinary.js';
 
 /**
  * /fig · /sticker · /figurinha
@@ -19,6 +20,8 @@ export async function handleStickerCommand({
   const p = funConfig?.prefix || '/';
   // status no mesmo chat da mídia (não no DM de rank)
   const say = typeof replyToChat === 'function' ? replyToChat : reply;
+  // Permite fixar o binário do ffmpeg pela configuração do Fun (opcional).
+  const ffmpegPathOption = String(funConfig?.stickerFfmpegPath || '').trim();
 
   if (typeof replySticker !== 'function') {
     await say(fmt.notAvailable({ command: 'fig' }));
@@ -80,6 +83,7 @@ export async function handleStickerCommand({
       const { buffer, animated } = await convertToSticker(item.buffer, {
         messageType: item.messageType,
         mimeType: item.mimeType,
+        ffmpegPath: ffmpegPathOption,
       });
       await replySticker(buffer);
       successCount++;
@@ -102,17 +106,28 @@ export async function handleStickerCommand({
     return { handled: true, successCount, failCount, results };
   }
 
-  // Se chegou aqui, todas falharam na conversão
-  const firstError = results.find(r => r.error)?.error || 'convert-failed';
-  if (firstError.includes('ffmpeg-not-found')) {
-    await say('Figurinha animada não disponível no momento.');
+  // Se chegou aqui, todas falharam na conversão.
+  // Agrega os erros de TODOS os itens: inspecionar apenas o primeiro escondia a
+  // causa real quando a primeira mídia falhava por um motivo inespecífico.
+  const errorMessages = results.filter((r) => r.error).map((r) => r.error);
+  const firstError = errorMessages[0] || 'convert-failed';
+  const hasError = (needle) => errorMessages.some((m) => m.includes(needle));
+
+  if (hasError('ffmpeg-not-found')) {
+    const availability = await describeFfmpegAvailability({ preferred: ffmpegPathOption });
+    const lines = [
+      '🎬 Figurinha animada precisa do *ffmpeg*, que não está disponível neste servidor.',
+    ];
+    if (availability.hint) lines.push(`👉 ${availability.hint}`);
+    lines.push('Dica: uma *imagem* (foto) vira figurinha sem precisar de ffmpeg.');
+    await say(lines.join('\n'));
     return { handled: true, reason: 'ffmpeg-not-found' };
   }
-  if (firstError.includes('sharp-unavailable')) {
-    await say('Conversão de imagem indisponível (sharp).');
+  if (hasError('sharp-unavailable')) {
+    await say('Conversão de imagem indisponível (sharp). Reinstale as dependências com `npm install`.');
     return { handled: true, reason: 'sharp-unavailable' };
   }
-  if (firstError.includes('media-too-large')) {
+  if (hasError('media-too-large')) {
     await say('Mídia grande demais pra virar figurinha.');
     return { handled: true, reason: 'media-too-large' };
   }

@@ -1,5 +1,14 @@
 export const FUN_SCHEMA_VERSION = '37';
 
+// Known Gemini speech-generation models, in preferred order for news and persona audio.
+export const GEMINI_TTS_MODELS = Object.freeze([
+  'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.1-flash-tts-preview',
+  'gemini-2.5-pro-preview-tts',
+  'gemini-2.5-flash-preview-tts',
+]);
+
 export const PERSONA_MEMORY_TYPES = Object.freeze(['thread', 'episodic', 'semantic', 'social']);
 export const PERSONA_MEMORY_EVIDENCE = Object.freeze(['explicit', 'corroborated', 'inferred']);
 export const PERSONA_MEMORY_SENSITIVITY = Object.freeze(['safe', 'private', 'sensitive']);
@@ -98,6 +107,8 @@ export const FUN_COMMANDS = Object.freeze({
   GROUP_SCOPE: 'group_scope',
   // Mídia
   STICKER: 'sticker',
+  /** Figurinha com áudio — /figaudio */
+  STICKER_AUDIO: 'sticker_audio',
   REACTION: 'reaction',
   // NSFW
   NSFW_ENABLE: 'nsfw_enable',
@@ -378,6 +389,9 @@ export const FUN_COMMAND_ALIASES = Object.freeze({
   figurinha: FUN_COMMANDS.STICKER,
   sticker: FUN_COMMANDS.STICKER,
   s: FUN_COMMANDS.STICKER,
+  figaudio: FUN_COMMANDS.STICKER_AUDIO,
+  figsom: FUN_COMMANDS.STICKER_AUDIO,
+  audiofig: FUN_COMMANDS.STICKER_AUDIO,
   kiss: FUN_COMMANDS.REACTION,
   beijo: FUN_COMMANDS.REACTION,
   beijar: FUN_COMMANDS.REACTION,
@@ -667,6 +681,37 @@ export const PERSONA_TOP_TOKENS = 50;
  * Cada troca = 2 entries (membro + bot) → 40 = 20 trocas.
  */
 export const PERSONA_CONTEXT_TURNS = 40;
+/**
+ * Orçamento TOTAL de parede (probe + decode + whisper) da transcrição local de
+ * contingência — não é orçamento por passo. O transcritor distribui os passos
+ * dentro do restante. Default 90s alinhado ao wall budget único do módulo
+ * (`LOCAL_TRANSCRIBE_LIMITS.defaultTimeoutMs` no seam da integração).
+ *
+ * Medição real neste host (ggml-base multilíngue, CPU): 10,49s de áudio → 19,7s;
+ * 55,47s → 71,7s com budget 90s; ajuste seguro ≈ `10s + 1,5 × audio_s`. Em host
+ * mais frio/lento o operador aumenta até PERSONA_TRANSCRIBE_TIMEOUT_MAX_MS.
+ */
+export const PERSONA_TRANSCRIBE_TIMEOUT_MS = 90_000;
+/** Piso do orçamento de ASR — abaixo disso o probe+decode já não cabem. */
+export const PERSONA_TRANSCRIBE_TIMEOUT_MIN_MS = 5_000;
+/** Teto do orçamento de ASR para hosts lentos (limite de duração do áudio é 60s no módulo). */
+export const PERSONA_TRANSCRIBE_TIMEOUT_MAX_MS = 180_000;
+/**
+ * Teto da chamada texto-only de contingência depois da transcrição — evita que
+ * um provedor lento transforme o fallback em espera dobrada. O timeout primário
+ * do turno (`personaTimeoutMs`) continua sendo o de sempre.
+ */
+export const PERSONA_AUDIO_FALLBACK_TIMEOUT_MS = 30_000;
+/**
+ * Etiqueta determinística pedida SÓ no turno áudio-primário com fallback
+ * armado: se o provedor não conseguir ouvir o áudio (inclusive quando recebe
+ * 200 e ignora a mídia), ele responde exatamente esta etiqueta e a persona
+ * desvia para a transcrição local sem despachar conteúdo inventado.
+ *
+ * É um sinal interno de protocolo: nunca é enviada ao grupo nem entra no
+ * payload da chamada texto-only. Comparação é literal (sem fuzzy match).
+ */
+export const PERSONA_AUDIO_UNHEARD_SENTINEL = '[[persona-audio-unheard-9f2c]]';
 
 /** Features com suporte a LLM no bot Fun (controle granular de ativação). */
 export const DEFAULT_LLM_FEATURES = Object.freeze({
@@ -1103,7 +1148,7 @@ export const DEFAULT_FUN_CONFIG = Object.freeze({
   /** Teto de caracteres falados no roteiro de áudio para o Gemini TTS (0 = sem limite de caracteres). */
   groupNewsAudioMaxChars: 0,
   groupNewsAnchorVoice: 'Puck',
-  groupNewsAudioModel: 'gemini-3.1-flash-tts-preview',
+  groupNewsAudioModel: GEMINI_TTS_MODELS[0],
   groupNewsAudioTemperature: 1.0,
   /** Tokens de geração da crônica do jornal (conciso para leitura rápida). */
   zenNewsMaxTokens: 800,
@@ -1173,6 +1218,8 @@ export const DEFAULT_FUN_CONFIG = Object.freeze({
   profileExtractTimeoutMs: 22_000,
   // Persona (Bot Membro Vivo) — o bot responde como membro quando citado
   personaEnabled: true,
+  personaTtsModel: GEMINI_TTS_MODELS[0],
+  personaTtsVoice: 'Puck',
   personaMemoryEnabled: true,
   personaMemoryMaxContextItems: PERSONA_MEMORY_DEFAULTS.maxContextItems,
   /** Contexto conversacional próprio da persona; não usa o jornal diário. */
@@ -1189,6 +1236,17 @@ export const DEFAULT_FUN_CONFIG = Object.freeze({
   personaWindowMs: PERSONA_WINDOW_MS,
   personaTimeoutMs: PERSONA_TIMEOUT_MS,
   personaMaxChars: PERSONA_MAX_CHARS,
+  /**
+   * Caminho do modelo ggml (whisper.cpp) já provisionado no host. Vazio desarma
+   * a contingência de voz: o turno de áudio continua usando só a rota remota
+   * multimodal. Nada é baixado em runtime; `TMB_WHISPER_MODEL` fornece o mesmo
+   * caminho por ambiente.
+   */
+  personaTranscribeModelPath: '',
+  /** Liga/desliga a contingência de voz sem precisar apagar o caminho do modelo. */
+  personaAudioFallbackEnabled: true,
+  personaTranscribeTimeoutMs: PERSONA_TRANSCRIBE_TIMEOUT_MS,
+  personaAudioFallbackTimeoutMs: PERSONA_AUDIO_FALLBACK_TIMEOUT_MS,
   personaDeriveIntervalMs: PERSONA_DERIVE_INTERVAL_MS,
   /** Meia-vida (ms) do decay das contagens de vocabulário acumuladas no perfil. */
   personaTokenHalfLifeMs: PERSONA_TOKEN_HALF_LIFE_MS,
@@ -1326,6 +1384,15 @@ export const DEFAULT_FUN_CONFIG = Object.freeze({
   },
   // API Key centralizada do Google Gemini (usada por TTS da persona e geração de imagens)
   geminiApiKey: '',
+  // Figurinhas (/fig): limite de download e caminho opcional do ffmpeg.
+  /** Tamanho máximo (bytes) da mídia baixada para virar figurinha. */
+  stickerMaxBytes: 12 * 1024 * 1024,
+  /**
+   * Caminho explícito do executável ffmpeg (ou do diretório que o contém).
+   * Vazio ativa a descoberta automática (variáveis de ambiente, PATH e
+   * instalações conhecidas).
+   */
+  stickerFfmpegPath: '',
   // Geração de imagens (/gerar e /imaginar) — Zen/9Router via OpenAI-compat.
   imageGenEnabled: true,
   /** Provedor: 'openai' (Zen/9Router) ou 'gemini' direto. */

@@ -135,12 +135,13 @@ echo [4/5] Verificando ferramentas de midia (ffmpeg)...
 
 where ffmpeg >nul 2>&1
 if %errorlevel% equ 0 (
-  echo   OK: ffmpeg detectado no PATH (audios e stickers animados habilitados).
+  echo   OK: ffmpeg detectado no PATH ^(audios Opus e figurinhas animadas de video habilitados^).
 ) else (
   echo   INFO: ffmpeg nao foi detectado no PATH.
-  echo         O bot funcionara perfeitamente, mas comandos que geram audios Opus
-  echo         ou figurinhas animadas requerem ffmpeg.
-  echo         Instalacao opcional via winget: winget install Gyan.FFmpeg
+  echo         Figurinhas de GIF animado e imagens funcionam normalmente.
+  echo         Apenas figurinha animada de VIDEO e audio Opus requerem ffmpeg.
+  echo         Instalacao: winget install Gyan.FFmpeg  ^(reabra o terminal depois^)
+  echo         Ou informe o caminho em fun/config.user.json ^(stickerFfmpegPath^).
 )
 
 :: ============================================================

@@ -11,13 +11,13 @@
  * - Realiza teste de conectividade e inferência ao vivo com o endpoint LLM configurado
  */
 
-import { execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { loadEnv } from '../fun/env.js';
 import { loadFunUserConfig } from '../fun/config.js';
+import { describeFfmpegAvailability } from '../utils/ffmpegBinary.js';
 import { resolveZenEndpoint } from '../fun/llm/zenEndpoint.js';
 import { smokeTestLlm } from '../fun/llm/smokeTest.js';
 import { detectProviderFromUrl, getProvider } from '../fun/llm/providers.js';
@@ -133,17 +133,16 @@ export async function runDoctor() {
 
   // 3. Ferramentas de Mídia (ffmpeg)
   console.log('\n🎬 [3/5] Ferramentas de Mídia:');
-  let ffmpegFound = false;
-  try {
-    const out = execSync('ffmpeg -version', { stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).toString();
-    const firstLine = out.split('\n')[0].trim();
-    console.log(`   ${ICONS.ok} ffmpeg: Detectado no PATH (${firstLine.slice(0, 45)}...)`);
-    ffmpegFound = true;
+  const ffmpeg = await describeFfmpegAvailability();
+  if (ffmpeg.available) {
+    const fonte = ffmpeg.source === 'path' ? 'PATH' : `descoberta: ${ffmpeg.source}`;
+    console.log(`   ${ICONS.ok} ffmpeg: Operacional (${fonte})`);
+    console.log(`      📍 ${ffmpeg.path}`);
     passed++;
-  } catch {
-    console.log(`   ${ICONS.warn} ffmpeg: Não encontrado no PATH`);
-    console.log('      💡 O bot funciona sem ele, mas conversões de áudio Opus e stickers animados requerem ffmpeg.');
-    console.log('      💡 Instalação opcional no Windows: winget install Gyan.FFmpeg');
+  } else {
+    console.log(`   ${ICONS.warn} ffmpeg: Não localizado (PATH, variáveis e instalações conhecidas)`);
+    console.log('      💡 Figurinha animada e áudio Opus dependem dele.');
+    if (ffmpeg.hint) console.log(`      💡 ${ffmpeg.hint}`);
     warnings++;
   }
 

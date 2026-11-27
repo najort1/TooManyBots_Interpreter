@@ -386,6 +386,63 @@ export async function downloadResolvedMedia({
 }
 
 /**
+ * Baixa UMA mídia já resolvida (`resolveMediaFromRawMessage` /
+ * `resolveAllMediaFromRawMessage`), sem varrer a mensagem de novo.
+ *
+ * Útil quando o handler precisa de uma mídia específica e não pode baixar o
+ * resto (ex.: figurinha com áudio baixa só a arte e reaproveita o áudio citado).
+ *
+ * @param {object} params
+ * @param {object} params.rawMsg mensagem original do Baileys
+ * @param {{ media: object, source: string, quotedKey?: object }} params.mediaItem
+ * @param {object} [params.sock]
+ * @param {object} [params.logger]
+ * @param {number} [params.maxBytes]
+ */
+export async function downloadResolvedMediaItem({
+  rawMsg,
+  mediaItem,
+  sock,
+  logger = null,
+  maxBytes = 12 * 1024 * 1024,
+} = {}) {
+  if (!mediaItem?.media) return { ok: false, reason: 'no-media' };
+
+  let msgForDownload = rawMsg;
+  if (mediaItem.source === 'quoted' || mediaItem.source === 'album') {
+    msgForDownload = {
+      key: mediaItem.quotedKey || rawMsg?.key,
+      message: mediaItem.media.node,
+    };
+  }
+
+  try {
+    const buffer = await fetchMediaBuffer(msgForDownload, mediaItem, sock, logger);
+
+    if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+      return { ok: false, reason: 'empty-download' };
+    }
+    if (buffer.length > maxBytes) {
+      return { ok: false, reason: 'media-too-large', size: buffer.length };
+    }
+
+    return {
+      ok: true,
+      buffer,
+      messageType: mediaItem.media.messageType,
+      mimeType: mediaItem.media.mimeType,
+      source: mediaItem.source,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'download-failed',
+      error: err?.message || String(err),
+    };
+  }
+}
+
+/**
  * Baixa buffers de múltiplas mídias resolvidas.
  * Processa sequencialmente para manter estabilidade.
  */

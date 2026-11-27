@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { normalizeBoolean, normalizeInt, toText } from '../utils/normalization.js';
-import { DEFAULT_FUN_CONFIG } from './constants.js';
+import { DEFAULT_FUN_CONFIG, PERSONA_TRANSCRIBE_TIMEOUT_MAX_MS, PERSONA_TRANSCRIBE_TIMEOUT_MIN_MS } from './constants.js';
 import { normalizeLlmFeatures, isLlmFeatureEnabled, normalizeLlmModels, resolveLlmModel } from './llm/llmGovernance.js';
 
 export { isLlmFeatureEnabled, normalizeLlmFeatures, normalizeLlmModels, resolveLlmModel };
@@ -527,6 +527,13 @@ export function normalizeFunConfig(input) {
     tenorClientKey:
       toText(raw.tenorClientKey, DEFAULT_FUN_CONFIG.tenorClientKey) ||
       DEFAULT_FUN_CONFIG.tenorClientKey,
+    stickerMaxBytes: normalizeInt(raw.stickerMaxBytes, DEFAULT_FUN_CONFIG.stickerMaxBytes, {
+      min: 1024,
+      max: 64 * 1024 * 1024,
+      rounding: 'floor',
+      clamp: true,
+    }),
+    stickerFfmpegPath: toText(raw.stickerFfmpegPath, DEFAULT_FUN_CONFIG.stickerFfmpegPath || ''),
     imageGenEnabled: normalizeBoolean(raw.imageGenEnabled, DEFAULT_FUN_CONFIG.imageGenEnabled),
     imageGenProvider:
       toText(raw.imageGenProvider, DEFAULT_FUN_CONFIG.imageGenProvider).toLowerCase() ||
@@ -1230,6 +1237,8 @@ export function normalizeFunConfig(input) {
       { min: 5_000, max: 90_000, rounding: 'floor', clamp: true }
     ),
     personaEnabled: normalizeBoolean(raw.personaEnabled, DEFAULT_FUN_CONFIG.personaEnabled),
+    personaTtsModel: toText(raw.personaTtsModel, DEFAULT_FUN_CONFIG.personaTtsModel) || DEFAULT_FUN_CONFIG.personaTtsModel,
+    personaTtsVoice: toText(raw.personaTtsVoice, DEFAULT_FUN_CONFIG.personaTtsVoice) || DEFAULT_FUN_CONFIG.personaTtsVoice,
     personaToolsEnabled: normalizeBoolean(raw.personaToolsEnabled, DEFAULT_FUN_CONFIG.personaToolsEnabled),
     personaAutonomyEnabled: normalizeBoolean(raw.personaAutonomyEnabled, DEFAULT_FUN_CONFIG.personaAutonomyEnabled),
     personaAutonomyMode: ['explicit', 'soft', 'natural', 'llm'].includes(String(raw.personaAutonomyMode || ''))
@@ -1452,6 +1461,34 @@ export function normalizeFunConfig(input) {
     personaTimeoutMs: normalizeInt(
       raw.personaTimeoutMs,
       DEFAULT_FUN_CONFIG.personaTimeoutMs,
+      { min: 5_000, max: 60_000, rounding: 'floor', clamp: true }
+    ),
+    /**
+     * Modelo ggml local pré-provisionado para a contingência de voz — nunca é
+     * baixado em runtime. Vazio desarma o fallback; `TMB_WHISPER_MODEL` é o
+     * mesmo seam por ambiente (config explícita tem precedência).
+     */
+    personaTranscribeModelPath:
+      toText(raw.personaTranscribeModelPath, '') ||
+      toText(process.env.TMB_WHISPER_MODEL, DEFAULT_FUN_CONFIG.personaTranscribeModelPath) ||
+      '',
+    personaAudioFallbackEnabled: normalizeBoolean(
+      raw.personaAudioFallbackEnabled,
+      DEFAULT_FUN_CONFIG.personaAudioFallbackEnabled
+    ),
+    personaTranscribeTimeoutMs: normalizeInt(
+      raw.personaTranscribeTimeoutMs,
+      DEFAULT_FUN_CONFIG.personaTranscribeTimeoutMs,
+      {
+        min: PERSONA_TRANSCRIBE_TIMEOUT_MIN_MS,
+        max: PERSONA_TRANSCRIBE_TIMEOUT_MAX_MS,
+        rounding: 'floor',
+        clamp: true,
+      }
+    ),
+    personaAudioFallbackTimeoutMs: normalizeInt(
+      raw.personaAudioFallbackTimeoutMs,
+      DEFAULT_FUN_CONFIG.personaAudioFallbackTimeoutMs,
       { min: 5_000, max: 60_000, rounding: 'floor', clamp: true }
     ),
     // Zero desativa o teto da persona; valores positivos preservam um limite explícito por grupo.

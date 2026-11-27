@@ -884,6 +884,15 @@ export const COMMAND_CATALOG = Object.freeze([
     examples: ['/figurinha', '/s', '/fig'],
   },
   {
+    id: FUN_COMMANDS.STICKER_AUDIO,
+    name: 'Figurinha com Áudio',
+    description: 'Transforma o vídeo enviado em figurinha animada que toca o áudio do próprio vídeo',
+    category: 'midia',
+    defaultEnabled: true,
+    isNsfw: false,
+    examples: ['/figaudio (legenda no vídeo)', '/figaudio (respondendo um vídeo)'],
+  },
+  {
     id: FUN_COMMANDS.REACTION,
     name: 'Reações Interativas (SFW)',
     description: 'Envia reações animadas de anime (beijo, abraço, carinho, tapa, cafune)',

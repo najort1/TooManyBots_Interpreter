@@ -11,6 +11,8 @@ import os from 'os';
 import { spawn } from 'child_process';
 import crypto from 'crypto';
 import { delay } from '../utils/async.js';
+import { getFfmpegPath } from '../utils/ffmpegBinary.js';
+import { relayAudioSticker } from '../utils/audioSticker.js';
 import { getDefaultOutboundGuard } from './outboundGuard.js';
 
 function withSendSource(options, source) {
@@ -127,17 +129,21 @@ function runProcess(cmd, args) {
 }
 
 /**
- * Converte GIF animado para MP4 via ffmpeg.
- * Retorna caminho do arquivo MP4 gerado.
+ * Converte GIF animado para MP4.
+ * Usa o ffmpeg localizado por `utils/ffmpegBinary.js` (não apenas o PATH), já
+ * que instalações fora do PATH são comuns.
  */
 async function gifToMp4(gifBuffer) {
   const id = crypto.randomUUID();
   const inputPath = path.join(getTempDir(), `gif-${id}.gif`);
   const outputPath = path.join(getTempDir(), `gif-${id}.mp4`);
 
+  const ffmpegPath = await getFfmpegPath();
+  if (!ffmpegPath) throw new Error('ffmpeg-not-found');
+
   fs.writeFileSync(inputPath, gifBuffer);
   try {
-    await runProcess('ffmpeg', [
+    await runProcess(ffmpegPath, [
       '-y',
       '-i', inputPath,
       '-an',
@@ -271,6 +277,66 @@ export async function sendStickerMessage(sock, jid, stickerBuffer, options = und
   await sock.sendMessage(jid, { sticker: stickerBuffer }, sendOpts);
   afterSend(jid, { text: '[sticker]', skipGuard: Boolean(opts.skipGuard), guard: opts.guard });
   return { skipped: false };
+}
+
+/**
+ * Envia figurinha com áudio (audio sticker).
+ *
+ * O áudio pode chegar de duas formas:
+ * - `audio.buffer`: trilha nova (ex.: extraída do vídeo que o usuário mandou) —
+ *   sobe no servidor e vira um `AudioMessage` próprio;
+ * - `audio.message`: `AudioMessage` já existente (ex.: áudio citado) — só
+ *   referencia as chaves de mídia, sem novo upload.
+ *
+ * @param {object} payload
+ * @param {Buffer} payload.stickerBuffer WebP 512x512 já convertido
+ * @param {{ buffer?: Buffer, message?: object, mimetype?: string, seconds?: number, ptt?: boolean }} payload.audio
+ * @param {boolean} [payload.isAnimated]
+ * @param {number} [payload.width]
+ * @param {number} [payload.height]
+ * @param {object} [options]
+ */
+export async function sendAudioStickerMessage(sock, jid, payload = {}, options = undefined) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const {
+    stickerBuffer,
+    audio,
+    isAnimated = true,
+    width,
+    height,
+  } = payload && typeof payload === 'object' ? payload : {};
+
+  if (!Buffer.isBuffer(stickerBuffer) || stickerBuffer.length === 0) {
+    throw new Error('sticker-buffer-invalid');
+  }
+
+  const hasAudioMessage = Boolean(audio?.message) && typeof audio.message === 'object';
+  const hasAudioBuffer = Buffer.isBuffer(audio?.buffer) && audio.buffer.length > 0;
+  if (!audio || typeof audio !== 'object' || (!hasAudioMessage && !hasAudioBuffer)) {
+    throw new Error('audio-message-invalid');
+  }
+
+  const slot = await beforeSend(sock, jid, {
+    text: '[audio-sticker]',
+    skipGuard: Boolean(opts.skipGuard),
+    skipTyping: true,
+    guard: opts.guard,
+  });
+  if (!slot.ok) return { skipped: true, reason: slot.reason };
+
+  const sent = await relayAudioSticker({
+    sock,
+    jid,
+    stickerBuffer,
+    audio: hasAudioMessage ? { message: audio.message } : audio,
+    isAnimated,
+    width,
+    height,
+    logger: opts.logger || null,
+  });
+
+  afterSend(jid, { text: '[audio-sticker]', skipGuard: Boolean(opts.skipGuard), guard: opts.guard });
+  return { skipped: false, ...sent };
 }
 
 export async function sendBroadcastMessage(sock, jid, message, options = undefined) {
