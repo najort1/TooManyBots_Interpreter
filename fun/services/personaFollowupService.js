@@ -57,7 +57,7 @@ export function createPersonaFollowupService({
     return followupRepository.observeHumanMessage({ scopeKey, messageId, now });
   }
 
-  async function tick({ sock, funConfig = {}, now = Date.now() } = {}) {
+  async function tick({ sock, funConfig = {}, now = Date.now(), isFollowupAllowed } = {}) {
     const o = options(funConfig);
     if (!o.enabled || funConfig.personaEnabled === false) return [];
     if (isWorldQuietHours(funConfig, now)) return [];
@@ -65,6 +65,25 @@ export function createPersonaFollowupService({
     const due = followupRepository.listDue({ now, silenceMs: o.silenceMs });
     const results = [];
     for (const state of due) {
+      // Grupo desligou o follow-up autônomo: encerra a pendência sem postar,
+      // para não reaparecer em lote quando a flag for religada.
+      if (
+        typeof isFollowupAllowed === 'function' &&
+        isFollowupAllowed(state.scopeKey) === false
+      ) {
+        followupRepository.complete({
+          scopeKey: state.scopeKey,
+          expectedHumanMessageId: state.lastHumanMessageId,
+          now,
+        });
+        results.push({
+          scopeKey: state.scopeKey,
+          kind: 'persona-followup',
+          ok: false,
+          reason: 'followup-auto-disabled',
+        });
+        continue;
+      }
       const groupSettings = groupRepository.getGroupSettings(state.scopeKey);
       if (groupSettings?.personaEnabled === false) {
         followupRepository.complete({ scopeKey: state.scopeKey, expectedHumanMessageId: state.lastHumanMessageId, now });

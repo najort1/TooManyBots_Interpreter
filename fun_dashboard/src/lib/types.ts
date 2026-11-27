@@ -380,6 +380,16 @@ export type GroupSettings = {
   chaosAutoEnabled?: boolean;
   /** Reposição semanal de estoque. Default true. */
   weeklyRestockAutoEnabled?: boolean;
+  /** Aniversários do grupo anunciados automaticamente. Default true. */
+  birthdayAutoEnabled?: boolean;
+  /** Lançamento e expiração do desafio diário. Default true. */
+  dailyChallengeAutoEnabled?: boolean;
+  /** Aviso de desafio /crime expirado (a transferência acontece igual). Default true. */
+  crimeChallengeExpiryAutoEnabled?: boolean;
+  /** Lembretes de eventos reais (festa, jogo) conforme se aproximam. Default true. */
+  eventReminderAutoEnabled?: boolean;
+  /** Follow-up proativo da persona (retoma conversa sozinha). Default true. */
+  personaFollowupAutoEnabled?: boolean;
   /** Lista de IDs de comandos desabilitados para este grupo. */
   disabledCommands?: string[];
   /** Flag de liberação de comandos NSFW (via /force_nsfw ou dashboard). */

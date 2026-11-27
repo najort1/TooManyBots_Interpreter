@@ -1862,11 +1862,18 @@ export function ensureFunSchema(db) {
 
   // Migra colunas granulares de eventos autônomos (controle por tipo de evento)
   const GRANULAR_COLUMNS = [
+    // Relógio do mundo (herdam worldEventsEnabled como fallback)
     { name: 'journal_auto_enabled', defaultVal: 1 },
     { name: 'market_auto_enabled', defaultVal: 1 },
     { name: 'happy_hour_auto_enabled', defaultVal: 1 },
     { name: 'chaos_auto_enabled', defaultVal: 1 },
     { name: 'weekly_restock_auto_enabled', defaultVal: 1 },
+    // Automações de engajamento (default próprio ligado, NÃO herdam worldEventsEnabled)
+    { name: 'birthday_auto_enabled', defaultVal: 1 },
+    { name: 'daily_challenge_auto_enabled', defaultVal: 1 },
+    { name: 'crime_challenge_expiry_auto_enabled', defaultVal: 1 },
+    { name: 'event_reminder_auto_enabled', defaultVal: 1 },
+    { name: 'persona_followup_auto_enabled', defaultVal: 1 },
   ];
   try {
     const gsCols2 = db.prepare(`PRAGMA ${ANALYTICS_SCHEMA}.table_info(fun_group_settings)`).all();

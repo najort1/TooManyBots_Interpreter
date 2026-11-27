@@ -44,6 +44,11 @@ export function GroupSettingsForm({ groupJid }: Props) {
     happyHourAutoEnabled: true,
     chaosAutoEnabled: true,
     weeklyRestockAutoEnabled: true,
+    birthdayAutoEnabled: true,
+    dailyChallengeAutoEnabled: true,
+    crimeChallengeExpiryAutoEnabled: true,
+    eventReminderAutoEnabled: true,
+    personaFollowupAutoEnabled: true,
     disabledCommands: [],
     permitirNsfw: false,
   });
@@ -109,6 +114,11 @@ export function GroupSettingsForm({ groupJid }: Props) {
       happyHourAutoEnabled: base.happyHourAutoEnabled !== false,
       chaosAutoEnabled: base.chaosAutoEnabled !== false,
       weeklyRestockAutoEnabled: base.weeklyRestockAutoEnabled !== false,
+      birthdayAutoEnabled: base.birthdayAutoEnabled !== false,
+      dailyChallengeAutoEnabled: base.dailyChallengeAutoEnabled !== false,
+      crimeChallengeExpiryAutoEnabled: base.crimeChallengeExpiryAutoEnabled !== false,
+      eventReminderAutoEnabled: base.eventReminderAutoEnabled !== false,
+      personaFollowupAutoEnabled: base.personaFollowupAutoEnabled !== false,
       disabledCommands: resolvedDisabled,
       permitirNsfw: base.permitirNsfw === true,
     });
@@ -136,6 +146,11 @@ export function GroupSettingsForm({ groupJid }: Props) {
         happyHourAutoEnabled: form.happyHourAutoEnabled !== false,
         chaosAutoEnabled: form.chaosAutoEnabled !== false,
         weeklyRestockAutoEnabled: form.weeklyRestockAutoEnabled !== false,
+        birthdayAutoEnabled: form.birthdayAutoEnabled !== false,
+        dailyChallengeAutoEnabled: form.dailyChallengeAutoEnabled !== false,
+        crimeChallengeExpiryAutoEnabled: form.crimeChallengeExpiryAutoEnabled !== false,
+        eventReminderAutoEnabled: form.eventReminderAutoEnabled !== false,
+        personaFollowupAutoEnabled: form.personaFollowupAutoEnabled !== false,
         disabledCommands: form.disabledCommands || [],
         permitirNsfw: form.permitirNsfw === true,
       });
@@ -681,9 +696,13 @@ export function GroupSettingsForm({ groupJid }: Props) {
           Eventos autônomos
         </h3>
         <p className="mb-2 text-[11px] leading-snug text-zinc-600 dark:text-zinc-500">
-          Controle granular de cada tipo de evento automático do relógio do mundo.
+          Controle granular de cada evento que o bot dispara sozinho. Desmarcado, o
+          bot continua processando internamente mas não publica nada no grupo.
         </p>
 
+        <p className="pt-1 text-[10px] font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+          Relógio do mundo
+        </p>
         <CheckboxField
           label="Jornal diário (~23:59)"
           checked={form.journalAutoEnabled !== false}
@@ -713,6 +732,40 @@ export function GroupSettingsForm({ groupJid }: Props) {
           checked={form.weeklyRestockAutoEnabled !== false}
           disabled={loading}
           onChange={(v) => field("weeklyRestockAutoEnabled", v)}
+        />
+
+        <p className="pt-3 text-[10px] font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+          Engajamento
+        </p>
+        <CheckboxField
+          label="Aniversários do grupo"
+          checked={form.birthdayAutoEnabled !== false}
+          disabled={loading}
+          onChange={(v) => field("birthdayAutoEnabled", v)}
+        />
+        <CheckboxField
+          label="Desafio diário (+ aviso de expiração)"
+          checked={form.dailyChallengeAutoEnabled !== false}
+          disabled={loading}
+          onChange={(v) => field("dailyChallengeAutoEnabled", v)}
+        />
+        <CheckboxField
+          label="Desafios /crime expirados"
+          checked={form.crimeChallengeExpiryAutoEnabled !== false}
+          disabled={loading}
+          onChange={(v) => field("crimeChallengeExpiryAutoEnabled", v)}
+        />
+        <CheckboxField
+          label="Lembretes de eventos reais"
+          checked={form.eventReminderAutoEnabled !== false}
+          disabled={loading}
+          onChange={(v) => field("eventReminderAutoEnabled", v)}
+        />
+        <CheckboxField
+          label="Follow-ups da persona"
+          checked={form.personaFollowupAutoEnabled !== false}
+          disabled={loading}
+          onChange={(v) => field("personaFollowupAutoEnabled", v)}
         />
       </div>
 

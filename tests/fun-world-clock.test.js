@@ -324,7 +324,7 @@ test('tickWorldEvents bloqueia na madrugada (1h–6h)', async () => {
   delete process.env.FUN_DISABLE_LIVE_LLM;
 });
 
-test('getGranularWorldEvents retorna objeto com 5 flags (default true)', () => {
+test('getGranularWorldEvents retorna as flags do relógio do mundo (default true)', () => {
   const scope = uniqueGroup();
   const repo = createFunStatsRepository({ getDatabase: getDb });
   repo.ensureFunSchema();
@@ -403,6 +403,70 @@ test('isGranularEventEnabled verifica tipo específico', () => {
   assert.equal(groupRepo.isGranularEventEnabled(scope, 'chaos'), true);
   assert.equal(groupRepo.isGranularEventEnabled(scope, 'happyHour'), false);
   assert.equal(groupRepo.isGranularEventEnabled(scope, 'unknown_type'), true, 'tipo desconhecido = true');
+});
+
+test('automações de engajamento: default ligado e NÃO herdam worldEventsEnabled', () => {
+  const scope = uniqueGroup();
+  const repo = createFunStatsRepository({ getDatabase: getDb });
+  repo.ensureFunSchema();
+  const groupRepo = createFunGroupRepository({ getDatabase: getDb });
+
+  // Sem settings: tudo ligado
+  const defaults = groupRepo.getGranularWorldEvents(scope);
+  assert.equal(defaults.birthdayAutoEnabled, true);
+  assert.equal(defaults.dailyChallengeAutoEnabled, true);
+  assert.equal(defaults.crimeChallengeExpiryAutoEnabled, true);
+  assert.equal(defaults.eventReminderAutoEnabled, true);
+  assert.equal(defaults.personaFollowupAutoEnabled, true);
+
+  // worldEventsEnabled=false desliga o relógio do mundo, mas não o engajamento
+  groupRepo.upsertGroupSettings({ groupJid: scope, worldEventsEnabled: false });
+  const g = groupRepo.getGranularWorldEvents(scope);
+  assert.equal(g.marketAutoEnabled, false, 'mercado segue worldEventsEnabled');
+  assert.equal(g.journalAutoEnabled, false, 'jornal segue worldEventsEnabled');
+  assert.equal(g.birthdayAutoEnabled, true, 'aniversários não herdam worldEventsEnabled');
+  assert.equal(g.dailyChallengeAutoEnabled, true, 'desafio diário não herda worldEventsEnabled');
+  assert.equal(g.crimeChallengeExpiryAutoEnabled, true, 'crime expirado não herda');
+  assert.equal(g.eventReminderAutoEnabled, true, 'lembretes não herdam');
+  assert.equal(g.personaFollowupAutoEnabled, true, 'follow-up não herda');
+});
+
+test('automações de engajamento: persistem desligadas por grupo', () => {
+  const scope = uniqueGroup();
+  const groupRepo = createFunGroupRepository({ getDatabase: getDb });
+
+  groupRepo.upsertGroupSettings({
+    groupJid: scope,
+    birthdayAutoEnabled: false,
+    dailyChallengeAutoEnabled: false,
+    crimeChallengeExpiryAutoEnabled: false,
+    eventReminderAutoEnabled: false,
+    personaFollowupAutoEnabled: false,
+  });
+
+  const saved = groupRepo.getGroupSettings(scope);
+  assert.equal(saved.birthdayAutoEnabled, false);
+  assert.equal(saved.dailyChallengeAutoEnabled, false);
+  assert.equal(saved.crimeChallengeExpiryAutoEnabled, false);
+  assert.equal(saved.eventReminderAutoEnabled, false);
+  assert.equal(saved.personaFollowupAutoEnabled, false);
+  // Não vazou para o relógio do mundo
+  assert.equal(saved.marketAutoEnabled, true);
+  assert.equal(saved.chaosAutoEnabled, true);
+
+  // Round-trip sem reenviar as flags: o valor salvo é preservado no upsert
+  groupRepo.upsertGroupSettings({ groupJid: scope, xpMin: 20 });
+  const again = groupRepo.getGroupSettings(scope);
+  assert.equal(again.birthdayAutoEnabled, false, 'upsert parcial preserva a flag');
+  assert.equal(again.personaFollowupAutoEnabled, false);
+
+  // isGranularEventEnabled roteia os novos tipos
+  assert.equal(groupRepo.isGranularEventEnabled(scope, 'birthday'), false);
+  assert.equal(groupRepo.isGranularEventEnabled(scope, 'dailyChallenge'), false);
+  assert.equal(groupRepo.isGranularEventEnabled(scope, 'crimeChallengeExpiry'), false);
+  assert.equal(groupRepo.isGranularEventEnabled(scope, 'eventReminder'), false);
+  assert.equal(groupRepo.isGranularEventEnabled(scope, 'personaFollowup'), false);
+  assert.equal(groupRepo.isGranularEventEnabled(scope, 'market'), true);
 });
 
 test('tickWorldEvents: marketAutoEnabled=false bloqueia mercado; happyHourAutoEnabled=true libera happy hour', async () => {

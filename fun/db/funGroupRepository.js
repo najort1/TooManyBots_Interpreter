@@ -4,13 +4,34 @@ import { getDefaultDisabledCommandIds } from '../commands/catalog.js';
 
 const ANALYTICS_SCHEMA = 'analytics';
 
-const GRANULAR_EVENTS = [
+// Relógio do mundo: quando o grupo desliga worldEventsEnabled, estas colunas
+// também herdam o desligamento (comportamento histórico).
+const GRANULAR_EVENTS_WORLD = [
   'journal_auto_enabled',
   'market_auto_enabled',
   'happy_hour_auto_enabled',
   'chaos_auto_enabled',
   'weekly_restock_auto_enabled',
 ];
+
+// Automações de engajamento: NÃO herdam worldEventsEnabled — desligar
+// mercado/trégua não deve silenciar aniversários, lembretes ou desafios.
+// O default é sempre ligado.
+const GRANULAR_EVENTS_ENGAGE = [
+  'birthday_auto_enabled',
+  'daily_challenge_auto_enabled',
+  'crime_challenge_expiry_auto_enabled',
+  'event_reminder_auto_enabled',
+  'persona_followup_auto_enabled',
+];
+
+const GRANULAR_EVENTS = [...GRANULAR_EVENTS_WORLD, ...GRANULAR_EVENTS_ENGAGE];
+
+const GRANULAR_INHERITS_WORLD = new Set(GRANULAR_EVENTS_WORLD);
+
+function granularKey(col) {
+  return col.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+}
 
 function resolveGranular(value, fallback) {
   return value === undefined || value === null ? fallback : Number(value) !== 0;
@@ -57,8 +78,8 @@ function mapGroupRow(row) {
     updatedAt: Number(row.updated_at) || 0,
   };
   for (const col of GRANULAR_EVENTS) {
-    const key = col.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
-    base[key] = resolveGranular(row[col], worldEventsEnabled);
+    const fallback = GRANULAR_INHERITS_WORLD.has(col) ? worldEventsEnabled : true;
+    base[granularKey(col)] = resolveGranular(row[col], fallback);
   }
   return base;
 }
@@ -198,16 +219,15 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
 
     const granularCols = {};
     for (const col of GRANULAR_EVENTS) {
-      const key = col.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
-      let val = 1;
+      const key = granularKey(col);
+      const fallback = GRANULAR_INHERITS_WORLD.has(col) ? worldEventsEnabled : 1;
+      let val = fallback;
       if (input[key] === false || input[key] === 0) {
         val = 0;
       } else if (input[key] === true || input[key] === 1) {
         val = 1;
       } else if (existing && existing[key] !== undefined) {
         val = existing[key] ? 1 : 0;
-      } else {
-        val = worldEventsEnabled;
       }
       granularCols[col] = val;
     }
@@ -285,6 +305,11 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
         happyHourAutoEnabled: true,
         chaosAutoEnabled: true,
         weeklyRestockAutoEnabled: true,
+        birthdayAutoEnabled: true,
+        dailyChallengeAutoEnabled: true,
+        crimeChallengeExpiryAutoEnabled: true,
+        eventReminderAutoEnabled: true,
+        personaFollowupAutoEnabled: true,
         source: 'global',
       };
     }
@@ -310,6 +335,11 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
       happyHourAutoEnabled: saved.happyHourAutoEnabled !== false,
       chaosAutoEnabled: saved.chaosAutoEnabled !== false,
       weeklyRestockAutoEnabled: saved.weeklyRestockAutoEnabled !== false,
+      birthdayAutoEnabled: saved.birthdayAutoEnabled !== false,
+      dailyChallengeAutoEnabled: saved.dailyChallengeAutoEnabled !== false,
+      crimeChallengeExpiryAutoEnabled: saved.crimeChallengeExpiryAutoEnabled !== false,
+      eventReminderAutoEnabled: saved.eventReminderAutoEnabled !== false,
+      personaFollowupAutoEnabled: saved.personaFollowupAutoEnabled !== false,
       source: 'group',
     };
   }
@@ -322,7 +352,7 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
 
   /**
    * Retorna o estado de cada evento autônomo granular para o grupo.
-   * @returns {{ journalAutoEnabled, marketAutoEnabled, happyHourAutoEnabled, chaosAutoEnabled, weeklyRestockAutoEnabled }}
+   * @returns {{ journalAutoEnabled, marketAutoEnabled, happyHourAutoEnabled, chaosAutoEnabled, weeklyRestockAutoEnabled, birthdayAutoEnabled, dailyChallengeAutoEnabled, crimeChallengeExpiryAutoEnabled, eventReminderAutoEnabled, personaFollowupAutoEnabled }}
    */
   function getGranularWorldEvents(groupJid, funConfig = {}) {
     const rates = resolveEffectiveRates(groupJid, funConfig);
@@ -332,13 +362,18 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
       happyHourAutoEnabled: rates.happyHourAutoEnabled !== false,
       chaosAutoEnabled: rates.chaosAutoEnabled !== false,
       weeklyRestockAutoEnabled: rates.weeklyRestockAutoEnabled !== false,
+      birthdayAutoEnabled: rates.birthdayAutoEnabled !== false,
+      dailyChallengeAutoEnabled: rates.dailyChallengeAutoEnabled !== false,
+      crimeChallengeExpiryAutoEnabled: rates.crimeChallengeExpiryAutoEnabled !== false,
+      eventReminderAutoEnabled: rates.eventReminderAutoEnabled !== false,
+      personaFollowupAutoEnabled: rates.personaFollowupAutoEnabled !== false,
     };
   }
 
   /**
    * Verifica se um tipo específico de evento autônomo está habilitado no grupo.
    * @param {string} groupJid
-   * @param {'journal'|'market'|'happyHour'|'chaos'|'weeklyRestock'} eventType
+   * @param {'journal'|'market'|'happyHour'|'chaos'|'weeklyRestock'|'birthday'|'dailyChallenge'|'crimeChallengeExpiry'|'eventReminder'|'personaFollowup'} eventType
    * @param {object} [funConfig={}]
    * @returns {boolean}
    */
@@ -350,6 +385,11 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
       happyHour: 'happyHourAutoEnabled',
       chaos: 'chaosAutoEnabled',
       weeklyRestock: 'weeklyRestockAutoEnabled',
+      birthday: 'birthdayAutoEnabled',
+      dailyChallenge: 'dailyChallengeAutoEnabled',
+      crimeChallengeExpiry: 'crimeChallengeExpiryAutoEnabled',
+      eventReminder: 'eventReminderAutoEnabled',
+      personaFollowup: 'personaFollowupAutoEnabled',
     };
     const key = keyMap[eventType];
     if (!key) return true;
