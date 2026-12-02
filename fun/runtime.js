@@ -7,6 +7,7 @@
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
 } from 'baileys';
@@ -1051,7 +1052,9 @@ export async function startFunBot(options = {}) {
     // Gate por geração de socket (reconnect cria novo gate)
     openGate = createConnectionOpenGate({ timeoutMs: 5 * 60_000 });
 
-    const { version } = await fetchLatestBaileysVersion();
+    // A revisão publicada no repositório do Baileys pode ficar defasada e causar 405.
+    const webVersion = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(5_000) });
+    const { version } = webVersion.isLatest ? webVersion : await fetchLatestBaileysVersion();
     const sock = makeWASocket({
       version,
       logger: baileysLogger,
