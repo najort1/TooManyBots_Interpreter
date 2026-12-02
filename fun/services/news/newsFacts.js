@@ -54,46 +54,106 @@ function nameFor(message, getContactDisplayName) {
   return firstName(String(message.authorJid || '').split('@')[0]);
 }
 
-export function dayBoundsInTimeZone(now = Date.now(), timeZone = 'America/Sao_Paulo') {
-  const date = new Date(Number(now) || Date.now());
+function makeDayFormatter(timeZone) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+}
+
+function makePartsFormatter(timeZone) {
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+}
+
+function offsetMsAtSec(sec, partsFormatter) {
+  const parts = partsFormatter.formatToParts(new Date(sec * 1000));
+  const y = Number(parts.find((p) => p.type === 'year')?.value);
+  const m = Number(parts.find((p) => p.type === 'month')?.value);
+  const d = Number(parts.find((p) => p.type === 'day')?.value);
+  const h = (Number(parts.find((p) => p.type === 'hour')?.value) || 0) % 24;
+  const min = Number(parts.find((p) => p.type === 'minute')?.value) || 0;
+  const s = Number(parts.find((p) => p.type === 'second')?.value) || 0;
+  return Date.UTC(y, m - 1, d, h, min, s) - sec * 1000;
+}
+
+export function previousDayCutoffInTimeZone(now = Date.now(), timeZone = 'America/Sao_Paulo') {
+  const nowMs = Number(now) || Date.now();
+  const segments = daySegmentsInTimeZone(nowMs, timeZone);
+  const current = segments.find((seg) => seg.since <= nowMs && nowMs < seg.until) || segments[0];
+  return Math.min(nowMs, current.since - 1);
+}
+
+export function daySegmentsInTimeZone(now = Date.now(), timeZone = 'America/Sao_Paulo') {
+  const nowMs = Number(now) || Date.now();
+  const date = new Date(nowMs);
   try {
-    const dayStr = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(date);
+    const dayFormatter = makeDayFormatter(timeZone);
+    const partsFormatter = makePartsFormatter(timeZone);
+    const dayStr = dayFormatter.format(date);
     const [year, month, day] = dayStr.split('-').map(Number);
-    const baseUtc = Date.UTC(year, month - 1, day);
+    const utcMidnightMs = Date.UTC(year, month - 1, day);
+    const utcNextMidnightMs = Date.UTC(year, month - 1, day + 1);
+    const minSec = Math.floor(utcMidnightMs / 1000) - 18 * 3600;
+    const maxSec = Math.floor(utcNextMidnightMs / 1000) + 18 * 3600;
 
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
-    }).formatToParts(new Date(baseUtc));
+    // 5 âncoras espaçadas de 15h cobrem [utcMidnight - 18h, utcNextMidnight + 18h] (60h)
+    const anchors = [0, 1, 2, 3, 4].map((i) => minSec + i * 15 * 3600);
+    const anchorOffsets = anchors.map((sec) => offsetMsAtSec(sec, partsFormatter));
+    const transitionsMs = [];
+    for (let i = 0; i < 4; i += 1) {
+      if (anchorOffsets[i] === anchorOffsets[i + 1]) continue;
+      let lo = anchors[i];
+      let hi = anchors[i + 1];
+      const offLo = anchorOffsets[i];
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (offsetMsAtSec(mid, partsFormatter) !== offLo) {
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      transitionsMs.push(lo * 1000);
+    }
 
-    const pYear = Number(parts.find((p) => p.type === 'year')?.value);
-    const pMonth = Number(parts.find((p) => p.type === 'month')?.value);
-    const pDay = Number(parts.find((p) => p.type === 'day')?.value);
-    const pHour = Number(parts.find((p) => p.type === 'hour')?.value) || 0;
-    const pMin = Number(parts.find((p) => p.type === 'minute')?.value) || 0;
-    const pSec = Number(parts.find((p) => p.type === 'second')?.value) || 0;
+    const boundaries = [minSec * 1000, ...transitionsMs, maxSec * 1000];
+    const segments = [];
+    for (let i = 0; i < boundaries.length - 1; i += 1) {
+      const a = boundaries[i];
+      const b = boundaries[i + 1];
+      const off = offsetMsAtSec(Math.floor(a / 1000), partsFormatter);
+      const s = Math.max(a, utcMidnightMs - off);
+      const u = Math.min(b, utcNextMidnightMs - off);
+      if (s < u) {
+        if (segments.length > 0 && segments[segments.length - 1].until === s) {
+          segments[segments.length - 1].until = u;
+        } else {
+          segments.push({ since: s, until: u });
+        }
+      }
+    }
 
-    const localAsUtc = Date.UTC(pYear, pMonth - 1, pDay, pHour, pMin, pSec);
-    const offsetMs = localAsUtc - baseUtc;
-
-    const since = baseUtc - offsetMs;
-    const until = since + DAY_MS;
-    return { since, until };
+    return segments;
   } catch {
     const start = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-    return { since: start, until: start + DAY_MS };
+    return [{ since: start, until: start + DAY_MS }];
   }
+}
+
+export function dayBoundsInTimeZone(now = Date.now(), timeZone = 'America/Sao_Paulo') {
+  const segments = daySegmentsInTimeZone(now, timeZone);
+  return { since: segments[0].since, until: segments[segments.length - 1].until };
 }
 
 function sampleChronologically(messages, maxMessages) {
@@ -636,26 +696,96 @@ export function collectDayConversation({
   conversationMaxChars = 28_000,
 }) {
   const nowMs = Number(now) || Date.now();
-  const bounds = dayBoundsInTimeZone(nowMs, timeZone);
+  const segments = daySegmentsInTimeZone(nowMs, timeZone);
+  const bounds = { since: segments[0].since, until: segments[segments.length - 1].until };
   const scope = String(scopeKey || '');
-  const query = {
-    since: bounds.since,
-    until: Math.min(bounds.until, nowMs + 1),
-    limit: readLimit,
-  };
-  const sampledResult = safeCall(
-    deps.journalMessageRepository?.listSampledBetween?.bind(deps.journalMessageRepository),
-    scope,
-    query
-  );
-  const rawMessages = safeArray(
-    sampledResult?.messages ||
-      safeCall(deps.journalMessageRepository?.listBetween?.bind(deps.journalMessageRepository), scope, query)
-  );
-  const totalMessageCount = Number(
-    sampledResult?.total ||
-      safeCall(deps.journalMessageRepository?.countBetween?.bind(deps.journalMessageRepository), scope, query)
-  ) || rawMessages.length;
+  const cutoff = nowMs + 1;
+  const activeSegments = segments
+    .map((seg) => ({ since: seg.since, until: Math.min(seg.until, cutoff) }))
+    .filter((seg) => seg.since < seg.until);
+
+  let rawMessages = [];
+  let totalMessageCount = 0;
+
+  if (activeSegments.length <= 1) {
+    const seg = activeSegments[0] || { since: bounds.since, until: Math.min(bounds.until, cutoff) };
+    const query = {
+      since: seg.since,
+      until: seg.until,
+      limit: readLimit,
+    };
+    const sampledResult = safeCall(
+      deps.journalMessageRepository?.listSampledBetween?.bind(deps.journalMessageRepository),
+      scope,
+      query
+    );
+    rawMessages = safeArray(
+      sampledResult?.messages ||
+        safeCall(deps.journalMessageRepository?.listBetween?.bind(deps.journalMessageRepository), scope, query)
+    );
+    totalMessageCount =
+      Number(
+        sampledResult?.total ||
+          safeCall(deps.journalMessageRepository?.countBetween?.bind(deps.journalMessageRepository), scope, query)
+      ) || rawMessages.length;
+  } else {
+    const countFn = deps.journalMessageRepository?.countBetween?.bind(deps.journalMessageRepository);
+    const listSampledFn = deps.journalMessageRepository?.listSampledBetween?.bind(deps.journalMessageRepository);
+    const listFn = deps.journalMessageRepository?.listBetween?.bind(deps.journalMessageRepository);
+    const safeReadLimit = Math.max(1, Math.floor(Number(readLimit) || 1200));
+
+    if (typeof countFn === 'function') {
+      const counts = activeSegments.map((seg) => Number(safeCall(countFn, scope, seg)) || 0);
+      totalMessageCount = counts.reduce((sum, n) => sum + n, 0);
+      const nonEmpty = counts.map((count, idx) => ({ idx, count })).filter((item) => item.count > 0);
+      const quotas = new Array(activeSegments.length).fill(0);
+      if (nonEmpty.length > 0) {
+        let remaining = safeReadLimit;
+        for (const item of nonEmpty) {
+          if (remaining <= 0) break;
+          quotas[item.idx] = 1;
+          remaining -= 1;
+        }
+        if (remaining > 0) {
+          const extraNeed = nonEmpty.reduce((sum, item) => sum + Math.max(0, item.count - 1), 0);
+          if (extraNeed > 0) {
+            let distributed = 0;
+            for (const item of nonEmpty) {
+              const share = Math.floor((remaining * Math.max(0, item.count - 1)) / extraNeed);
+              quotas[item.idx] += share;
+              distributed += share;
+            }
+            const leftover = remaining - distributed;
+            if (leftover > 0) {
+              const largest = nonEmpty.reduce((best, item) => (item.count > best.count ? item : best), nonEmpty[0]);
+              quotas[largest.idx] += leftover;
+            }
+          }
+        }
+      }
+
+      for (let i = 0; i < activeSegments.length; i += 1) {
+        if (quotas[i] <= 0) continue;
+        const query = { since: activeSegments[i].since, until: activeSegments[i].until, limit: quotas[i] };
+        const sampledResult = safeCall(listSampledFn, scope, query);
+        const segMsgs = safeArray(sampledResult?.messages || safeCall(listFn, scope, query));
+        rawMessages.push(...segMsgs);
+      }
+    } else {
+      const perSegLimit = Math.max(1, Math.floor(safeReadLimit / activeSegments.length));
+      for (const seg of activeSegments) {
+        const query = { since: seg.since, until: seg.until, limit: perSegLimit };
+        const sampledResult = safeCall(listSampledFn, scope, query);
+        const segMsgs = safeArray(sampledResult?.messages || safeCall(listFn, scope, query));
+        rawMessages.push(...segMsgs);
+        totalMessageCount += Number(sampledResult?.total ?? segMsgs.length) || 0;
+      }
+    }
+
+    rawMessages = [...new Map(rawMessages.map((m) => [m.messageId, m])).values()].sort(
+      (a, b) => (Number(a.occurredAt) || 0) - (Number(b.occurredAt) || 0) || String(a.messageId).localeCompare(String(b.messageId))
+    );
+  }
   const sampled = sampleChronologically(rawMessages, Math.max(20, Math.min(320, readLimit)));
   const messages = sampled.map((message) => ({
     ...message,

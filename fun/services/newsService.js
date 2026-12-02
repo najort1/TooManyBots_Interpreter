@@ -4,6 +4,7 @@ import {
   collectDayConversation,
   conversationToSnapshotPayload,
   dayBoundsInTimeZone,
+  previousDayCutoffInTimeZone,
   sanitizeJournalLore,
 } from './news/newsFacts.js';
 import { renderEdition, resolveEditionParts } from './news/newsRender.js';
@@ -92,10 +93,10 @@ function clockInTz(now, timeZone = 'America/Sao_Paulo') {
       timeZone,
       hour: '2-digit',
       minute: '2-digit',
-      hour12: false,
+      hourCycle: 'h23',
     }).formatToParts(new Date(now));
     return {
-      hour: Number(parts.find((part) => part.type === 'hour')?.value) || 0,
+      hour: (Number(parts.find((part) => part.type === 'hour')?.value) || 0) % 24,
       minute: Number(parts.find((part) => part.type === 'minute')?.value) || 0,
     };
   } catch {
@@ -104,14 +105,23 @@ function clockInTz(now, timeZone = 'America/Sao_Paulo') {
   }
 }
 
-/** Janela do jornal: 23:59–00:04, tolerante ao tick de 45s. */
-export function isGroupNewsWindow(now, funConfig = {}) {
+function resolveGroupNewsSchedule(funConfig = {}) {
   const timeZone = funConfig.worldTimezone || 'America/Sao_Paulo';
   const targetHour = Number.isFinite(Number(funConfig.groupNewsHour)) ? Number(funConfig.groupNewsHour) : 23;
   const targetMinute = Number.isFinite(Number(funConfig.groupNewsMinute)) ? Number(funConfig.groupNewsMinute) : 59;
+  return { timeZone, targetHour, targetMinute };
+}
+
+function isPostMidnightNewsTail(hour, minute, targetHour, targetMinute) {
+  return targetHour === 23 && targetMinute >= 55 && hour === 0 && minute <= 4;
+}
+
+/** Janela do jornal: 23:59–00:04, tolerante ao tick de 45s. */
+export function isGroupNewsWindow(now, funConfig = {}) {
+  const { timeZone, targetHour, targetMinute } = resolveGroupNewsSchedule(funConfig);
   const { hour, minute } = clockInTz(now, timeZone);
   return (hour === targetHour && minute >= targetMinute) ||
-    (targetHour === 23 && targetMinute >= 55 && hour === 0 && minute <= 4);
+    isPostMidnightNewsTail(hour, minute, targetHour, targetMinute);
 }
 
 export function createNewsService({
@@ -633,9 +643,11 @@ export function createNewsService({
     if (!enabled(funConfig)) return { ok: false, reason: 'disabled' };
     if (!isGroupNewsWindow(now, funConfig)) return { ok: false, reason: 'not-window' };
 
-    const timeZone = funConfig.worldTimezone || 'America/Sao_Paulo';
-    const { hour } = clockInTz(now, timeZone);
-    const targetNow = hour === 0 ? now - 2 * 60 * 60_000 : now;
+    const { timeZone, targetHour, targetMinute } = resolveGroupNewsSchedule(funConfig);
+    const { hour, minute } = clockInTz(now, timeZone);
+    const targetNow = isPostMidnightNewsTail(hour, minute, targetHour, targetMinute)
+      ? previousDayCutoffInTimeZone(now, timeZone)
+      : now;
     const newsDay = dayKeyInTz(targetNow, timeZone);
     const meta = newsRepository?.getNewsMeta?.(scopeKey);
     if (meta?.lastDailyNewsDay === newsDay) return { ok: false, reason: 'already-today' };

@@ -709,5 +709,591 @@ test('news: composeEdition gera texto conciso para leitura em até 2 minutos (<=
   assert.match(edition.text, /PARECER DO ESPECIALISTA/);
 });
 
+test('news: isGroupNewsWindow respeita horários fixos 23:58..00:05 em America/Sao_Paulo (incl. 00:00)', () => {
+  const cfg = { worldTimezone: 'America/Sao_Paulo', groupNewsHour: 23, groupNewsMinute: 59 };
+  // 2026-09-02 23:58..23:59 e 2026-09-03 00:00..00:05 em America/Sao_Paulo (UTC-3)
+  assert.equal(isGroupNewsWindow(Date.UTC(2026, 8, 3, 2, 58, 0), cfg), false, '23:58 deve ser false');
+  assert.equal(isGroupNewsWindow(Date.UTC(2026, 8, 3, 2, 59, 0), cfg), true, '23:59 deve ser true');
+  assert.equal(isGroupNewsWindow(Date.UTC(2026, 8, 3, 3, 0, 0), cfg), true, '00:00 deve ser true');
+  assert.equal(isGroupNewsWindow(Date.UTC(2026, 8, 3, 3, 2, 0), cfg), true, '00:02 deve ser true');
+  assert.equal(isGroupNewsWindow(Date.UTC(2026, 8, 3, 3, 4, 0), cfg), true, '00:04 deve ser true');
+  assert.equal(isGroupNewsWindow(Date.UTC(2026, 8, 3, 3, 5, 0), cfg), false, '00:05 deve ser false');
+});
+
+test('news: tryPublish às 00:02 em America/Sao_Paulo inclui 22:05..23:59:59 do dia anterior e exclui 00:00..00:01', async () => {
+  const scope = uniqueGroup();
+  const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+  const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+  const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+
+  // 2026-09-02 em America/Sao_Paulo (UTC-3)
+  const msg2205 = Date.UTC(2026, 8, 3, 1, 5, 0);      // 2026-09-02 22:05:00-03:00
+  const msg2358 = Date.UTC(2026, 8, 3, 2, 58, 0);     // 2026-09-02 23:58:00-03:00
+  const msg235959 = Date.UTC(2026, 8, 3, 2, 59, 59);  // 2026-09-02 23:59:59-03:00
+  // 2026-09-03 em America/Sao_Paulo (UTC-3)
+  const msg0000 = Date.UTC(2026, 8, 3, 3, 0, 0);      // 2026-09-03 00:00:00-03:00
+  const msg0001 = Date.UTC(2026, 8, 3, 3, 1, 0);      // 2026-09-03 00:01:00-03:00
+  const publishAt0002 = Date.UTC(2026, 8, 3, 3, 2, 0); // 2026-09-03 00:02:00-03:00
+
+  journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'm2205', authorJid: 'ana@s.whatsapp.net', text: 'Fofoca das dez e cinco da noite.', now: msg2205 });
+  journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'm2358', authorJid: 'bia@s.whatsapp.net', text: 'Quase meia-noite e o grupo pegando fogo.', now: msg2358 });
+  journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'm235959', authorJid: 'ana@s.whatsapp.net', text: 'Último segundo do dia com revelação bombástica.', now: msg235959 });
+  journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'm0000', authorJid: 'bia@s.whatsapp.net', text: 'Mensagem exata da meia-noite do dia seguinte.', now: msg0000 });
+  journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'm0001', authorJid: 'ana@s.whatsapp.net', text: 'Mensagem de um minuto depois da meia-noite.', now: msg0001 });
+
+  const newsService = createNewsService({
+    newsRepository,
+    journalMessageRepository,
+    snapshotRepository,
+    getContactDisplayName: (jid) => ({ 'ana@s.whatsapp.net': 'Ana', 'bia@s.whatsapp.net': 'Bia' })[jid],
+  });
+
+  const cfg = {
+    groupNewsEnabled: true,
+    worldTimezone: 'America/Sao_Paulo',
+    groupNewsHour: 23,
+    groupNewsMinute: 59,
+    groupNewsAudioEnabled: false,
+    groupNewsCoverEnabled: false,
+  };
+
+  const published = await newsService.tryPublish(scope, cfg, publishAt0002);
+  assert.equal(published.ok, true);
+  assert.equal(published.newsDay, '2026-09-02');
+  assert.equal(published.targetNow, Date.UTC(2026, 8, 3, 2, 59, 59, 999));
+  assert.match(published.text, /2026-09-02 · quarta-feira/);
+  assert.equal(published.messageCount, 3, 'Deve incluir exatamente as 3 mensagens do dia anterior');
+
+  const edition = await newsService.composeEdition(scope, cfg, published.targetNow);
+  const collectedTexts = edition.facts.messages.map((m) => m.text);
+  assert.equal(collectedTexts.length, 3);
+  assert.ok(collectedTexts.some((t) => t.includes('dez e cinco')));
+  assert.ok(collectedTexts.some((t) => t.includes('Quase meia-noite')));
+  assert.ok(collectedTexts.some((t) => t.includes('Último segundo')));
+  assert.ok(!collectedTexts.some((t) => t.includes('dia seguinte')));
+  assert.ok(!collectedTexts.some((t) => t.includes('um minuto depois')));
+});
+
+test('news: virada do dia preserva dedup already-today e idempotência do crédito durável do Destaque', async () => {
+  const cfg = {
+    groupNewsEnabled: true,
+    worldTimezone: 'America/Sao_Paulo',
+    groupNewsHour: 23,
+    groupNewsMinute: 59,
+    groupNewsAudioEnabled: false,
+    groupNewsCoverEnabled: false,
+    groupNewsSpotlightCoins: 50,
+  };
+  const at2359 = Date.UTC(2026, 8, 3, 2, 59, 30); // 2026-09-02 23:59:30-03:00
+  const at0002 = Date.UTC(2026, 8, 3, 3, 2, 0);  // 2026-09-03 00:02:00-03:00
+
+  // Parte 1: commit às 23:59 faz tryPublish às 00:02 retornar already-today
+  {
+    const scope = uniqueGroup();
+    const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'd1', authorJid: 'ana@s.whatsapp.net', text: 'Assunto longo que rendeu o dia inteiro sem parar.', now: at2359 - 5000 });
+
+    const service = createNewsService({
+      newsRepository,
+      journalMessageRepository,
+      snapshotRepository,
+      getContactDisplayName: () => 'Ana',
+    });
+    const first = await service.tryPublish(scope, cfg, at2359);
+    assert.equal(first.ok, true);
+    assert.equal(first.newsDay, '2026-09-02');
+    const committed = service.commitEdition(scope, first, cfg, at2359);
+    assert.equal(committed.ok, true);
+
+    const retryAt0002 = await service.tryPublish(scope, cfg, at0002);
+    assert.equal(retryAt0002.ok, false);
+    assert.equal(retryAt0002.reason, 'already-today');
+  }
+
+  // Parte 2: crédito durável às 23:59 + falha em setNewsDay -> retry às 00:02 não duplica moedas
+  {
+    const scope = uniqueGroup();
+    const realNewsRepo = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 's1', authorJid: '5511999990001@s.whatsapp.net', text: 'Frase marcante do dia para ganhar destaque merecido!', now: at2359 - 5000 });
+
+    let creditCalls = 0;
+    const coinCalls = [];
+    const statsRepository = {
+      addCoins({ userJid, scopeKey, amount, now, reason }) {
+        creditCalls += 1;
+        coinCalls.push({ userJid, scopeKey, amount, now, reason });
+        return { ok: true, coins: 50 * creditCalls };
+      },
+    };
+    const savedQuotes = [];
+    const quoteQuizRepository = {
+      saveTopQuote(payload) { savedQuotes.push(payload); },
+      pruneOlderThan() {},
+    };
+
+    const failingMetaRepo = {
+      ...realNewsRepo,
+      setNewsDay() {
+        throw new Error('falha simulada no setNewsDay');
+      },
+    };
+
+    const service1 = createNewsService({
+      newsRepository: failingMetaRepo,
+      journalMessageRepository,
+      snapshotRepository,
+      statsRepository,
+      quoteQuizRepository,
+      getContactDisplayName: () => 'Ana',
+    });
+    const pub1 = await service1.tryPublish(scope, cfg, at2359);
+    assert.equal(pub1.ok, true);
+    const com1 = service1.commitEdition(scope, pub1, cfg, at2359);
+    assert.equal(com1.ok, false);
+    assert.equal(com1.reason, 'set-news-day-failed');
+    assert.equal(creditCalls, 1);
+
+    // Simula restart (nova instância) e retry às 00:02 com setNewsDay funcional
+    const service2 = createNewsService({
+      newsRepository: realNewsRepo,
+      journalMessageRepository,
+      snapshotRepository,
+      statsRepository,
+      quoteQuizRepository,
+      getContactDisplayName: () => 'Ana',
+    });
+    const pub2 = await service2.tryPublish(scope, cfg, at0002);
+    assert.equal(pub2.ok, true);
+    assert.equal(pub2.newsDay, '2026-09-02');
+    const com2 = service2.commitEdition(scope, pub2, cfg, at0002);
+    assert.equal(com2.ok, true);
+    assert.equal(creditCalls, 1, 'Não deve duplicar moedas no retry às 00:02');
+    assert.equal(savedQuotes.at(-1)?.dayKey, '2026-09-02');
+    assert.equal(savedQuotes.at(-1)?.now, Date.UTC(2026, 8, 3, 2, 59, 59, 999));
+    assert.ok(snapshotRepository.getSnapshot(scope, '2026-09-02'));
+  }
+});
+
+test('news: groupNewsHour=0 às 00:02 NÃO retrocede para o dia anterior', async () => {
+  const scope = uniqueGroup();
+  const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+  const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+  const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+
+  const at0002 = Date.UTC(2026, 8, 3, 3, 2, 0); // 2026-09-03 00:02:00-03:00
+  journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'g0', authorJid: 'ana@s.whatsapp.net', text: 'Mensagem logo após a meia-noite.', now: at0002 - 30_000 });
+
+  const service = createNewsService({
+    newsRepository,
+    journalMessageRepository,
+    snapshotRepository,
+    getContactDisplayName: () => 'Ana',
+  });
+
+  const published = await service.tryPublish(scope, {
+    groupNewsEnabled: true,
+    worldTimezone: 'America/Sao_Paulo',
+    groupNewsHour: 0,
+    groupNewsMinute: 0,
+    groupNewsAudioEnabled: false,
+    groupNewsCoverEnabled: false,
+  }, at0002);
+
+  assert.equal(published.ok, true);
+  assert.equal(published.newsDay, '2026-09-03');
+  assert.equal(published.targetNow, at0002);
+  assert.equal(published.messageCount, 1);
+});
+
+test('news: dayBoundsInTimeZone e tryPublish tratam saltos e dobras de meia-noite em DST', async () => {
+  const { dayBoundsInTimeZone } = await import('../fun/services/news/newsFacts.js');
+
+  // 1) America/New_York: spring forward (23h) e fall back (25h) com endpoints UTC exatos
+  const nySpring = dayBoundsInTimeZone(Date.UTC(2026, 2, 8, 15, 0, 0), 'America/New_York');
+  assert.equal(nySpring.since, Date.UTC(2026, 2, 8, 5, 0, 0));
+  assert.equal(nySpring.until, Date.UTC(2026, 2, 9, 4, 0, 0));
+  assert.equal(nySpring.until - nySpring.since, 23 * 60 * 60_000);
+
+  const nyFall = dayBoundsInTimeZone(Date.UTC(2026, 10, 1, 15, 0, 0), 'America/New_York');
+  assert.equal(nyFall.since, Date.UTC(2026, 10, 1, 4, 0, 0));
+  assert.equal(nyFall.until, Date.UTC(2026, 10, 2, 5, 0, 0));
+  assert.equal(nyFall.until - nyFall.since, 25 * 60 * 60_000);
+
+  // 2) Meia-noite inexistente: America/Havana (2026-03-08) e America/Sao_Paulo (2018-11-04)
+  const havana = dayBoundsInTimeZone(Date.UTC(2026, 2, 8, 12, 0, 0), 'America/Havana');
+  assert.equal(havana.since, Date.UTC(2026, 2, 8, 5, 0, 0));
+
+  const sp2018Prev = dayBoundsInTimeZone(Date.UTC(2018, 10, 3, 15, 0, 0), 'America/Sao_Paulo');
+  assert.equal(sp2018Prev.until, Date.UTC(2018, 10, 4, 3, 0, 0));
+  const sp2018 = dayBoundsInTimeZone(Date.UTC(2018, 10, 4, 15, 0, 0), 'America/Sao_Paulo');
+  assert.equal(sp2018.since, Date.UTC(2018, 10, 4, 3, 0, 0));
+
+  // 3) Meia-noite inexistente: America/Santiago 2026-09-05 -> 2026-09-06 (salto 23:59:59 -> 01:00:00)
+  const santiagoPrev = dayBoundsInTimeZone(Date.UTC(2026, 8, 5, 15, 0, 0), 'America/Santiago');
+  assert.equal(santiagoPrev.until, Date.UTC(2026, 8, 6, 4, 0, 0));
+  {
+    const scope = uniqueGroup();
+    const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+    const msg2358Local = Date.UTC(2026, 8, 6, 3, 58, 0);
+    const publish235930Local = Date.UTC(2026, 8, 6, 3, 59, 30);
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'scl1', authorJid: 'ana@s.whatsapp.net', text: 'Mensagem às 23:58 antes do salto de Santiago.', now: msg2358Local });
+
+    const service = createNewsService({
+      newsRepository,
+      journalMessageRepository,
+      snapshotRepository,
+      getContactDisplayName: () => 'Ana',
+    });
+    const pub = await service.tryPublish(scope, {
+      groupNewsEnabled: true,
+      worldTimezone: 'America/Santiago',
+      groupNewsHour: 23,
+      groupNewsMinute: 59,
+      groupNewsAudioEnabled: false,
+      groupNewsCoverEnabled: false,
+    }, publish235930Local);
+    assert.equal(pub.ok, true);
+    assert.equal(pub.newsDay, '2026-09-05');
+    assert.equal(pub.messageCount, 1);
+  }
+
+  // 4) Meia-noite repetida: Asia/Amman 2021-10-29 (00:00 em 21:00Z e 22:00Z)
+  const amman = dayBoundsInTimeZone(Date.UTC(2021, 9, 29, 12, 0, 0), 'Asia/Amman');
+  assert.equal(amman.since, Date.UTC(2021, 9, 28, 21, 0, 0));
+  for (const publishAt of [Date.UTC(2021, 9, 28, 21, 2, 0), Date.UTC(2021, 9, 28, 22, 2, 0)]) {
+    const scope = uniqueGroup();
+    const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'amm1', authorJid: 'ana@s.whatsapp.net', text: 'Fofoca antes da dobra de Amã.', now: Date.UTC(2021, 9, 28, 20, 30, 0) });
+
+    const service = createNewsService({
+      newsRepository,
+      journalMessageRepository,
+      snapshotRepository,
+      getContactDisplayName: () => 'Ana',
+    });
+    const pub = await service.tryPublish(scope, {
+      groupNewsEnabled: true,
+      worldTimezone: 'Asia/Amman',
+      groupNewsHour: 23,
+      groupNewsMinute: 59,
+      groupNewsAudioEnabled: false,
+      groupNewsCoverEnabled: false,
+    }, publishAt);
+    assert.equal(pub.ok, true);
+    assert.equal(pub.newsDay, '2021-10-28');
+    assert.equal(pub.targetNow, Date.UTC(2021, 9, 28, 20, 59, 59, 999));
+    assert.equal(pub.messageCount, 1);
+  }
+});
+
+test('news: data civil não monotônica (America/St_Johns 2009-11-01 e Antarctica/Casey 2010-03-04/05)', async () => {
+  const { dayBoundsInTimeZone } = await import('../fun/services/news/newsFacts.js');
+
+  // Antarctica/Casey 2010-03-04/05: garante invariante since <= now < until
+  for (const ts of [
+    Date.UTC(2010, 2, 4, 15, 0, 0),
+    Date.UTC(2010, 2, 4, 16, 30, 0),
+    Date.UTC(2010, 2, 4, 19, 0, 0),
+  ]) {
+    const b = dayBoundsInTimeZone(ts, 'Antarctica/Casey');
+    assert.ok(b.since <= ts && ts < b.until, `Antarctica/Casey violou since <= now < until em ${new Date(ts).toISOString()}`);
+  }
+
+  // America/St_Johns 2009-11-01:
+  // 02:30:00Z = 01/11 00:00, 02:31:00Z = 31/10 23:01, 03:30:00Z = 01/11 00:00
+  const t023030 = Date.UTC(2009, 10, 1, 2, 30, 30);
+  const t023200 = Date.UTC(2009, 10, 1, 2, 32, 0);
+  const t033200 = Date.UTC(2009, 10, 1, 3, 32, 0);
+
+  const b1 = dayBoundsInTimeZone(t023030, 'America/St_Johns');
+  assert.equal(b1.since, Date.UTC(2009, 10, 1, 2, 30, 0));
+  assert.ok(b1.since <= t023030 && t023030 < b1.until);
+
+  const b2 = dayBoundsInTimeZone(t023200, 'America/St_Johns');
+  assert.equal(b2.until, Date.UTC(2009, 10, 1, 3, 30, 0));
+  assert.ok(b2.since <= t023200 && t023200 < b2.until);
+
+  const b3 = dayBoundsInTimeZone(t033200, 'America/St_Johns');
+  assert.equal(b3.since, Date.UTC(2009, 10, 1, 2, 30, 0));
+  assert.ok(b3.since <= t033200 && t033200 < b3.until);
+
+  const cfg = {
+    groupNewsEnabled: true,
+    worldTimezone: 'America/St_Johns',
+    groupNewsHour: 23,
+    groupNewsMinute: 59,
+    groupNewsAudioEnabled: false,
+    groupNewsCoverEnabled: false,
+  };
+
+  // Caso A: tryPublish às 02:30:30Z (primeira 00:00:30 de 01/11) + composeEdition direto
+  {
+    const scope = uniqueGroup();
+    const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'stj-prev', authorJid: 'ana@s.whatsapp.net', text: 'Fofoca de Halloween ainda em 31/10.', now: Date.UTC(2009, 10, 1, 2, 0, 0) });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'stj-blip', authorJid: 'bia@s.whatsapp.net', text: 'Mensagem da primeira meia-noite de 01/11.', now: Date.UTC(2009, 10, 1, 2, 30, 10) });
+
+    const service = createNewsService({
+      newsRepository,
+      journalMessageRepository,
+      snapshotRepository,
+      getContactDisplayName: (jid) => ({ 'ana@s.whatsapp.net': 'Ana', 'bia@s.whatsapp.net': 'Bia' })[jid],
+    });
+
+    // composeEdition direto às 02:30:30Z inclui a mensagem de 02:30:10Z (01/11)
+    const directEdition = await service.composeEdition(scope, cfg, t023030);
+    assert.equal(directEdition.messageCount, 1);
+    assert.ok(directEdition.facts.messages.some((m) => m.text.includes('primeira meia-noite')));
+
+    // tryPublish às 02:30:30Z publica 2009-10-31 com targetNow <= now, excluindo 02:30:10Z
+    const pub = await service.tryPublish(scope, cfg, t023030);
+    assert.equal(pub.ok, true);
+    assert.equal(pub.newsDay, '2009-10-31');
+    assert.equal(pub.targetNow, Date.UTC(2009, 10, 1, 2, 29, 59, 999));
+    assert.ok(pub.targetNow <= t023030);
+    assert.equal(pub.messageCount, 1);
+
+    const com = service.commitEdition(scope, pub, cfg, t023030);
+    assert.equal(com.ok, true);
+    const snap = snapshotRepository.getSnapshot(scope, '2009-10-31');
+    assert.ok(snap && snap.createdAt <= t023030);
+  }
+
+  // Caso B: tryPublish às 03:32:00Z (segunda 00:02 de 01/11) exclui 02:30:10Z e inclui hora repetida 02:35Z
+  {
+    const scope = uniqueGroup();
+    const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'stj-oct1', authorJid: 'ana@s.whatsapp.net', text: 'Fofoca normal de 31/10.', now: Date.UTC(2009, 10, 1, 2, 0, 0) });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'stj-nov-blip', authorJid: 'bia@s.whatsapp.net', text: 'Intrusa da primeira meia-noite de 01/11.', now: Date.UTC(2009, 10, 1, 2, 30, 10) });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'stj-oct-rep', authorJid: 'ana@s.whatsapp.net', text: 'Fofoca da hora repetida de 31/10.', now: Date.UTC(2009, 10, 1, 2, 35, 0) });
+
+    const service = createNewsService({
+      newsRepository,
+      journalMessageRepository,
+      snapshotRepository,
+      getContactDisplayName: (jid) => ({ 'ana@s.whatsapp.net': 'Ana', 'bia@s.whatsapp.net': 'Bia' })[jid],
+    });
+
+    const pub = await service.tryPublish(scope, cfg, t033200);
+    assert.equal(pub.ok, true);
+    assert.equal(pub.newsDay, '2009-10-31');
+    assert.equal(pub.targetNow, Date.UTC(2009, 10, 1, 3, 29, 59, 999));
+    assert.ok(pub.targetNow <= t033200);
+    assert.equal(pub.messageCount, 2, 'Deve incluir as 2 mensagens de 31/10 e excluir a intrusa de 01/11');
+
+    const edition = await service.composeEdition(scope, cfg, pub.targetNow);
+    const texts = edition.facts.messages.map((m) => m.text);
+    assert.ok(texts.some((t) => t.includes('Fofoca normal')));
+    assert.ok(texts.some((t) => t.includes('hora repetida')));
+    assert.ok(!texts.some((t) => t.includes('Intrusa')));
+  }
+
+  // Caso C (AR-003): 51 intrusas de 01/11 em 02:30:10..40Z + 1 válida de 31/10 em 02:35Z com readLimit=50
+  {
+    const scope = uniqueGroup();
+    const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+
+    for (let i = 0; i < 51; i += 1) {
+      journalMessageRepository.recordMessage({
+        scopeKey: scope,
+        messageId: `ar003-intr-${i}`,
+        authorJid: 'bia@s.whatsapp.net',
+        text: `Intrusa ${i} da primeira meia-noite de 01/11.`,
+        now: Date.UTC(2009, 10, 1, 2, 30, 10) + i * 500,
+      });
+    }
+    journalMessageRepository.recordMessage({
+      scopeKey: scope,
+      messageId: 'ar003-valid',
+      authorJid: 'ana@s.whatsapp.net',
+      text: 'Única mensagem válida de 31/10 na hora repetida.',
+      now: Date.UTC(2009, 10, 1, 2, 35, 0),
+    });
+
+    const service = createNewsService({
+      newsRepository,
+      journalMessageRepository,
+      snapshotRepository,
+      getContactDisplayName: (jid) => ({ 'ana@s.whatsapp.net': 'Ana', 'bia@s.whatsapp.net': 'Bia' })[jid],
+    });
+
+    const cfgLimit50 = { ...cfg, groupNewsMessageReadLimit: 50 };
+    const pub = await service.tryPublish(scope, cfgLimit50, t033200);
+    assert.equal(pub.ok, true);
+    assert.equal(pub.newsDay, '2009-10-31');
+    assert.equal(pub.messageCount, 1);
+
+    const edition = await service.composeEdition(scope, cfgLimit50, pub.targetNow);
+    assert.equal(edition.facts.quiet, true);
+    assert.equal(edition.facts.totalMessageCount, 1);
+    assert.equal(edition.facts.messages.length, 1);
+    assert.ok(edition.facts.messages[0].text.includes('Única mensagem válida'));
+    assert.ok(!edition.facts.messages.some((m) => m.text.includes('Intrusa')));
+
+    const com = service.commitEdition(scope, pub, cfgLimit50, t033200);
+    assert.equal(com.ok, true);
+    const snap = snapshotRepository.getSnapshot(scope, '2009-10-31');
+    assert.equal(snap.payload.totalMessageCount, 1);
+  }
+
+  // Caso D (QA-003): 55 msgs de 31/10 antes de 02:30Z + 1 intrusa em 02:30:10Z + 1 válida em 02:35Z com readLimit=50
+  {
+    const scope = uniqueGroup();
+    const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+
+    for (let i = 0; i < 55; i += 1) {
+      journalMessageRepository.recordMessage({
+        scopeKey: scope,
+        messageId: `qa003-oct-${i}`,
+        authorJid: 'ana@s.whatsapp.net',
+        text: `Fofoca ${i} de 31/10 antes da transição.`,
+        now: Date.UTC(2009, 10, 1, 1, 0, 0) + i * 1000,
+      });
+    }
+    journalMessageRepository.recordMessage({
+      scopeKey: scope,
+      messageId: 'qa003-intr',
+      authorJid: 'bia@s.whatsapp.net',
+      text: 'Intrusa solitária da primeira meia-noite de 01/11.',
+      now: Date.UTC(2009, 10, 1, 2, 30, 10),
+    });
+    journalMessageRepository.recordMessage({
+      scopeKey: scope,
+      messageId: 'qa003-oct-rep',
+      authorJid: 'ana@s.whatsapp.net',
+      text: 'Fofoca válida da hora repetida às 02:35Z.',
+      now: Date.UTC(2009, 10, 1, 2, 35, 0),
+    });
+
+    const service = createNewsService({
+      newsRepository,
+      journalMessageRepository,
+      snapshotRepository,
+      getContactDisplayName: (jid) => ({ 'ana@s.whatsapp.net': 'Ana', 'bia@s.whatsapp.net': 'Bia' })[jid],
+    });
+
+    const cfgLimit50 = { ...cfg, groupNewsMessageReadLimit: 50 };
+    const pub = await service.tryPublish(scope, cfgLimit50, t033200);
+    assert.equal(pub.ok, true);
+    assert.equal(pub.newsDay, '2009-10-31');
+    assert.equal(pub.messageCount, 56, 'Deve contar exatamente as 56 mensagens de 31/10 sem a intrusa');
+
+    const edition = await service.composeEdition(scope, cfgLimit50, pub.targetNow);
+    assert.equal(edition.facts.totalMessageCount, 56);
+    assert.ok(!edition.facts.messages.some((m) => m.text.includes('Intrusa')));
+    assert.ok(edition.facts.messages.some((m) => m.text.includes('02:35Z')));
+  }
+});
+
+test('news: AR-004 partição exata por transições de offset (Pacific/Guam 1969, Goose_Bay 2010, Casey 2010)', async () => {
+  const { daySegmentsInTimeZone } = await import('../fun/services/news/newsFacts.js');
+
+  // 1) Pacific/Guam 1969-01-26: segmentos exatos independente do instante now no dia
+  const expectedGuam = [
+    { since: Date.UTC(1969, 0, 25, 13, 0, 0), until: Date.UTC(1969, 0, 25, 13, 1, 0) },
+    { since: Date.UTC(1969, 0, 25, 14, 0, 0), until: Date.UTC(1969, 0, 26, 14, 0, 0) },
+  ];
+  for (const ts of [
+    Date.UTC(1969, 0, 25, 13, 0, 30),
+    Date.UTC(1969, 0, 25, 20, 1, 0),
+    Date.UTC(1969, 0, 26, 13, 59, 0),
+  ]) {
+    assert.deepEqual(daySegmentsInTimeZone(ts, 'Pacific/Guam'), expectedGuam);
+  }
+
+  {
+    const scope = uniqueGroup();
+    const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'guam-v1', authorJid: 'ana@s.whatsapp.net', text: 'Mensagem válida do blip em Guam.', now: Date.UTC(1969, 0, 25, 13, 0, 30) });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'guam-i1', authorJid: 'bia@s.whatsapp.net', text: 'Intrusa 1 de 25/01 na lacuna.', now: Date.UTC(1969, 0, 25, 13, 10, 0) });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'guam-i2', authorJid: 'bia@s.whatsapp.net', text: 'Intrusa 2 de 25/01 na lacuna.', now: Date.UTC(1969, 0, 25, 13, 45, 0) });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'guam-v2', authorJid: 'ana@s.whatsapp.net', text: 'Mensagem válida das 06:00 em Guam.', now: Date.UTC(1969, 0, 25, 20, 0, 0) });
+
+    const service = createNewsService({
+      newsRepository,
+      journalMessageRepository,
+      snapshotRepository,
+      getContactDisplayName: (jid) => ({ 'ana@s.whatsapp.net': 'Ana', 'bia@s.whatsapp.net': 'Bia' })[jid],
+    });
+    const pub = await service.tryPublish(scope, {
+      groupNewsEnabled: true,
+      worldTimezone: 'Pacific/Guam',
+      groupNewsHour: 6,
+      groupNewsMinute: 1,
+      groupNewsAudioEnabled: false,
+      groupNewsCoverEnabled: false,
+    }, Date.UTC(1969, 0, 25, 20, 1, 0));
+    assert.equal(pub.ok, true);
+    assert.equal(pub.newsDay, '1969-01-26');
+    assert.equal(pub.messageCount, 2);
+  }
+
+  // 2) America/Goose_Bay 2010-11-07: segmentos idênticos às 10:01Z e 10:02Z e coleta sem intrusas de 06/11
+  const goose1001 = Date.UTC(2010, 10, 7, 10, 1, 0);
+  const goose1002 = Date.UTC(2010, 10, 7, 10, 2, 0);
+  assert.deepEqual(
+    daySegmentsInTimeZone(goose1001, 'America/Goose_Bay'),
+    daySegmentsInTimeZone(goose1002, 'America/Goose_Bay')
+  );
+  {
+    const scope = uniqueGroup();
+    const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+    const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+    const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'gb-v1', authorJid: 'ana@s.whatsapp.net', text: 'Válida no blip de Goose Bay.', now: Date.UTC(2010, 10, 7, 3, 0, 30) });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'gb-i1', authorJid: 'bia@s.whatsapp.net', text: 'Intrusa de 06/11 na lacuna.', now: Date.UTC(2010, 10, 7, 3, 30, 0) });
+    journalMessageRepository.recordMessage({ scopeKey: scope, messageId: 'gb-v2', authorJid: 'ana@s.whatsapp.net', text: 'Válida às 06:00 em Goose Bay.', now: Date.UTC(2010, 10, 7, 10, 0, 0) });
+
+    const service = createNewsService({
+      newsRepository,
+      journalMessageRepository,
+      snapshotRepository,
+      getContactDisplayName: (jid) => ({ 'ana@s.whatsapp.net': 'Ana', 'bia@s.whatsapp.net': 'Bia' })[jid],
+    });
+    const pub = await service.tryPublish(scope, {
+      groupNewsEnabled: true,
+      worldTimezone: 'America/Goose_Bay',
+      groupNewsHour: 6,
+      groupNewsMinute: 1,
+      groupNewsAudioEnabled: false,
+      groupNewsCoverEnabled: false,
+    }, goose1001);
+    assert.equal(pub.ok, true);
+    assert.equal(pub.newsDay, '2010-11-07');
+    assert.equal(pub.messageCount, 2);
+  }
+
+  // 3) Antarctica/Casey 2010-03-04 às 2010-03-03T15:00Z
+  assert.deepEqual(
+    daySegmentsInTimeZone(Date.UTC(2010, 2, 3, 15, 0, 0), 'Antarctica/Casey'),
+    [
+      { since: Date.UTC(2010, 2, 3, 13, 0, 0), until: Date.UTC(2010, 2, 4, 13, 0, 0) },
+      { since: Date.UTC(2010, 2, 4, 15, 0, 0), until: Date.UTC(2010, 2, 4, 16, 0, 0) },
+    ]
+  );
+});
+
 
 
