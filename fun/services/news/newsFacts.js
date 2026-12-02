@@ -8,10 +8,19 @@
  */
 
 import { ACHIEVEMENTS, ACHIEVEMENT_RARITIES } from '../../constants.js';
+import { jidLocalPart } from '../../utils/identity.js';
+import { looksSensitiveJournalText } from './journalMessagePolicy.js';
 
 const DAY_MS = 24 * 60 * 60_000;
 const QUOTE_MAX = 3;
 const ACHIEVEMENT_HIGHLIGHTS_MAX = 5;
+
+/** Pool editorial (quadro de citações + prompt): curadoria pequena e determinística. */
+const EDITORIAL_QUOTE_MAX = 3;
+const EDITORIAL_MIN_CHARS = 8;
+const EDITORIAL_MAX_CHARS = 220;
+/** Teto de linhas completas de lore no prompt do jornal (nunca corta um fato no meio). */
+const EDITORIAL_LORE_MAX_CHARS = 1400;
 
 function safeArray(value) {
   return Array.isArray(value) ? value : [];
@@ -119,6 +128,345 @@ function capConversation(messages, maxChars) {
     used += line.length + 1;
   }
   return lines.join('\n');
+}
+
+/**
+ * Normalização EXATA da fala-fonte: NFC, caixa e espaços, preservando a
+ * pontuação interna E final. "Não espera." NÃO casa "Não, espera.".
+ * Wrappers externos (aspas, marcadores de lista) são removidos na borda do
+ * parser (`stripExternalQuoteWrappers`), nunca aqui.
+ */
+export function normalizeEditorialText(value) {
+  return String(value || '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function stripExternalQuoteWrappers(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^[“”„«»"'`]+/, '')
+    .replace(/[“”„«»"'`]+$/, '')
+    .trim();
+}
+
+export function normalizeEditorialName(value) {
+  return String(value || '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[*_`~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Nome exibível do autor. `nameFor` cai no local part do JID quando não existe
+ * nome de contato — assinatura puramente numérica/JID cru nunca vira autor no
+ * quadro (vetado antes do ranking, na validação e no fallback).
+ */
+export function isSafeEditorialName(value) {
+  const name = String(value || '').trim();
+  if (!name || name === '?' || name === 'Bot') return false;
+  if (name.includes('@')) return false;
+  if (/^\+?\d[\d\s.-]*$/.test(name)) return false;
+  if (/\d{6,}/.test(name)) return false;
+  const letters = name.match(/\p{L}/gu) || [];
+  return letters.length >= 2;
+}
+
+/**
+ * Pool de citações do quadro editorial. Campo ausente (chamadas diretas e
+ * fixtures anteriores à separação dos pools) cai nas `quotes` legadas por
+ * compatibilidade defensiva; campo PRESENTE e vazio nunca reintroduz o legado.
+ */
+export function resolveEditorialQuotes(conversation) {
+  if (Array.isArray(conversation?.editorialQuotes)) return conversation.editorialQuotes;
+  if (Array.isArray(conversation?.quotes)) return conversation.quotes;
+  return [];
+}
+
+const TRIVIAL_EDITORIAL_TEXT = /^(?:k{2,}(?:\s*k+)*|(?:sim|não|nao|ok|okay|blz|beleza|vlw|valeu|oi+|ol[aá]|bom dia|boa tarde|boa noite|boa|top|show|kkj?|rs+|ha(?:ha)+|he(?:he)+|e+|ah+|uh+)[.!?…\s]*)$/i;
+const LINK_PATTERN = /\bhttps?:\/\/[^\s]+/gi;
+const RAW_NUMBER_JID = /@\d{8,20}\b/;
+const RAW_JID_TEXT = /\b\d{8,20}@(?:s\.whatsapp\.net|lid|g\.us|c\.us)\b/i;
+const JUNK_LINK_HOSTS = /(?:^|\.)(?:wa\.me|chat\.whatsapp\.com|bit\.ly|t\.co|tinyurl\.com|linktr\.ee|cutt\.ly|encurtador\.com)$/i;
+
+const CONTENT_STOPWORDS = new Set([
+  'aqui', 'ainda', 'algum', 'alguma', 'antes', 'aquilo', 'assim', 'até', 'ate', 'bem', 'cada',
+  'com', 'como', 'daqui', 'dela', 'dele', 'depois', 'essa', 'esse', 'esta', 'este', 'eu', 'foi',
+  'isso', 'isto', 'já', 'ja', 'mais', 'mas', 'mesmo', 'muito', 'nada', 'não', 'nao', 'nem',
+  'num', 'numa', 'onde', 'outra', 'outro', 'para', 'pela', 'pelo', 'por', 'porque', 'qual',
+  'quando', 'que', 'quem', 'se', 'sem', 'ser', 'seu', 'sua', 'são', 'sao', 'só', 'so', 'também',
+  'tambem', 'tem', 'tipo', 'todo', 'toda', 'um', 'uma', 'vai', 'vou', 'você', 'voce',
+  'vocês', 'voces', 'então', 'entao', 'coisa', 'hoje', 'agora', 'cara', 'gente',
+  // saudações/despedidas e vocativos: presença não é conteúdo editorial
+  'noite', 'tarde', 'pessoal', 'galera', 'amigos', 'mundo', 'povo', 'todos', 'todas',
+]);
+
+function contentWordCount(text) {
+  const words = String(text || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  const unique = new Set();
+  for (const word of words) {
+    if (word.length < 3) continue;
+    if (CONTENT_STOPWORDS.has(word)) continue;
+    unique.add(word);
+  }
+  return unique.size;
+}
+
+function linkLooksIdentifierBearing(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl));
+    if (JUNK_LINK_HOSTS.test(parsed.hostname.toLowerCase())) return true;
+    const query = parsed.search.toLowerCase();
+    if (/(?:^|[?&])(?:si|igshid|fbclid|gclid|token|utm_[a-z]+)=/.test(query)) return true;
+    for (const value of parsed.searchParams.values()) {
+      if (/^[A-Za-z0-9_-]{16,}$/.test(value)) return true;
+    }
+    if (/(?:^|\/)[A-Za-z0-9_-]{20,}(?:\/|$)/.test(parsed.pathname)) return true;
+    return false;
+  } catch {
+    // URL malformada: não arrisca vazar identificador.
+    return true;
+  }
+}
+
+function safeNameForJid(jid, getContactDisplayName) {
+  const display = String(safeCall(getContactDisplayName, jid) || '').trim();
+  return isSafeEditorialName(display) ? display : '';
+}
+
+/**
+ * Troca `@<digitos>` pelo nome legível SÓ quando a menção está atestada pela
+ * metadata da própria mensagem (`mentionedJids`). A tabela de aliases é montada
+ * exclusivamente no loop de `mentionedJids` — local do JID original, JID
+ * canônico (`resolve`) e PN (`getPn`) saem dessa MESMA entrada. Não há resolução
+ * de identidade/contato dentro do `replace`: dígito livre que não esteja na
+ * tabela continua cru e a fala é rejeitada.
+ *
+ * A troca é uma REPRESENTAÇÃO EDITORIAL da fonte (não finge raw literal); o
+ * restante do texto fica intacto.
+ */
+function materializeMentionText(message, { getContactDisplayName = null, identityMap = null } = {}) {
+  const rawText = String(message?.text || '');
+  if (!rawText) return null;
+
+  const attested = new Map();
+  for (const rawJid of Array.isArray(message?.mentionedJids) ? message.mentionedJids : []) {
+    const jid = String(rawJid || '').trim();
+    if (!jid) continue;
+    const canonical = identityMap?.resolve?.(jid) || '';
+    const pn = identityMap?.getPn?.(jid) || (canonical ? identityMap?.getPn?.(canonical) : '') || '';
+    const locals = [...new Set([jidLocalPart(jid), jidLocalPart(canonical), jidLocalPart(pn)].filter(Boolean))];
+    if (!locals.length) continue;
+    const name =
+      safeNameForJid(jid, getContactDisplayName) ||
+      safeNameForJid(canonical, getContactDisplayName) ||
+      safeNameForJid(pn, getContactDisplayName) ||
+      '';
+    if (!name) continue;
+    for (const local of locals) attested.set(local, name);
+  }
+
+  if (!attested.size) {
+    // Sem alias atestado: só passa texto que não carrega identificador cru.
+    return RAW_NUMBER_JID.test(rawText) || RAW_JID_TEXT.test(rawText)
+      ? null
+      : { text: rawText, redactedMentions: false };
+  }
+  let redactedMentions = false;
+  const materialized = rawText.replace(/@(\d{8,20})\b/g, (full, digits) => {
+    const name = attested.get(digits);
+    if (!name) return full;
+    redactedMentions = true;
+    return name;
+  });
+  if (RAW_NUMBER_JID.test(materialized) || RAW_JID_TEXT.test(materialized)) return null;
+  return { text: materialized, redactedMentions };
+}
+
+function isEditorialQuoteCandidate(text) {
+  const body = String(text || '').replace(/\s+/g, ' ').trim();
+  if (body.length < EDITORIAL_MIN_CHARS || body.length > EDITORIAL_MAX_CHARS) return false;
+  if (!/\p{L}/u.test(body)) return false;
+  if (TRIVIAL_EDITORIAL_TEXT.test(body)) return false;
+  if (looksSensitiveJournalText(body)) return false;
+  if (RAW_NUMBER_JID.test(body) || RAW_JID_TEXT.test(body)) return false;
+
+  const links = body.match(LINK_PATTERN) || [];
+  if (links.length) {
+    const withoutLinks = body.replace(LINK_PATTERN, ' ').replace(/\s+/g, ' ').trim();
+    // link solto (sem texto próprio) não vira citação
+    if (contentWordCount(withoutLinks) < 2) return false;
+    if (links.some((link) => linkLooksIdentifierBearing(link))) return false;
+  }
+
+  // Frase curta passa; frase vazia de conteúdo não. O sinal é lexical, não
+  // "pontuação + comprimento".
+  return contentWordCount(body) >= 2;
+}
+
+function editorialScore(text) {
+  const body = String(text || '');
+  let score = contentWordCount(body) * 10;
+  if (/\?/.test(body)) score += 2;
+  if (/!/.test(body)) score += 1;
+  score += Math.min(body.length, 200) / 400;
+  return score;
+}
+
+/**
+ * Pool editorial do dia: frases humanas curtas e não triviais, uma por autor,
+ * em curadoria determinística. Não usa RNG nem classificador semântico.
+ *
+ * - Autor é canonicalizado SÓ neste pool (metadata `identityMap`), antes do
+ *   dedupe 1-por-autor e da detecção de ambiguidade.
+ * - Nome puramente numérico/JID cru nunca entra (veto antes do ranking).
+ * - A mesma dupla canônica nome+frase dita por JIDs distintos é ambígua e sai
+ *   ANTES do top-N, para o quadro não escolher um dos dois no escuro.
+ */
+export function selectEditorialQuotes(
+  messages,
+  { getContactDisplayName = null, identityMap = null } = {}
+) {
+  const candidates = [];
+  for (const message of safeArray(messages)) {
+    if (String(message?.source || '') !== 'human') continue;
+    const materialized = materializeMentionText(message, { getContactDisplayName, identityMap });
+    if (!materialized || !isEditorialQuoteCandidate(materialized.text)) continue;
+    const canonicalAuthor = identityMap?.resolve?.(message.authorJid) || message.authorJid;
+    const name =
+      (isSafeEditorialName(message.name) ? String(message.name).trim() : '') ||
+      safeNameForJid(canonicalAuthor, getContactDisplayName) ||
+      safeNameForJid(message.authorJid, getContactDisplayName) ||
+      '';
+    if (!name) continue; // assinatura numérica/JID cru não vira autor do quadro
+    candidates.push({
+      ...message,
+      name,
+      authorJid: canonicalAuthor,
+      text: materialized.text,
+      redactedMentions: materialized.redactedMentions,
+      score: editorialScore(materialized.text),
+    });
+  }
+
+  const pairKeyOf = (candidate) =>
+    `${normalizeEditorialName(candidate.name)}|${normalizeEditorialText(candidate.text)}`;
+  const authorsByPair = new Map();
+  for (const candidate of candidates) {
+    const key = pairKeyOf(candidate);
+    const authors = authorsByPair.get(key) || new Set();
+    authors.add(String(candidate.authorJid || ''));
+    authorsByPair.set(key, authors);
+  }
+  const unambiguous = candidates.filter(
+    (candidate) => (authorsByPair.get(pairKeyOf(candidate))?.size || 0) <= 1
+  );
+
+  unambiguous.sort((left, right) => {
+    if (right.score !== left.score) return right.score - left.score;
+    const leftAt = Number(left.occurredAt) || 0;
+    const rightAt = Number(right.occurredAt) || 0;
+    if (leftAt !== rightAt) return leftAt - rightAt;
+    return String(left.messageId || '').localeCompare(String(right.messageId || ''));
+  });
+
+  const authors = new Set();
+  const quotes = [];
+  for (const candidate of unambiguous) {
+    if (authors.has(candidate.authorJid)) continue;
+    authors.add(candidate.authorJid);
+    quotes.push({
+      name: candidate.name,
+      authorJid: candidate.authorJid,
+      text: candidate.text,
+      messageId: candidate.messageId,
+      mentionedJids: Array.isArray(candidate.mentionedJids) ? candidate.mentionedJids : [],
+      redactedMentions: candidate.redactedMentions,
+      score: candidate.score,
+    });
+    if (quotes.length >= EDITORIAL_QUOTE_MAX) break;
+  }
+  return quotes;
+}
+
+const DATED_FACT_LINE = /^-\s*\[data_do_fato=(\d{4}-\d{2}-\d{2})\]\s*(.+)$/;
+
+/**
+ * Lore compartilhada chega com regras imperativas ("Use a Lore ativamente")
+ * pensadas para flavor/persona. No jornal ela é DADO opcional: remove
+ * imperativos, wrappers e a interpretação de datas (que vira instrução do
+ * jornal), preserva os fatos datados no formato real do produtor
+ * (`- [data_do_fato=YYYY-MM-DD] ...`) e o `data_atual` como contexto.
+ * Trabalha só com linhas inteiras: nunca corta um fato nem o clima no meio.
+ */
+export function sanitizeJournalLore(raw, maxChars = EDITORIAL_LORE_MAX_CHARS) {
+  const lines = String(raw || '')
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  let dataAtual = '';
+  const climate = [];
+  const facts = [];
+  let skippingRules = false;
+  for (const line of lines) {
+    if (/^<\/?group_lore>$/i.test(line)) continue;
+    if (/^<\/?contexto_temporal_dos_fatos>$/i.test(line)) continue;
+    const dataMatch = line.match(/^data_atual=(\d{4}-\d{2}-\d{2})$/i);
+    if (dataMatch) {
+      dataAtual = `data_atual=${dataMatch[1]}`;
+      continue;
+    }
+    if (/^fuso=/i.test(line)) continue;
+    // Interpretação de datas é instrução do jornal, não ordem herdada da lore.
+    if (/^Interprete\s/i.test(line)) continue;
+    if (/^Regras de uso da Lore:?$/i.test(line)) {
+      skippingRules = true;
+      continue;
+    }
+    if (skippingRules) {
+      if (line.startsWith('-')) continue;
+      skippingRules = false;
+    }
+    if (DATED_FACT_LINE.test(line)) {
+      facts.push(line);
+      continue;
+    }
+    if (/^Clima:/i.test(line)) {
+      // Clima é contexto: entra inteiro ou fica de fora — nunca truncado.
+      climate.push(line.replace(/^Clima:/i, 'Contexto (não é pauta):'));
+      continue;
+    }
+    // Ordem/ruído sem data reconhecida não entra no prompt do jornal.
+  }
+
+  const limit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : Infinity;
+  const selected = [];
+  let used = 0;
+  const pushWholeLine = (line) => {
+    const cost = line.length + 1;
+    if (used + cost > limit) return false;
+    selected.push(line);
+    used += cost;
+    return true;
+  };
+
+  if (dataAtual) pushWholeLine(dataAtual);
+  for (const line of climate) pushWholeLine(line);
+  for (const fact of facts) {
+    // Sob teto curto, fatos que não couberem são omitidos INTEIROS.
+    if (!pushWholeLine(fact)) break;
+  }
+  return selected.join('\n').trim();
 }
 
 function selectQuotes(messages) {
@@ -283,6 +631,7 @@ export function collectDayConversation({
   deps = {},
   timeZone = 'America/Sao_Paulo',
   getContactDisplayName = null,
+  identityMap = null,
   readLimit = 1200,
   conversationMaxChars = 28_000,
 }) {
@@ -324,6 +673,9 @@ export function collectDayConversation({
   const mood = deriveMood(messages);
   const quiet = totalMessageCount < 4;
   const quotes = selectQuotes(messages);
+  // Pool editorial separado: o quadro de citações usa este; Destaque/coins/quiz
+  // continuam lendo `quotes` (mesmos dados e ordem de antes).
+  const editorialQuotes = selectEditorialQuotes(messages, { getContactDisplayName, identityMap });
   const achievements = collectAchievementHighlights(
     deps.achievementRepository,
     scope,
@@ -356,6 +708,7 @@ export function collectDayConversation({
     conversation: conversationText,
     timeline: buildTimeline(messages),
     quotes,
+    editorialQuotes,
     historicalMoods: compactHistoricalThemes(deps.snapshotRepository, scope, nowMs),
     achievementHighlights: achievements.items,
     achievementsSummary: achievements.summary,

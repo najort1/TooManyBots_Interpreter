@@ -254,7 +254,11 @@ test('carta: teto DURO — todas as seções cheias nos tetos do parser respeita
 
   assert.ok(text.length <= maxChars, `teto duro violado: ${text.length} > ${maxChars}`);
   assert.ok(text.length > 2000, 'edição truncada ainda carrega o conteúdo principal');
-  assert.match(text, /…$/, 'corte elegante fecha com reticências quando trunca');
+  // R1: o quadro de citações cai INTEIRO quando o budget aperta (nunca uma
+  // frase parcial entre aspas como se fosse literal) e o fecho é preservado.
+  assert.doesNotMatch(text, /FRASES PARA O ARQUIVO/, 'sem citação parcial: quadro sai inteiro');
+  assert.doesNotMatch(text, /“f{5,}/, 'nenhuma citação literal truncada');
+  assert.match(text, /_e{40,}_$/, 'fecho preservado');
   assert.match(text, /THE GROUP TIMES/, 'cabeçalho da edição permanece');
 });
 

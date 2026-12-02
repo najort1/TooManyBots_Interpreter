@@ -198,6 +198,72 @@ export function deriveCommentatorMoodProfile(commentator, mood = 'conversado') {
   };
 }
 
+/**
+ * Regra determinística do bordão por (escopo, dia).
+ *
+ * Não consome RNG: o mesmo gerador alimenta a pergunta QMP, então sortear o
+ * bordão mudaria a enquete do dia. Hash estável de `escopo|dia` → o bordão
+ * aparece em ~1/3 dos dias, sempre o mesmo naquele dia para texto e áudio.
+ */
+export function commentatorCatchphraseSeed(scopeKey, dayKey) {
+  const input = `${String(scopeKey || '')}|${String(dayKey || '')}`;
+  let hash = 2166136261;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+export function isCommentatorCatchphraseDay(scopeKey, dayKey) {
+  if (!scopeKey || !dayKey) return false;
+  return commentatorCatchphraseSeed(scopeKey, dayKey) % 3 === 0;
+}
+
+function normalizeForCompare(text) {
+  return String(text || '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Detecta o bordão LITERAL canônico no texto (caixa/espaços tolerados,
+ * pontuação preservada). Não é detecção de paráfrase: só o literal conta.
+ */
+export function containsCatchphrase(text, catchphrase) {
+  const base = String(catchphrase || '').trim();
+  if (!base) return false;
+  const escaped = base
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/\s+/g, '\\s+');
+  return new RegExp(escaped, 'iu').test(String(text || ''));
+}
+
+/**
+ * Mantém no máximo `max` ocorrências LITERAIS do bordão, preservando o
+ * restante do texto intacto (remove só as repetições, sem reescrever sentido).
+ */
+export function limitCatchphraseOccurrences(text, catchphrase, max = 1) {
+  const body = String(text || '');
+  const base = String(catchphrase || '').trim();
+  if (!base) return body;
+  const escaped = base
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/\s+/g, '\\s+');
+  let seen = 0;
+  return body
+    .replace(new RegExp(escaped, 'giu'), (match) => {
+      seen += 1;
+      return seen <= max ? match : '';
+    })
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s+([,.;!?])/g, '$1')
+    .trim();
+}
+
 export function createNewsCommentatorService({
   newsRepository = null,
   personaService = null,
@@ -248,22 +314,43 @@ export function createNewsCommentatorService({
   }
 
   /**
-   * Gera parecer opinativo do comentarista para o fallback determinístico
-   * ou para complementar edições quando o LLM não fornecer o bloco específico.
+   * Parecer opinativo do comentarista para o fallback determinístico.
+   *
+   * Só usa evidência agregada (clima, contagem, participantes dos blocos): não
+   * atribui reação/efeito a ninguém. O bordão é EVENTUAL — entra apenas quando a
+   * política (escopo, dia) libera, e nunca duplicado no texto.
    */
-  function renderCommentatorFallback(commentator, conversation) {
+  function renderCommentatorFallback(
+    commentator,
+    conversation,
+    { catchphraseEligible = false } = {}
+  ) {
     const mood = conversation?.mood || 'conversado';
     const c = deriveCommentatorMoodProfile(commentator, mood);
-    const topParticipant = conversation?.timeline?.[0]?.participants?.[0] || 'o pessoal';
+    const participants = [
+      ...new Set(
+        (Array.isArray(conversation?.timeline) ? conversation.timeline : [])
+          .flatMap((block) => block?.participants || [])
+          .filter((name) => name && name !== 'Bot')
+      ),
+    ];
+    const total = Number(conversation?.totalMessageCount) || 0;
+    const cast = participants.slice(0, 2).join(' e ');
+    const volume = total > 0 ? `${total} ${total === 1 ? 'mensagem' : 'mensagens'}` : 'o movimento do dia';
 
     const observations = {
-      zoeiro: `Olha, eu vejo ${topParticipant} rindo de tudo e só consigo pensar: ninguém ali trabalha? ${c.catchphrase}`,
-      movimentado: `Parecia bolsa de valores em dia de crise. Uma gritaria danada pra não chegarem a conclusão nenhuma! ${c.catchphrase}`,
-      conversado: `Gastaram teclado o dia inteiro pra falar de amenidades. Meu parecer técnico? Nota dois pela audácia. ${c.catchphrase}`,
-      silencioso: `Nem grilo cantou hoje. Povo sumiu, provavelmente com vergonha acumulada de ontem. ${c.catchphrase}`,
+      zoeiro: `Teve ${volume}${cast ? `, com ${cast} no meio da bagunça` : ''}. A redação pode chamar de noite histórica; eu chamo de vergonha bem distribuída. Ninguém ali parecia disposto a levar algo a sério.`,
+      movimentado: `Foram ${volume}${cast ? `, com ${cast} em cena` : ''}. Se a redação falar em avanço, eu discordo: houve ritmo, não entendimento.`,
+      conversado: `O grupo gastou ${volume}${cast ? ` e ${cast} sustentou a prosa` : ''}. Minha avaliação sincera, e é opinião: assunto não faltou, desfecho é outra história.`,
+      silencioso: 'Nem grilo cantou hoje. A redação chama de paz; eu chamo de abandono de posto.',
     };
 
-    const text = observations[mood] || observations.conversado;
+    const base = observations[mood] || observations.conversado;
+    const alreadyThere =
+      Boolean(c.catchphrase) && normalizeForCompare(base).includes(normalizeForCompare(c.catchphrase));
+    const text =
+      catchphraseEligible && c.catchphrase && !alreadyThere ? `${base} ${c.catchphrase}` : base;
+
     return {
       name: c.name,
       title: c.title,

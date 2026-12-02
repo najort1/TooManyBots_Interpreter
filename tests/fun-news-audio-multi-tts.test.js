@@ -22,6 +22,7 @@ import { createFunNewsRepository } from '../fun/db/funNewsRepository.js';
 import { createFunJournalMessageRepository } from '../fun/db/funJournalMessageRepository.js';
 import { createFunSnapshotRepository } from '../fun/db/funSnapshotRepository.js';
 import { createNewsService } from '../fun/services/newsService.js';
+import { pickCommentatorArchetype } from '../fun/services/news/newsCommentatorService.js';
 
 await initDb();
 
@@ -191,6 +192,7 @@ test('newsAudio: buildNewsAudioTranscript monta roteiro dramático sem formataç
     edition,
     commentator,
     conversation: { quiet: false },
+    catchphraseEligible: true,
   });
 
   assert.ok(transcriptData);
@@ -204,7 +206,9 @@ test('newsAudio: buildNewsAudioTranscript monta roteiro dramático sem formataç
   assert.doesNotMatch(transcriptData.prompt, /\*O Grande/);
   assert.doesNotMatch(transcriptData.prompt, /_discutindo_/);
   assert.match(transcriptData.prompt, /O Grande Escândalo do Pix Falso/);
-  assert.match(transcriptData.prompt, /Au au au, essa vergonha eu não passo nem de coleira!/);
+  // R4: o bordão é EVENTUAL e nunca ganha turno automático — só é falado se o
+  // parecer (texto publicado) já o contiver.
+  assert.doesNotMatch(transcriptData.prompt, /Au au au, essa vergonha eu não passo nem de coleira!/);
   assert.match(transcriptData.prompt, /Cachorro Chupetinha/);
 });
 
@@ -219,6 +223,7 @@ test('newsAudio: buildNewsAudioTranscript lida com edição calma (Plantão do S
     edition: {},
     commentator,
     conversation: { quiet: true },
+    catchphraseEligible: true,
   });
 
   assert.match(transcriptData.prompt, /Plantão do Silêncio/);
@@ -520,6 +525,273 @@ test('buildNewsAudioTranscript: âncora introduz nominalmente o comentarista com
   assert.match(commentatorTurn.text, /Olha, ouvindo tudo isso eu só digo uma coisa/);
 });
 
+test('newsAudio: parecer com bordão não ganha outro turno automático no áudio', () => {
+  const commentator = {
+    name: 'Doutor Fuxico',
+    title: 'psicanalista de boteco',
+    voiceName: 'Kore',
+    catchphrase: 'O quadro clínico é grave.',
+  };
+
+  const withCatch = buildNewsAudioTranscript({
+    edition: {
+      capa: 'Plantão',
+      intro: 'O grupo passou a tarde rindo.',
+      comentarista: 'Isso é pura falta de lote pra capinar. O quadro clínico é grave.',
+      detalhes: 'Bastidores do dia.',
+      foreshadow: 'Fim.',
+    },
+    commentator,
+    conversation: { mood: 'zoeiro' },
+    catchphraseEligible: true,
+  });
+  const occurrences = withCatch.turns.filter((turn) => /O quadro clínico é grave/.test(turn.text)).length;
+  assert.equal(occurrences, 1, 'bordão já dito no parecer não deve repetir em turno extra');
+
+  const withoutCatch = buildNewsAudioTranscript({
+    edition: {
+      capa: 'Plantão',
+      intro: 'O grupo passou a tarde rindo.',
+      comentarista: 'Isso é pura falta de lote pra capinar.',
+      detalhes: 'Bastidores do dia.',
+      foreshadow: 'Fim.',
+    },
+    commentator,
+    conversation: { mood: 'zoeiro' },
+  });
+  assert.ok(
+    !withoutCatch.turns.some((turn) => /O quadro clínico é grave/.test(turn.text)),
+    'dia não elegível não deve introduzir bordão no áudio'
+  );
+});
+
+test('newsAudio: bordão que abre o parecer com dois-pontos chega inteiro ao TTS (prosa não é rótulo)', async () => {
+  const { parseConversationEdition } = await import('../fun/services/news/newsLlm.js');
+  const archetype = pickCommentatorArchetype(() => 0.99);
+  assert.equal(archetype.name, 'Doutor Fuxico');
+  assert.match(archetype.catchphrase, /^O quadro clínico é grave: /);
+
+  // Formato real: o COMENTARISTA do LLM abre com o bordão (que já tem dois-pontos)
+  // e segue com o resto da frase.
+  const raw = [
+    'CAPA: Plantão do divã',
+    'INTRO: O grupo passou o dia diagnosticando os outros.',
+    `COMENTARISTA: ${archetype.catchphrase} E o grupo segue sem lote.`,
+    'DETALHES: Bastidores do dia.',
+    'FECHO: Fim do expediente.',
+  ].join('\n');
+  const parsed = parseConversationEdition(raw, { messages: [{ name: 'Ana' }], editorialQuotes: [] });
+  assert.ok(parsed);
+  assert.ok(parsed.comentarista.startsWith(archetype.catchphrase));
+
+  const edition = {
+    capa: parsed.capa,
+    intro: parsed.intro,
+    comentarista: parsed.comentarista,
+    detalhes: parsed.detalhes,
+    foreshadow: parsed.foreshadow,
+  };
+
+  const transcriptData = buildNewsAudioTranscript({
+    edition,
+    commentator: { ...archetype },
+    conversation: { mood: 'zoeiro' },
+    catchphraseEligible: true,
+  });
+
+  const commentatorTurn = transcriptData.turns.find((turn) => turn.speaker === 'Speaker 2');
+  assert.ok(commentatorTurn, 'comentarista precisa ter turno próprio');
+  assert.equal(
+    commentatorTurn.text.split(archetype.catchphrase).length - 1,
+    1,
+    'bordão inteiro (com dois-pontos) aparece uma única vez'
+  );
+  assert.match(commentatorTurn.text, /E o grupo segue sem lote/);
+  // Identidade dos speakers preservada.
+  assert.equal(transcriptData.speakers.length, 2);
+  assert.equal(transcriptData.speakers[0].speaker, 'Speaker 1');
+  assert.equal(transcriptData.speakers[1].speaker, 'Speaker 2');
+
+  // Limite continua valendo quando há teto.
+  const capped = buildNewsAudioTranscript({
+    edition,
+    commentator: { ...archetype },
+    conversation: { mood: 'zoeiro' },
+    catchphraseEligible: true,
+    funConfig: { groupNewsAudioMaxChars: 680 },
+  });
+  const total = capped.turns.reduce((acc, turn) => acc + (turn?.text?.length || 0), 0);
+  assert.ok(total <= 680, `áudio com teto deve respeitar 680 chars (teve ${total})`);
+});
+
+test('newsService: áudio do fallback não repete seções nem reintroduz quadro de citações ausente', async () => {
+  const scope = uniqueGroup();
+  const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+  const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+  const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+  const now = Date.UTC(2026, 8, 8, 23, 59, 30);
+
+  // Mensagens triviais → pool editorial vazio → texto sai SEM quadro de citações.
+  const trivial = ['kkkkkkkkkkkkkkk', 'sim', 'ok então', 'boa noite pessoal'];
+  trivial.forEach((text, index) => {
+    journalMessageRepository.recordMessage({
+      scopeKey: scope,
+      messageId: `t-${index}`,
+      authorJid: index % 2 === 0 ? 'ana@s.whatsapp.net' : 'bia@s.whatsapp.net',
+      text,
+      now: now - (10 - index) * 1000,
+    });
+  });
+
+  let receivedPrompt = '';
+  const mockTtsService = {
+    isAvailable: () => true,
+    synthesize: async (textOrOptions) => {
+      receivedPrompt = typeof textOrOptions === 'string' ? textOrOptions : textOrOptions.text;
+      return { ok: true, buffer: Buffer.from('fallback-audio'), mimeType: 'audio/ogg; codecs=opus' };
+    },
+  };
+
+  const newsService = createNewsService({
+    newsRepository,
+    journalMessageRepository,
+    snapshotRepository,
+    ttsService: mockTtsService,
+    getContactDisplayName: (jid) => ({ 'ana@s.whatsapp.net': 'Ana', 'bia@s.whatsapp.net': 'Bia' })[jid],
+    flavorService: null,
+  });
+
+  const edition = await newsService.composeEdition(
+    scope,
+    { groupNewsEnabled: true, groupNewsAudioEnabled: true, worldTimezone: 'UTC' },
+    now
+  );
+
+  assert.ok(edition.audioBuffer, 'áudio do fallback deve continuar funcional');
+  assert.doesNotMatch(edition.text, /FRASES PARA O ARQUIVO/);
+  // Áudio usa os blocos estruturados: nada de quadro que o texto não exibiu.
+  assert.doesNotMatch(receivedPrompt, /FRASES PARA O ARQUIVO/);
+  assert.doesNotMatch(receivedPrompt, /E pra registrar no arquivo da redação/);
+  // E nada de despejar a edição inteira (com cabeçalho) como INTRO.
+  assert.doesNotMatch(receivedPrompt, /THE GROUP TIMES/);
+  // Parecer aparece uma única vez (sem duplicar seções).
+  const occurrences = receivedPrompt.split('Minha avaliação sincera').length - 1;
+  assert.equal(occurrences, 1);
+});
+
+test('newsAudio: bordão repetido duas vezes no parecer é falado uma única vez, resto intacto', () => {
+  const commentator = {
+    name: 'Zé do Zap',
+    title: 'comentarista de plantão',
+    catchphrase: 'Essa eu não engulo!',
+    voiceName: 'Fenrir',
+  };
+  const edition = {
+    capa: 'Manchete do dia',
+    intro: 'Intro curta da edição.',
+    comentarista:
+      'Primeira parte do parecer. Essa eu não engulo! Segunda parte do parecer. Essa eu não engulo!',
+    detalhes: 'Detalhes do dia com contexto.',
+    foreshadow: 'Fecho do dia.',
+  };
+
+  const transcript = buildNewsAudioTranscript({
+    edition,
+    commentator,
+    conversation: { mood: 'conversado' },
+    catchphraseEligible: true,
+  });
+  const spoken = transcript.turns.map((turn) => turn.text).join(' ');
+  assert.equal((spoken.split('Essa eu não engulo!').length - 1), 1, 'só uma ocorrência literal');
+  assert.match(spoken, /Primeira parte do parecer/);
+  assert.match(spoken, /Segunda parte do parecer/);
+});
+
+test('newsAudio: sob teto, o bloco de citações sai inteiro antes de a narrativa ser truncada', () => {
+  const edition = {
+    capa: 'Manchete',
+    intro: 'Intro curta.',
+    comentarista: 'Parecer curto.',
+    detalhes: 'Detalhes do dia com contexto.',
+    citacoes: 'Ana: “Primeira frase da citação. Segunda frase da citação.”',
+    foreshadow: 'Fecho do dia.',
+  };
+
+  const capped = buildNewsAudioTranscript({
+    edition,
+    conversation: { mood: 'conversado' },
+    funConfig: { groupNewsAudioMaxChars: 260 },
+  });
+  assert.doesNotMatch(capped.prompt, /Primeira frase da citação/, 'citação nunca entra picada');
+  assert.doesNotMatch(capped.prompt, /Segunda frase da citação/);
+  assert.doesNotMatch(capped.prompt, /arquivo da redação/);
+  assert.match(capped.prompt, /Parecer curto/);
+
+  // Sem teto, todas as citações inteiras são narradas (fallback preservado).
+  const noCap = buildNewsAudioTranscript({ edition, conversation: { mood: 'conversado' } });
+  assert.match(noCap.prompt, /Primeira frase da citação\. Segunda frase da citação\./);
+});
+
+test('newsService: citação removida pelo budget do texto não é narrada no áudio', async () => {
+  const scope = uniqueGroup();
+  const newsRepository = createFunNewsRepository({ getDatabase: getDb });
+  const journalMessageRepository = createFunJournalMessageRepository({ getDatabase: getDb });
+  const snapshotRepository = createFunSnapshotRepository({ getDatabase: getDb });
+  const now = Date.UTC(2026, 8, 8, 23, 59, 30);
+
+  const longQuote = 'Essa história do churrasco rendeu mais do que qualquer assembleia do grupo';
+  ['ana', 'bia', 'caio'].forEach((who, index) => {
+    journalMessageRepository.recordMessage({
+      scopeKey: scope,
+      messageId: `q-${index}`,
+      authorJid: `${who}@s.whatsapp.net`,
+      text: `${longQuote} número ${index} e ainda sobrou assunto pro dia seguinte inteiro`,
+      now: now - (10 - index) * 1000,
+    });
+  });
+  journalMessageRepository.recordMessage({
+    scopeKey: scope,
+    messageId: 'q-9',
+    authorJid: 'ana@s.whatsapp.net',
+    text: 'Fechando o dia com a mesma disposição de sempre',
+    now: now - 1000,
+  });
+
+  let receivedPrompt = '';
+  const mockTtsService = {
+    isAvailable: () => true,
+    synthesize: async (textOrOptions) => {
+      receivedPrompt = typeof textOrOptions === 'string' ? textOrOptions : textOrOptions.text;
+      return { ok: true, buffer: Buffer.from('audio'), mimeType: 'audio/ogg; codecs=opus' };
+    },
+  };
+
+  const newsService = createNewsService({
+    newsRepository,
+    journalMessageRepository,
+    snapshotRepository,
+    ttsService: mockTtsService,
+    getContactDisplayName: (jid) => ({ 'ana@s.whatsapp.net': 'Ana', 'bia@s.whatsapp.net': 'Bia', 'caio@s.whatsapp.net': 'Caio' })[jid],
+    flavorService: null,
+  });
+
+  const edition = await newsService.composeEdition(
+    scope,
+    {
+      groupNewsEnabled: true,
+      groupNewsAudioEnabled: true,
+      worldTimezone: 'UTC',
+      groupNewsMaxChars: 1200,
+    },
+    now
+  );
+
+  assert.ok(edition.audioBuffer);
+  assert.doesNotMatch(edition.text, /FRASES PARA O ARQUIVO/, 'budget do texto removeu o quadro');
+  assert.doesNotMatch(receivedPrompt, /Essa história do churrasco/, 'áudio não narra o que o texto não exibiu');
+  assert.doesNotMatch(receivedPrompt, /arquivo da redação/);
+});
+
 test('newsAudio: buildNewsAudioTranscript limita texto total a no máximo 680 caracteres para garantir áudio < 1m20s', () => {
   const commentator = {
     name: 'Fiscal do Rolo',
@@ -602,6 +874,7 @@ test('newsAudio: buildNewsAudioTranscript por padrão não limita caracteres e e
     edition,
     commentator,
     conversation: { mood: 'zoeiro' },
+    catchphraseEligible: true,
   });
 
   const totalChars = transcriptData.turns.reduce((acc, t) => acc + (t?.text?.length || 0), 0);
@@ -618,6 +891,7 @@ test('newsAudio: buildNewsAudioTranscript por padrão não limita caracteres e e
   assert.match(transcriptData.prompt, /Os detalhes minuciosos apurados na redação trazem todos os acontecimentos/);
   assert.match(transcriptData.prompt, /Nunca vi tanta confusão em um só dia/);
   assert.match(transcriptData.prompt, /O desfecho promete consequências imprevisíveis/);
-  assert.match(transcriptData.prompt, /Eu avisei antes e ninguém quis escutar/);
+  // Sem turno automático de bordão no áudio (R4): o parecer não contém o literal.
+  assert.doesNotMatch(transcriptData.prompt, /Eu avisei antes e ninguém quis escutar/);
 });
 

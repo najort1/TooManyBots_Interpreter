@@ -1,3 +1,11 @@
+import {
+  isSafeEditorialName,
+  normalizeEditorialName,
+  normalizeEditorialText,
+  resolveEditorialQuotes,
+  stripExternalQuoteWrappers,
+} from './newsFacts.js';
+
 const LABELS = [
   'CAPA',
   'INTRO',
@@ -84,22 +92,73 @@ export function sanitizeLines(value, maxLines = Infinity, maxChars = Infinity) {
   return sliced.join('\n').trim();
 }
 
+function normalizeAuthor(value) {
+  // Mesma normalização usada na curadoria (NFC/caixa/espaços): parser e seleção
+  // não podem divergir sobre quem é o autor.
+  return normalizeEditorialName(value);
+}
+
+/**
+ * Valida o quadro de citações contra o pool EDITORIAL do dia.
+ *
+ * - Comparação EXATA do texto-fonte: NFC, caixa e espaços, preservando a
+ *   pontuação interna e final ("Não espera." não casa "Não, espera.").
+ *   Wrappers externos (aspas, marcadores de lista) são removidos na borda.
+ * - Autor casa só pelo nome canônico exibível (sem sobrenome arbitrário por
+ *   prefixo nem localPart do JID); alias de autor não verificado não passa.
+ * - Nome puramente numérico/JID cru é vetado.
+ * - Não inventa nem "corrige" texto: a saída usa a grafia canônica da fonte.
+ * - Se a MESMA dupla (autor+frase) aponta para mais de um JID distinto, o par é
+ *   ambíguo e é rejeitado — sem descartar a pessoa inteira por colisão de nome.
+ * - Saídas LLM: no máximo 2 citações validadas (o prompt pede 2; o fallback
+ *   determinístico continua podendo usar até 3).
+ */
+const MAX_LLM_QUOTES = 2;
+
 function validateQuotedLines(value, conversation) {
-  const quotesList = Array.isArray(conversation?.quotes) ? conversation.quotes : [];
-  const sourceQuotes = new Set(quotesList.map((quote) => String(quote.text || '').toLowerCase()));
-  const names = allowedNames(conversation);
-  const output = [];
-  for (const line of String(value || '').split('\n')) {
-    const match = line.match(/^([^:]{1,50}):\s*[“"]?(.+?)[”"]?$/);
-    if (!match) continue;
-    const name = match[1].trim().toLowerCase();
-    const quote = match[2].trim().replace(/[”"]$/, '');
-    if (!names.has(name)) continue;
-    if (![...sourceQuotes].some((source) => source === quote.toLowerCase())) continue;
-    output.push(`${match[1].trim()}: “${quote}”`);
-    if (output.length >= 3) break;
+  const pool = resolveEditorialQuotes(conversation).filter(
+    (quote) => quote && quote.text && isSafeEditorialName(quote.name)
+  );
+  const byText = new Map();
+  for (const quote of pool) {
+    const key = normalizeEditorialText(quote.text);
+    if (!key) continue;
+    const bucket = byText.get(key) || [];
+    bucket.push(quote);
+    byText.set(key, bucket);
   }
-  return output.join('\n');
+  if (!byText.size) return '';
+
+  const output = [];
+  for (const rawLine of String(value || '').split('\n')) {
+    const line = rawLine.replace(/^\s*[-•*]+\s*/, '').trim();
+    const match = line.match(/^([^:]{1,60}):\s*(.+)$/);
+    if (!match) continue;
+    const author = normalizeAuthor(match[1]);
+    const quote = stripExternalQuoteWrappers(match[2]).replace(/\s+/g, ' ').trim();
+    if (!author || !quote) continue;
+    if (!isSafeEditorialName(match[1])) continue;
+
+    const sameText = byText.get(normalizeEditorialText(quote)) || [];
+    if (!sameText.length) continue;
+
+    const samePair = sameText.filter((entry) => normalizeAuthor(entry.name) === author);
+    if (!samePair.length) continue;
+
+    const distinctJids = new Set(samePair.map((entry) => String(entry.authorJid || '')));
+    if (distinctJids.size > 1) continue; // dupla ambígua: >1 JID distinto
+
+    const entry = samePair[0];
+    const canonicalName = String(entry.name || '').trim();
+    const canonicalText = String(entry.text || '').replace(/\s+/g, ' ').trim();
+    if (!canonicalName || !canonicalText) continue;
+
+    const dedupeKey = `${normalizeAuthor(canonicalName)}|${normalizeEditorialText(canonicalText)}`;
+    if (output.some((item) => item.key === dedupeKey)) continue;
+    output.push({ key: dedupeKey, line: `${canonicalName}: “${canonicalText}”` });
+    if (output.length >= MAX_LLM_QUOTES) break;
+  }
+  return output.map((item) => item.line).join('\n');
 }
 
 function hasUnsupportedParticipantName(value, conversation) {
@@ -184,9 +243,14 @@ export async function composeLlmBits(
           .join('\n')
       : 'sem linha do tempo';
 
-    const quotesFormatted = Array.isArray(conversation.quotes)
-      ? conversation.quotes.map((quote) => `${quote.name}: “${quote.text}”`).join('\n')
-      : '';
+    // Só o pool editorial entra no prompt: são as únicas frases que o parser
+    // aceita depois (ver validateQuotedLines) — e nome numérico não vira autor.
+    const editorialQuotes = resolveEditorialQuotes(conversation).filter(
+      (quote) => quote && quote.text && isSafeEditorialName(quote.name)
+    );
+    const quotesFormatted = editorialQuotes
+      .map((quote) => `${quote.name}: “${quote.text}”`)
+      .join('\n');
 
     const raw = await flavorService.line('group_times', {
       scopeKey: String(scopeKey || ''),

@@ -8,7 +8,7 @@
  */
 
 import { formatMultiSpeakerPrompt, GEMINI_TTS_VOICES, synthesizeWithTtsFallback } from '../geminiTtsService.js';
-import { deriveCommentatorMoodProfile } from './newsCommentatorService.js';
+import { deriveCommentatorMoodProfile, limitCatchphraseOccurrences } from './newsCommentatorService.js';
 
 function stripWhatsAppFormatting(text) {
   return String(text || '')
@@ -46,12 +46,23 @@ export function joinSentences(...parts) {
     .trim();
 }
 
+/** Prefixos que são RÓTULO de seção/fala — nunca prosa legítima. */
+const SPEECH_LABEL_PREFIX = /^(?:parecer|coment[áa]rios?|comentarista|especialista|an[áa]lise|coluna|editorial|locutor|[âa]ncora|narrador|rep[óo]rter|fala|resposta)\s*:\s*/i;
+
+function escapeRegex(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
  * Limpa o texto da fala do comentarista vindo do LLM,
- * removendo prefixos de diálogo (ex: "Fiscal do Rolo: ") e aspas envolventes,
- * garantindo que a fala soe natural em primeira pessoa no rádio.
+ * removendo prefixos de diálogo RECONHECIDOS (rótulo de seção ou o nome real do
+ * comentarista) e aspas envolventes, garantindo que a fala soe natural em
+ * primeira pessoa no rádio.
+ *
+ * Dois-pontos no meio da prosa NÃO é rótulo: "O quadro clínico é grave:
+ * síndrome de falta de lote pra capinar." precisa chegar inteiro ao TTS.
  */
-export function cleanCommentatorSpeech(text) {
+export function cleanCommentatorSpeech(text, { name = '' } = {}) {
   let cleaned = stripWhatsAppFormatting(text);
   if (!cleaned) return '';
 
@@ -60,8 +71,11 @@ export function cleanCommentatorSpeech(text) {
   if (quoteMatch) {
     cleaned = quoteMatch[1].trim();
   } else {
-    // Remove prefixo de diálogo no início (ex: "Nome: " ou "Comentarista: " ou "Âncora: ")
-    cleaned = cleaned.replace(/^[^:\n]{1,45}:\s*/i, '');
+    cleaned = cleaned.replace(SPEECH_LABEL_PREFIX, '');
+    const speaker = String(name || '').trim();
+    if (speaker) {
+      cleaned = cleaned.replace(new RegExp(`^${escapeRegex(speaker)}\\s*:\\s*`, 'i'), '');
+    }
     // Remove aspas envolventes
     cleaned = cleaned.replace(/^["“'«](.+)["”'»]$/s, '$1').trim();
   }
@@ -234,6 +248,7 @@ export function buildNewsAudioTranscript({
   commentator = null,
   conversation = {},
   funConfig = {},
+  catchphraseEligible = false,
 } = {}) {
   const anchorVoice = String(funConfig?.groupNewsAnchorVoice || GEMINI_TTS_VOICES.PUCK);
   const mood = conversation?.mood || 'conversado';
@@ -264,7 +279,8 @@ export function buildNewsAudioTranscript({
   const turns = [];
 
   if (conversation?.quiet) {
-    const catchphrase = cMod.catchphrase ? ` ${stripWhatsAppFormatting(cMod.catchphrase)}` : '';
+    const catchphrase =
+      catchphraseEligible && cMod.catchphrase ? ` ${stripWhatsAppFormatting(cMod.catchphrase)}` : '';
     turns.push({
       speaker: 'Speaker 1',
       tone: 'sarcástico e desanimado',
@@ -291,9 +307,19 @@ export function buildNewsAudioTranscript({
     const intro = rawIntro ? ensureSentencePunctuation(stripWhatsAppFormatting(rawIntro)) : '';
 
     const rawParecer = cleanCommentatorSpeech(
-      edition.comentarista || cMod.catchphrase || 'Eu acompanhei tudo de perto e digo: a vergonha alheia passou do limite.'
+      edition.comentarista || 'Eu acompanhei tudo de perto e digo: a vergonha alheia passou do limite.',
+      { name: cMod.name }
     );
-    const parecer = ensureSentencePunctuation(rawParecer);
+    // Bordão eventual: em dia inelegível o literal canônico não é falado; em dia
+    // elegível no máximo UMA ocorrência sobrevive (sem tocar no resto do parecer).
+    const parecerBase = limitCatchphraseOccurrences(
+      rawParecer,
+      cMod.catchphrase,
+      catchphraseEligible ? 1 : 0
+    );
+    const parecer = ensureSentencePunctuation(
+      parecerBase || 'Eu acompanhei tudo de perto e digo: a vergonha alheia passou do limite.'
+    );
 
     const rawDetalhes = edition.detalhes || 'Nos bastidores, as conversas cruzadas não chegaram a consenso nenhum.';
     const detalhes = ensureSentencePunctuation(stripWhatsAppFormatting(rawDetalhes));
@@ -311,6 +337,8 @@ export function buildNewsAudioTranscript({
 
     const rawFecho = edition.foreshadow || edition.fecho || 'Amanhã tem mais capítulo e a conta dessa zoeira deve chegar.';
     const fecho = ensureSentencePunctuation(stripWhatsAppFormatting(rawFecho));
+    const narrationText = (citacao) =>
+      joinSentences('E tem mais apuração nos bastidores:', detalhes, citacao, fecho);
 
     const commentatorLead = commentatorName
       ? `Para analisar o tamanho dessa loucura, chamo nosso comentarista residente, ${commentatorName}! Fala pra gente, o que você achou dessa história?`
@@ -333,28 +361,29 @@ export function buildNewsAudioTranscript({
       text: joinSentences('Olha, ouvindo tudo isso eu só digo uma coisa:', parecer),
     });
 
-    turns.push({
+    const narrationTurn = {
       speaker: 'Speaker 1',
       tone: 'investigativo e irônico',
-      text: joinSentences('E tem mais apuração nos bastidores:', detalhes, citacaoAudio, fecho),
-    });
-
-    if (cMod.catchphrase) {
-      turns.push({
-        speaker: 'Speaker 2',
-        tone: 'enfático com bordão',
-        text: joinSentences(
-          'É exatamente por isso que eu sempre afirmo:',
-          cleanCommentatorSpeech(cMod.catchphrase)
-        ),
-      });
-    }
+      text: narrationText(citacaoAudio),
+    };
+    turns.push(narrationTurn);
 
     turns.push({
       speaker: 'Speaker 1',
       tone: 'fechamento dramático',
       text: 'A redação do The Group Times se despede por hoje. Boa noite e cuidem de suas reputações!',
     });
+
+    // Citação é literal: nunca pode ser picada pelo teto. Se o turno não cabe
+    // inteiro, o bloco de citações sai ANTES de o cap encurtar a narrativa da
+    // casa (sem regex: a lista já vem estruturada do render).
+    const audioCap = Number(funConfig?.groupNewsAudioMaxChars) || 0;
+    if (audioCap > 0 && citacaoAudio) {
+      const totalWithQuotes = turns.reduce((acc, turn) => acc + (turn?.text?.length || 0), 0);
+      if (totalWithQuotes > audioCap) {
+        narrationTurn.text = narrationText('');
+      }
+    }
   }
 
   const cappedTurns = funConfig?.groupNewsAudioMaxChars > 0
@@ -402,6 +431,7 @@ export async function synthesizeNewsAudio({
   ttsService = null,
   funConfig = {},
   logger = null,
+  catchphraseEligible = false,
 } = {}) {
   if (!ttsService || typeof ttsService.synthesize !== 'function') {
     return { ok: false, reason: 'missing-tts-service' };
@@ -420,6 +450,7 @@ export async function synthesizeNewsAudio({
       commentator,
       conversation,
       funConfig,
+      catchphraseEligible,
     });
   } catch (err) {
     logger?.warn?.('[newsAudio] erro ao montar transcript: %s', String(err?.message || err));

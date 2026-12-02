@@ -1,9 +1,19 @@
 /** Jornal das 23:59 — resumo conversacional de cada grupo. */
 
-import { collectDayConversation, conversationToSnapshotPayload, dayBoundsInTimeZone } from './news/newsFacts.js';
-import { renderEdition } from './news/newsRender.js';
+import {
+  collectDayConversation,
+  conversationToSnapshotPayload,
+  dayBoundsInTimeZone,
+  sanitizeJournalLore,
+} from './news/newsFacts.js';
+import { renderEdition, resolveEditionParts } from './news/newsRender.js';
 import { composeLlmBits } from './news/newsLlm.js';
-import { createNewsCommentatorService, buildNewsQmpQuestion, formatNewsQmpAnnouncement } from './news/newsCommentatorService.js';
+import {
+  createNewsCommentatorService,
+  buildNewsQmpQuestion,
+  formatNewsQmpAnnouncement,
+  isCommentatorCatchphraseDay,
+} from './news/newsCommentatorService.js';
 import { synthesizeNewsAudio } from './news/newsAudio.js';
 import { generateNewsCover, resolveNewsCoverCaption, withCoverDeadline } from './news/newsCover.js';
 import { looksSensitiveJournalText } from './news/journalMessagePolicy.js';
@@ -396,6 +406,7 @@ export function createNewsService({
       timeZone,
       deps: { journalMessageRepository, snapshotRepository, achievementRepository },
       getContactDisplayName,
+      identityMap,
       readLimit: funConfig.groupNewsMessageReadLimit,
       conversationMaxChars: funConfig.groupNewsConversationMaxChars,
     });
@@ -458,11 +469,16 @@ export function createNewsService({
 
     let groupLore = '';
     try {
-      groupLore = groupMemoryService?.buildLoreContext?.(scopeKey, {
-        limit: 12,
-        funConfig,
-        now,
-      }) || '';
+      // A lore compartilhada carrega ordens ("Use a Lore ativamente") pensadas
+      // para flavor/persona. No jornal ela é DADO opcional: remove imperativos,
+      // preserva fatos datados e trata o clima apenas como contexto.
+      groupLore = sanitizeJournalLore(
+        groupMemoryService?.buildLoreContext?.(scopeKey, {
+          limit: 12,
+          funConfig,
+          now,
+        }) || ''
+      );
     } catch {
       groupLore = '';
     }
@@ -479,6 +495,19 @@ export function createNewsService({
       socialVibe = '';
     }
 
+    const editionDayKey = dayKeyInTz(now, timeZone);
+    // Bordão eventual: decisão determinística por (escopo, dia), a MESMA para
+    // texto e áudio, sem consumir o RNG que sorteia a pergunta da enquete.
+    const catchphraseEligible = isCommentatorCatchphraseDay(String(scopeKey || ''), editionDayKey);
+    // No prompt, o bordão só aparece em dia elegível (e sempre como opcional):
+    // dia inelegível não recebe o texto canônico para repetir.
+    const commentatorForPrompt = commentator
+      ? {
+          ...commentator,
+          catchphrase: catchphraseEligible ? commentator.catchphrase || '' : '',
+        }
+      : null;
+
     const llmBits = await composeLlmBits(
       conversation,
       flavorService,
@@ -487,23 +516,32 @@ export function createNewsService({
       groupMemoryService,
       funConfig,
       {
-        commentator,
+        commentator: commentatorForPrompt,
         groupStyle,
         socialVibe,
         groupLore,
       }
     );
 
-    const dayLabel = `${dayKeyInTz(now, timeZone)} · ${new Date(now).toLocaleDateString('pt-BR', { weekday: 'long', timeZone })}`;
+    const dayLabel = `${editionDayKey} · ${new Date(now).toLocaleDateString('pt-BR', { weekday: 'long', timeZone })}`;
     const qmpResult = resolveNewsQmpResult(scopeKey, now);
     // Correio dos leitores: cartas registradas no dia do jornal (determinístico, sem LLM).
-    const lettersForEdition = listLettersForDay(scopeKey, { dayKey: dayKeyInTz(now, timeZone) }).map((letter) => ({
+    const lettersForEdition = listLettersForDay(scopeKey, { dayKey: editionDayKey }).map((letter) => ({
       name:
         String(getContactDisplayName?.(letter.authorJid) || '').trim() ||
         String(letter.authorJid || '').split('@')[0] ||
         'Anônimo',
       text: String(letter.text || '').trim(),
     }));
+    // Blocos resolvidos uma vez: alimentam o texto publicado E o roteiro de áudio.
+    const editionParts = resolveEditionParts(conversation, llmBits, {
+      commentator,
+      commentatorService: resolvedCommentatorService,
+      catchphraseEligible,
+    });
+    // `layout` recebe as citações que sobreviveram ao budget do TEXTO: o áudio
+    // narra só o que foi publicado, nunca um quadro que a diagramação removeu.
+    const layout = {};
     const text = renderEdition(conversation, llmBits, {
       dayLabel,
       random,
@@ -512,6 +550,9 @@ export function createNewsService({
       maxChars: funConfig.groupNewsMaxChars || 2500,
       qmpResult,
       letters: lettersForEdition,
+      parts: editionParts,
+      catchphraseEligible,
+      layout,
     });
     const provider = llmBits?.capa ? 'llm-enhanced' : 'deterministic';
     const mentions = extractEditionMentions(text, conversation.quotes, identityMap);
@@ -521,15 +562,22 @@ export function createNewsService({
     if (effectiveTts?.isAvailable?.() && funConfig.groupNewsAudioEnabled !== false) {
       try {
         const audioResult = await synthesizeNewsAudio({
-          edition: llmBits || {
-            capa: conversation.quiet ? 'Plantão do Silêncio' : 'Edição Especial',
-            intro: text,
+          // Áudio usa os MESMOS blocos do texto: sem duplicar seções no INTRO e
+          // sem reintroduzir um quadro de citações que o texto não exibiu.
+          edition: {
+            capa: editionParts.headline,
+            intro: editionParts.intro,
+            comentarista: editionParts.commentatorText,
+            detalhes: editionParts.detalhes,
+            citacoes: (layout.quoteLines || []).join('\n'),
+            foreshadow: editionParts.foreshadow,
           },
           commentator,
           conversation,
           ttsService: effectiveTts,
           funConfig,
           logger: console,
+          catchphraseEligible,
         });
         if (audioResult?.ok && audioResult.buffer) {
           audio = audioResult;

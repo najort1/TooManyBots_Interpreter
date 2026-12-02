@@ -41,7 +41,7 @@ test('news: publica conversa do grupo, não placar de eventos, e deduplica', asy
           'CAPA: Churrasco rende temporada extra',
           'MANCHETES: A pauta do churrasco dominou a tarde.',
           'DETALHES: Ana abriu os trabalhos e Bia confirmou que a história ainda tinha capítulos.',
-          'CITACOES: Bia: “Eu avisei que isso ia render.”',
+          'CITACOES: Ana: “A pauta continuou e ninguém conseguiu mudar de assunto.”',
           'FECHO: A churrasqueira segue sob investigação.',
         ].join('\n');
       },
@@ -61,7 +61,10 @@ test('news: publica conversa do grupo, não placar de eventos, e deduplica', asy
   assert.equal(published.provider, 'llm-enhanced');
   assert.equal(published.messageCount, 4);
   assert.match(published.text, /Churrasco rende temporada extra/);
-  assert.match(published.text, /A churrasqueira segue oficialmente sob investigação/);
+  // R1: com LLM válido o quadro vem do pool editorial e só da citação validada —
+  // não reintroduz citações legadas que o LLM não citou (texto canônico da fonte).
+  assert.match(published.text, /Ana: “A pauta continuou e ninguém conseguiu mudar de assunto\.”/);
+  assert.doesNotMatch(published.text, /oficialmente/);
   assert.doesNotMatch(published.text, /RANKINGS|coins|cassino|ECONOMIA/i);
   // Efeitos colaterais agora moram no commitEdition (pós-post): snapshot
   // e gate do dia só existem depois do commit.
@@ -395,13 +398,20 @@ test('news: fallback determinístico gera narrativa opinativa e parecer do comen
     dayLabel: '2026-09-08 · terça-feira',
     commentator,
     commentatorService,
+    catchphraseEligible: true,
   });
 
   assert.match(text, /📰 \*THE GROUP TIMES\*/);
   assert.match(text, /Plantão do Deboche/);
   assert.match(text, /PARECER DO ESPECIALISTA \(CACHORRO CHUPETINHA — FISCAL DE VERGONHA ALHEIA\)/);
   assert.match(text, /Au au au, essa vergonha eu não passo nem de coleira!/);
-  assert.match(text, /Carlos chamou a atenção dos presentes ao disparar/);
+  // DETALHES do fallback: evidência agregada + interpretação sinalizada, sem
+  // copiar a amostra bruta como citação nem atribuir reação inventada.
+  assert.match(text, /A redação contabilizou 10 mensagens/);
+  assert.match(text, /Carlos, Daniel na roda/);
+  assert.match(text, /entre os presentes/);
+  assert.match(text, /opinião assumida, não fato apurado/);
+  assert.doesNotMatch(text, /chamou a atenção dos presentes|rebateu com|jogou mais lenha/);
   // Garante que o corpo da matéria não tem linhas de bullet points
   assert.doesNotMatch(text.split('*FRASES PARA O ARQUIVO*')[0], /\n•\s+\*16:00\*/);
 });
@@ -428,7 +438,7 @@ test('news: sanitizeGroupTimes limita crônica por padrão para leitura em até 
   assert.match(sanitizedCustom, /FORESHADOW: Amanhã saberemos/);
 });
 
-test('news: fallbackDetails com 3 samples produz narrativa variada sem repetições de abertura de frase', async () => {
+test('news: fallbackDetails usa evidência agregada cronológica, sem repetir amostra bruta', async () => {
   const { renderEdition } = await import('../fun/services/news/newsRender.js');
   const { createNewsCommentatorService } = await import('../fun/services/news/newsCommentatorService.js');
 
@@ -465,14 +475,24 @@ test('news: fallbackDetails com 3 samples produz narrativa variada sem repetiç�
     commentatorService,
   });
 
-  // NÃO deve conter a repetição da frase fixa do fallback legado
+  // NÃO deve conter a frase mecânica do fallback legado
   const matches = [...text.matchAll(/Em dado momento da apuração/gi)];
   assert.equal(matches.length, 0, 'Não deve conter a frase mecânica repetida "Em dado momento da apuração"');
 
-  // Deve conter conectivos variados encadeados
-  assert.match(text, /Durante a movimentação da apuração, Lucas/);
-  assert.match(text, /Mais tarde, na apuração dos bastidores, Maximus/);
-  assert.match(text, /Para fechar o apanhado das investigações, Digo/);
+  // Cronologia agregada: ordem dos blocos + participantes reais de cada trecho
+  assert.match(text, /A redação contabilizou 30 mensagens/);
+  assert.match(text, /O primeiro trecho veio das 10:00, com 10 mensagens e Lucas entre os presentes\./);
+  assert.match(text, /Adiante veio das 14:00, com 10 mensagens e Maximus entre os presentes\./);
+  assert.match(text, /O último trecho veio das 18:00, com 10 mensagens e Digo entre os presentes\./);
+  assert.ok(
+    text.indexOf('O primeiro trecho') < text.indexOf('Adiante veio') &&
+      text.indexOf('Adiante veio') < text.indexOf('O último trecho'),
+    'blocos devem aparecer em ordem cronológica'
+  );
+
+  // Literalidade: nenhuma amostra bruta vira citação e nenhuma reação é inventada
+  assert.doesNotMatch(text, /A santíssima trindade autista/);
+  assert.doesNotMatch(text, /rebateu com|chamou a atenção dos presentes|jogou mais lenha/);
 });
 
 test('news: renderEdition insere gancho de transição jornalística antes do parecer do especialista', async () => {

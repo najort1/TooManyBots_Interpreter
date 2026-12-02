@@ -6,6 +6,9 @@
  * mecânicos e sem limites arbitrários de caracteres.
  */
 
+import { isSafeEditorialName, resolveEditorialQuotes } from './newsFacts.js';
+import { containsCatchphrase, limitCatchphraseOccurrences } from './newsCommentatorService.js';
+
 function cleanParagraph(text) {
   return String(text || '')
     .split('\n')
@@ -25,49 +28,71 @@ function fallbackHeadline(conversation) {
 }
 
 function fallbackIntro(conversation) {
-  const timeline = Array.isArray(conversation.timeline) ? conversation.timeline : [];
-  const participants = [...new Set(timeline.flatMap((b) => b.participants || []))];
-  const mainActors = participants.length ? participants.slice(0, 3).join(', ') : 'os suspeitos de sempre';
-
+  // Sem LLM não há base para afirmar conduta de ninguém: o texto fica no clima
+  // observável do dia, sem atribuir ação a pessoas nomeadas.
   const intros = {
-    zoeiro: `Se havia alguma chance de debate sério hoje, ela foi enterrada logo nas primeiras horas. Liderados pela disposição inabalável de ${mainActors}, o grupo dedicou cada mensagem à nobre arte de rir da própria desgraça e transformar qualquer detalhe em motivo de chacota coletiva.`,
-    movimentado: `O expediente na redação foi um teste de resistência para quem tentou acompanhar a linha de raciocínio. ${mainActors} puxaram o ritmo de um bate-papo frenético, onde cada notificação parecia inaugurar uma nova crise diplomática ou um capítulo inédito de novela.`,
-    conversado: `O dia correu naquele tom clássico de mesa de boteco: assuntos que começaram do nada, renderam comentários apaixonados e terminaram sem ninguém admitir que estava errado. ${mainActors} sustentaram a pauta com a firmeza de quem não tem pressa de sair do chat.`,
+    zoeiro: `Se havia alguma chance de debate sério hoje, ela foi enterrada logo nas primeiras horas. O grupo dedicou o expediente à nobre arte de transformar qualquer detalhe em motivo de chacota coletiva.`,
+    movimentado: `O expediente na redação foi um teste de resistência para quem tentou acompanhar a linha de raciocínio. O chat operou em ritmo frenético, onde cada notificação parecia inaugurar uma nova crise diplomática ou um capítulo inédito de novela.`,
+    conversado: `O dia correu naquele tom clássico de mesa de boteco: assuntos que começaram do nada, renderam comentários apaixonados e terminaram sem ninguém admitir que estava errado. A pauta seguiu com a firmeza de quem não tem pressa de sair do chat.`,
     silencioso: `Um silêncio quase ensurdecedor tomou conta do recinto. Por longas horas, a sensação era de que todos os membros haviam sido abduzidos ou resolveram, coincidentemente, cumprir a jornada de trabalho.`,
   };
 
   return intros[conversation.mood] || intros.conversado;
 }
 
+/**
+ * Fallback de DETALHES sem LLM: evidência agregada e cronológica segura.
+ *
+ * Regra do contrato: NUNCA copiar amostra bruta como citação e NUNCA atribuir
+ * efeito/reação não inferível ("rebateu", "jogou lenha"). Só entram fatos do
+ * agregado (contagem, faixas de horário, participantes do bloco) + interpretação
+ * explicitamente sinalizada como opinião da redação.
+ */
 function fallbackDetails(conversation) {
   const timeline = Array.isArray(conversation.timeline) ? conversation.timeline : [];
-  const samples = timeline
-    .flatMap((block) => block.sample || [])
-    .filter((s) => s && String(s.text || '').length >= 12)
-    .slice(0, 3);
+  const total = Number(conversation.totalMessageCount) || 0;
+  const participants = [...new Set(timeline.flatMap((block) => block?.participants || []))]
+    .filter((name) => name && name !== 'Bot');
 
-  if (!samples.length) {
-    return 'Nos bastidores, os repórteres vasculharam os registros em busca de grandes revelações, mas encontraram apenas o rastro habitual de reações desencontradas e meias-palavras soltas ao vento.';
+  if (!timeline.length) {
+    return 'A redação não reuniu blocos de conversa suficientes para reconstituir a cronologia do dia. O registro honesto fica no agregado: houve movimento, mas nada que sustente uma reconstituição minuto a minuto.';
   }
 
-  if (samples.length === 1) {
-    const s0 = samples[0];
-    const textSnippet = String(s0.text).replace(/\s+/g, ' ').trim();
-    return `Durante a movimentação da apuração, ${s0.name} chamou a atenção dos presentes ao disparar: “${textSnippet}”. A colocação resumiu bem o espírito dos acontecimentos e serviu de combustível para que a prosa continuasse girando sem destino certo.`;
-  }
+  const headcount = participants.length
+    ? `, com ${participants.slice(0, 4).join(', ')}${participants.length > 4 ? ' e mais gente' : ''} na roda`
+    : '';
+  const lines = [
+    total > 0
+      ? `A redação contabilizou ${total} ${total === 1 ? 'mensagem' : 'mensagens'} ao longo do dia${headcount}.`
+      : `A redação reconstituiu o dia em ${timeline.length} ${timeline.length === 1 ? 'bloco' : 'blocos'} de conversa${headcount}.`,
+  ];
 
-  const narratives = samples.map((sample, index) => {
-    const textSnippet = String(sample.text).replace(/\s+/g, ' ').trim();
-    if (index === 0) {
-      return `Durante a movimentação da apuração, ${sample.name} chamou a atenção dos presentes ao disparar: “${textSnippet}”. A colocação serviu de combustível para que o debate ganhasse fôlego logo cedo.`;
-    }
-    if (index === 1) {
-      return `Mais tarde, na apuração dos bastidores, ${sample.name} não deixou barato e rebateu com: “${textSnippet}”. O comentário jogou mais lenha na fogueira e garantiu que ninguém mudasse de assunto tão cedo.`;
-    }
-    return `Para fechar o apanhado das investigações, ${sample.name} arrematou pontuando: “${textSnippet}”. A observação selou o expediente e deixou evidente que o bom senso tirou folga da redação.`;
+  const blocks = timeline.slice(0, 4);
+  const chronology = blocks.map((block, index) => {
+    const who = (block?.participants || []).filter((name) => name && name !== 'Bot').slice(0, 3);
+    const hour = String(block?.hour || '').trim();
+    const count = Number(block?.messageCount) || 0;
+    const position = index === 0
+      ? 'O primeiro trecho'
+      : index === blocks.length - 1
+        ? 'O último trecho'
+        : 'Adiante';
+    const hourPart = hour ? ` veio das ${hour}` : ' veio em seguida';
+    const countPart = count ? `, com ${count} ${count === 1 ? 'mensagem' : 'mensagens'}` : '';
+    const whoPart = who.length ? ` e ${who.join(', ')} entre os presentes` : '';
+    return `${position}${hourPart}${countPart}${whoPart}.`;
   });
+  if (chronology.length) lines.push(chronology.join(' '));
 
-  return narratives.join('\n\n');
+  const readings = {
+    zoeiro: 'A leitura da redação — opinião assumida, não fato apurado — é que a piada ocupou mais espaço do que qualquer conclusão.',
+    movimentado: 'A leitura da redação — opinião assumida, não fato apurado — é que o ritmo acelerado não se converteu em entendimento.',
+    conversado: 'A leitura da redação — opinião assumida, não fato apurado — é que o assunto andou em círculos sem desfecho declarado.',
+    silencioso: 'A leitura da redação — opinião assumida, não fato apurado — é que o silêncio foi o único consenso do dia.',
+  };
+  lines.push(readings[conversation?.mood] || readings.conversado);
+
+  return lines.join('\n\n');
 }
 
 function getCommentatorLeadIn(mood, commentator) {
@@ -83,7 +108,7 @@ function getCommentatorLeadIn(mood, commentator) {
 
 function fallbackForeshadow(conversation) {
   const foreshadows = {
-    zoeiro: 'A redação adverte: amanhã a conta da zoeira deve chegar, provavelmente em forma de print esquecido ou vingança no primeiro assunto do dia.',
+    zoeiro: 'A redação adverte: a conta da zoeira costuma chegar — às vezes em forma de print esquecido, no primeiro assunto do dia.',
     movimentado: 'Amanhã saberemos se o fôlego continua ou se o cansaço mental vai cobrar seu preço logo pela manhã. A recomendação da casa é tomar café reforçado.',
     conversado: 'Amanhã tem mais capítulo, desde que alguém apareça com uma versão diferente da mesma história para reabrir a discussão.',
     silencioso: 'Amanhã a gente tenta de novo. Com menos paz e mais vontade de tumultuar, se possível.',
@@ -91,7 +116,7 @@ function fallbackForeshadow(conversation) {
   return foreshadows[conversation.mood] || foreshadows.conversado;
 }
 
-function quietEdition(dayLabel, commentator = null, { lettersLines = [], maxChars = Infinity } = {}) {
+function quietEdition(dayLabel, commentator = null, { lettersLines = [], maxChars = Infinity, catchphraseEligible = false } = {}) {
   const lines = [
     '📰 *THE GROUP TIMES*',
     dayLabel,
@@ -101,10 +126,12 @@ function quietEdition(dayLabel, commentator = null, { lettersLines = [], maxChar
   ];
 
   if (commentator) {
+    const catchphrase =
+      catchphraseEligible && commentator.catchphrase ? ` ${commentator.catchphrase}` : '';
     lines.push(
       '',
       `🗣️ *PARECER DO ESPECIALISTA (${commentator.name.toUpperCase()}):*`,
-      `“Até eu cochilei na redação hoje. Ninguém brigou, ninguém passou vergonha... que dia patético! ${commentator.catchphrase || ''}”`
+      `“Até eu cochilei na redação hoje. Ninguém brigou, ninguém passou vergonha... que dia patético!${catchphrase}”`
     );
   }
 
@@ -155,6 +182,128 @@ function buildLettersLines(letters) {
   return lines.length ? ['', '*📬 CARTAS DOS LEITORES*', ...lines] : [];
 }
 
+function normalizeConversation(conversation) {
+  return {
+    mood: conversation?.mood || 'conversado',
+    timeline: Array.isArray(conversation?.timeline) ? conversation.timeline : [],
+    totalMessageCount: Number(conversation?.totalMessageCount) || 0,
+    quotes: Array.isArray(conversation?.quotes) ? conversation.quotes : [],
+    editorialQuotes: Array.isArray(conversation?.editorialQuotes) ? conversation.editorialQuotes : null,
+  };
+}
+
+function dedupeQuoteLines(lines) {
+  const seen = new Set();
+  const output = [];
+  for (const raw of lines) {
+    const clean = String(raw || '').replace(/^[•-]\s*/, '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    output.push(clean);
+    if (output.length >= 3) break;
+  }
+  return output;
+}
+
+/**
+ * Quadro do fallback (sem LLM): só o pool EDITORIAL curado. Campo
+ * `editorialQuotes` ausente (fixtures/chamadas legadas) cai em `quotes` por
+ * compatibilidade; presente e vazio devolve vazio (nunca reintroduz o legado).
+ */
+function fallbackQuoteLines(conversation) {
+  return dedupeQuoteLines(
+    resolveEditorialQuotes(conversation)
+      .filter((quote) => isSafeEditorialName(quote?.name) && quote?.text)
+      .map((quote) => `${quote.name}: “${String(quote.text).replace(/\s+/g, ' ').trim()}”`)
+  );
+}
+
+function llmQuoteLines(llmBits) {
+  if (!llmBits?.citacoes) return [];
+  return dedupeQuoteLines(String(llmBits.citacoes).split('\n'));
+}
+
+function anchoredCommentatorOpinion(commentator, catchphraseEligible) {
+  const catchphrase =
+    catchphraseEligible && commentator?.catchphrase ? ` ${commentator.catchphrase}` : '';
+  return `Analisei os fatos de hoje e afirmo com convicção: a vergonha alheia foi além da conta.${catchphrase}`;
+}
+
+/**
+ * Resolve os blocos textuais da edição antes da diagramação. O MESMO resultado
+ * alimenta o texto publicado e o roteiro de áudio — assim o áudio do fallback
+ * não repete seções nem reintroduz citações que o texto não exibiu.
+ */
+export function resolveEditionParts(
+  conversation,
+  llmBits,
+  { commentator = null, commentatorService = null, catchphraseEligible = false } = {}
+) {
+  const safeConversation = normalizeConversation(conversation);
+  const hasLlm = Boolean(llmBits && typeof llmBits === 'object');
+
+  const headline = hasLlm && llmBits.capa ? cleanParagraph(llmBits.capa) : fallbackHeadline(safeConversation);
+  const introRaw = hasLlm ? llmBits.intro || llmBits.manchetes : '';
+  const intro = introRaw ? cleanParagraph(introRaw) : fallbackIntro(safeConversation);
+
+  let commentatorText = '';
+  let commentatorBlock = '';
+  const formatCommentatorBlock = (text) => {
+    const cName = commentator?.name || 'Comentarista Residente';
+    const cTitle = commentator?.title ? ` — ${commentator.title}` : '';
+    return `🗣️ *PARECER DO ESPECIALISTA (${cName.toUpperCase()}${cTitle.toUpperCase()}):*\n“${text}”`;
+  };
+  // Dia inelegível: se o LLM repetiu o bordão LITERAL canônico, o bloco inteiro
+  // é rejeitado (fallback ancorado assume) — sem editar o sentido do resto e sem
+  // alegar detecção de paráfrase.
+  const llmCommentatorRaw = hasLlm && llmBits.comentarista ? cleanParagraph(llmBits.comentarista) : '';
+  const llmCommentatorUsesCatchphrase =
+    Boolean(llmCommentatorRaw) &&
+    !catchphraseEligible &&
+    containsCatchphrase(llmCommentatorRaw, commentator?.catchphrase);
+  if (llmCommentatorRaw && !llmCommentatorUsesCatchphrase) {
+    // Dia elegível: no máximo UMA ocorrência literal sobrevive, preservando o
+    // restante do parecer exatamente como veio.
+    commentatorText = catchphraseEligible
+      ? limitCatchphraseOccurrences(llmCommentatorRaw, commentator?.catchphrase, 1)
+      : llmCommentatorRaw;
+    commentatorBlock = formatCommentatorBlock(commentatorText);
+  } else if (commentatorService?.renderCommentatorFallback && commentator) {
+    const fallback = commentatorService.renderCommentatorFallback(commentator, safeConversation, {
+      catchphraseEligible,
+    });
+    commentatorText = String(fallback?.text || '').trim();
+    commentatorBlock = String(fallback?.formatted || '').trim();
+  } else if (commentator?.name) {
+    commentatorText = anchoredCommentatorOpinion(commentator, catchphraseEligible);
+    commentatorBlock = formatCommentatorBlock(commentatorText);
+  }
+
+  const detalhesRaw = hasLlm ? llmBits.detalhes : '';
+  const detalhes = detalhesRaw ? cleanParagraph(detalhesRaw) : fallbackDetails(safeConversation);
+
+  // Com LLM válido, o quadro é o que ele entregou (validado no parser): se
+  // omitiu/veio vazio, NÃO há seção. Só o caminho sem LLM usa a curadoria.
+  const quoteLines = hasLlm ? llmQuoteLines(llmBits) : fallbackQuoteLines(safeConversation);
+
+  const foreshadowRaw = hasLlm ? llmBits.foreshadow || llmBits.fecho : '';
+  const foreshadow = foreshadowRaw ? cleanParagraph(foreshadowRaw) : fallbackForeshadow(safeConversation);
+
+  return {
+    mood: safeConversation.mood,
+    hasLlm,
+    headline,
+    intro,
+    commentatorText,
+    commentatorBlock,
+    detalhes,
+    quoteLines,
+    foreshadow,
+  };
+}
+
 export function renderEdition(
   conversation,
   llmBits,
@@ -165,20 +314,27 @@ export function renderEdition(
     maxChars = Infinity,
     qmpResult = null,
     letters = null,
+    parts = null,
+    catchphraseEligible = false,
+    layout = null,
   } = {}
 ) {
+  // `layout` é um sink opcional: devolve as citações que SOBREVIVERAM ao budget
+  // do texto, para o áudio narrar exatamente o que foi publicado (sem regex).
+  const finish = (text, quotes) => {
+    if (layout && typeof layout === 'object') {
+      layout.quoteLines = Array.isArray(quotes) ? quotes.slice() : [];
+    }
+    return text;
+  };
+
   // Cartas são computadas antes dos caminhos curtos: entram até na edição silenciosa.
   const lettersLines = buildLettersLines(letters);
   if (conversation?.quiet) {
-    return quietEdition(dayLabel, commentator, { lettersLines, maxChars });
+    return finish(quietEdition(dayLabel, commentator, { lettersLines, maxChars, catchphraseEligible }), []);
   }
 
-  const safeConversation = {
-    mood: conversation?.mood || 'conversado',
-    timeline: Array.isArray(conversation?.timeline) ? conversation.timeline : [],
-    quotes: Array.isArray(conversation?.quotes) ? conversation.quotes : [],
-    totalMessageCount: Number(conversation?.totalMessageCount) || 0,
-  };
+  const safeConversation = normalizeConversation(conversation);
 
   if (!safeConversation.timeline.length && conversation?.society?.despedidas) {
     const top = conversation.society.topFarewellUsers?.[0];
@@ -192,51 +348,26 @@ export function renderEdition(
       '',
       '_A redação deseja boa sorte e paciência a quem insiste em dizer tchau sem ir embora de verdade._',
     ].join('\n');
-    return Number.isFinite(maxChars) && maxChars > 0 ? hardTruncate(farewellText, maxChars) : farewellText;
+    return finish(
+      Number.isFinite(maxChars) && maxChars > 0 ? hardTruncate(farewellText, maxChars) : farewellText,
+      []
+    );
   }
 
-  const headline = llmBits?.capa ? cleanParagraph(llmBits.capa) : fallbackHeadline(safeConversation);
+  // Blocos resolvidos uma única vez: o mesmo resultado vai para o texto e para
+  // o roteiro de áudio (evita áudio do fallback repetindo seções/citações).
+  const resolved = parts || resolveEditionParts(safeConversation, llmBits, {
+    commentator,
+    commentatorService,
+    catchphraseEligible,
+  });
 
-  const introRaw = llmBits?.intro || llmBits?.manchetes;
-  const intro = introRaw ? cleanParagraph(introRaw) : fallbackIntro(safeConversation);
-
-  // Bloco opinativo do comentarista residente
-  let commentatorBlock = '';
-  if (llmBits?.comentarista) {
-    const cName = commentator?.name || 'Comentarista Residente';
-    const cTitle = commentator?.title ? ` — ${commentator.title}` : '';
-    commentatorBlock = `🗣️ *PARECER DO ESPECIALISTA (${cName.toUpperCase()}${cTitle.toUpperCase()}):*\n“${cleanParagraph(llmBits.comentarista)}”`;
-  } else if (commentatorService?.renderCommentatorFallback && commentator) {
-    commentatorBlock = commentatorService.renderCommentatorFallback(commentator, safeConversation).formatted;
-  } else if (commentator?.name) {
-    const catchphrase = commentator.catchphrase ? ` ${commentator.catchphrase}` : '';
-    commentatorBlock = `🗣️ *PARECER DO ESPECIALISTA (${commentator.name.toUpperCase()}):*\n“Analisei os fatos de hoje e afirmo com convicção: a vergonha alheia foi além da conta.${catchphrase}”`;
-  }
-
-  const detalhesRaw = llmBits?.detalhes;
-  const detalhes = detalhesRaw ? cleanParagraph(detalhesRaw) : fallbackDetails(safeConversation);
-
-  // Frases literais autorizadas para arquivo (deduplicadas e limitadas a no máximo 2)
-  const rawQuotes = llmBits?.citacoes
-    ? String(llmBits.citacoes)
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean)
-    : safeConversation.quotes.map((quote) => `${quote.name}: “${quote.text}”`);
-
-  const seenQuotes = new Set();
-  const quotesList = [];
-  for (const q of rawQuotes) {
-    const clean = q.replace(/^[•-]\s*/, '').trim();
-    const key = clean.toLowerCase();
-    if (!clean || seenQuotes.has(key)) continue;
-    seenQuotes.add(key);
-    quotesList.push(clean);
-    if (quotesList.length >= 3) break;
-  }
-
-  const foreshadowRaw = llmBits?.foreshadow || llmBits?.fecho;
-  const foreshadow = foreshadowRaw ? cleanParagraph(foreshadowRaw) : fallbackForeshadow(safeConversation);
+  const headline = resolved.headline;
+  const intro = resolved.intro;
+  const commentatorBlock = resolved.commentatorBlock;
+  const detalhes = resolved.detalhes;
+  const quotesList = resolved.quoteLines;
+  const foreshadow = resolved.foreshadow;
 
   // Enquete da redação: resultado da rodada QMP aberta pelo jornal na edição anterior.
   let qmpLine = '';
@@ -247,7 +378,7 @@ export function renderEdition(
     qmpLine = `📊 *Enquete da redação*: ${shortPrompt} — veredito: ${qmpResult.winner} (${votes} ${votes === 1 ? 'voto' : 'votos'})`;
   }
 
-  const assemble = (detalhesText, currentLetters, currentQmpLine) => {
+  const assemble = (detalhesText, currentQuotes, currentLetters, currentQmpLine) => {
     const parts = [
       '📰 *THE GROUP TIMES*',
       dayLabel,
@@ -266,8 +397,8 @@ export function renderEdition(
       parts.push('', detalhesText);
     }
 
-    if (quotesList.length) {
-      parts.push('', '*FRASES PARA O ARQUIVO*', ...quotesList.map((q) => `• ${q}`));
+    if (currentQuotes.length) {
+      parts.push('', '*FRASES PARA O ARQUIVO*', ...currentQuotes.map((q) => `• ${q}`));
     }
 
     if (currentLetters.length) {
@@ -285,33 +416,59 @@ export function renderEdition(
     return parts.join('\n').trim();
   };
 
-  // Cascade de budget: primeiro encolhe os detalhes (comportamento de casa),
-  // depois solta as cartas (da última pra primeira, depois a seção inteira) e
-  // por fim a linha da enquete — degradação graciosa ANTES do truncamento duro.
+  // Cascade de budget: encolhe os detalhes (comportamento de casa), solta as
+  // cartas (da última pra primeira, depois a seção inteira), a linha da enquete
+  // e por fim as citações — sempre INTEIRAS, nunca um trecho entre aspas como se
+  // fosse literal. O fecho é preservado quando couber.
   let currentDetalhes = detalhes;
+  let currentQuotes = quotesList;
   let currentLetters = lettersLines;
   let currentQmp = qmpLine;
-  let fullText = assemble(currentDetalhes, currentLetters, currentQmp);
+  let fullText = assemble(currentDetalhes, currentQuotes, currentLetters, currentQmp);
 
-  if (Number.isFinite(maxChars) && maxChars > 0 && fullText.length > maxChars) {
+  const overBudget = () => Number.isFinite(maxChars) && maxChars > 0 && fullText.length > maxChars;
+
+  if (overBudget()) {
     const excess = fullText.length - maxChars;
     if (currentDetalhes.length > excess + 80) {
       currentDetalhes = cleanParagraph(currentDetalhes.slice(0, Math.max(80, currentDetalhes.length - excess - 20))) + '…';
-      fullText = assemble(currentDetalhes, currentLetters, currentQmp);
+      fullText = assemble(currentDetalhes, currentQuotes, currentLetters, currentQmp);
     }
 
-    while (fullText.length > maxChars && currentLetters.length > LETTERS_HEADER_LINES) {
+    while (overBudget() && currentLetters.length > LETTERS_HEADER_LINES) {
       currentLetters = currentLetters.slice(0, -1);
-      fullText = assemble(currentDetalhes, currentLetters, currentQmp);
+      fullText = assemble(currentDetalhes, currentQuotes, currentLetters, currentQmp);
     }
-    if (fullText.length > maxChars && currentLetters.length) {
+    if (overBudget() && currentLetters.length) {
       currentLetters = [];
-      fullText = assemble(currentDetalhes, currentLetters, currentQmp);
+      fullText = assemble(currentDetalhes, currentQuotes, currentLetters, currentQmp);
     }
 
-    if (fullText.length > maxChars && currentQmp) {
+    if (overBudget() && currentQmp) {
       currentQmp = '';
-      fullText = assemble(currentDetalhes, currentLetters, currentQmp);
+      fullText = assemble(currentDetalhes, currentQuotes, currentLetters, currentQmp);
+    }
+
+    // Citações são o quadro mais descartável: sai a última, depois as demais,
+    // depois a seção inteira. Zero corte parcial de frase literal.
+    while (overBudget() && currentQuotes.length) {
+      currentQuotes = currentQuotes.slice(0, -1);
+      fullText = assemble(currentDetalhes, currentQuotes, currentLetters, currentQmp);
+    }
+
+    // Último recurso antes do corte duro: encolhe os detalhes até o fecho caber
+    // inteiro (o fecho nunca deve ser picotado). Se nem isso couber, solta os
+    // detalhes inteiros.
+    if (overBudget() && currentDetalhes) {
+      const withoutDetalhes = assemble('', currentQuotes, currentLetters, currentQmp);
+      const room = maxChars - withoutDetalhes.length - 2;
+      if (room >= 80) {
+        currentDetalhes = `${cleanParagraph(currentDetalhes.slice(0, room - 1)).trim()}…`;
+        fullText = assemble(currentDetalhes, currentQuotes, currentLetters, currentQmp);
+      } else if (room >= 0) {
+        currentDetalhes = '';
+        fullText = withoutDetalhes;
+      }
     }
   }
 
@@ -319,11 +476,11 @@ export function renderEdition(
   // foreshadow (250) não entram na cascata — quando tudo vem cheio do parser,
   // só o corte final garante o groupNewsMaxChars. Corte elegante: último \n ou
   // espaço antes do limite + reticências.
-  if (Number.isFinite(maxChars) && maxChars > 0 && fullText.length > maxChars) {
+  if (overBudget()) {
     fullText = hardTruncate(fullText, maxChars);
   }
 
-  return fullText;
+  return finish(fullText, currentQuotes);
 }
 
 /**
