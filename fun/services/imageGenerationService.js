@@ -105,16 +105,19 @@ export function createImageGenerationService(deps = {}) {
   }
 
   /**
-   * Checagem atomica de quota: SELECT COUNT + INSERT em transaction
+   * Checagem e reserva atomica de quota: SELECT COUNT + INSERT em transaction
    * via better-sqlite3 (sincrono — bloqueia event loop durante a tx).
-   * Devolve { allowed, remaining } antes do INSERT.
+   * Devolve { allowed, reservationId, used, limit, remaining }.
    */
-  function tryConsumeQuota({ dateStr, limit }) {
+  function tryConsumeQuota({ scopeKey = '', userJid = '', prompt = '', command = 'imaginar', dateStr, limit, now = Date.now() }) {
+    if (typeof repository.reserveSlot === 'function') {
+      return repository.reserveSlot({ scopeKey, userJid, prompt, command, dateStr, limit, now });
+    }
     const used = repository.countByDate(dateStr);
     if (used >= limit) {
       return { allowed: false, reason: 'quota-exceeded', used, limit, remaining: 0 };
     }
-    return { allowed: true, used, limit, remaining: limit - used - 1 };
+    return { allowed: true, reservationId: 0, used, limit, remaining: limit - used - 1 };
   }
 
   /* ---------- injecao de lore ---------- */
@@ -480,21 +483,6 @@ export function createImageGenerationService(deps = {}) {
       return { ok: false, reason: 'empty-prompt' };
     }
 
-    const ts = Number(now) || Date.now();
-    const dateStr = dateStrForSaoPaulo(ts);
-    const limit = Math.max(0, Math.floor(Number(c.imageGenDailyLimit) || 25));
-    const quota = tryConsumeQuota({ dateStr, limit, now: ts });
-    if (!quota.allowed) {
-      return {
-        ok: false,
-        reason: 'quota-exceeded',
-        remaining: 0,
-        used: quota.used,
-        limit: quota.limit,
-        dateStr,
-      };
-    }
-
     const finalPrompt = buildPromptWithMemory({
       scopeKey,
       userPrompt,
@@ -507,39 +495,77 @@ export function createImageGenerationService(deps = {}) {
       return { ok: false, reason: 'empty-prompt-after-lore' };
     }
 
-    const apiResult = await callImageApi(finalPrompt, {
-      fetchImpl: overrideFetch,
-      aiClient: overrideAiClient,
+    const ts = Number(now) || Date.now();
+    const dateStr = dateStrForSaoPaulo(ts);
+    const limit = Math.max(0, Math.floor(Number(c.imageGenDailyLimit) || 25));
+    const quota = tryConsumeQuota({
+      scopeKey,
+      userJid,
+      prompt: finalPrompt,
+      command,
+      dateStr,
+      limit,
+      now: ts,
     });
+    if (!quota.allowed) {
+      return {
+        ok: false,
+        reason: 'quota-exceeded',
+        remaining: 0,
+        used: quota.used,
+        limit: quota.limit,
+        dateStr,
+      };
+    }
+
+    let apiResult;
+    try {
+      apiResult = await callImageApi(finalPrompt, {
+        fetchImpl: overrideFetch,
+        aiClient: overrideAiClient,
+      });
+    } catch (err) {
+      try { repository.releaseReservation?.(quota.reservationId); } catch {}
+      throw err;
+    }
 
     if (!apiResult?.ok) {
+      try { repository.releaseReservation?.(quota.reservationId); } catch {}
       log('warn', { err: apiResult?.reason, error: apiResult?.error, scope: scopeKey }, 'imageGen api failed');
+      const currentUsed = repository.countByDate(dateStr);
       return {
         ok: false,
         reason: apiResult?.reason || 'api-error',
         error: apiResult?.error || '',
-        remaining: quota.remaining,
-        used: quota.used,
+        remaining: Math.max(0, limit - currentUsed),
+        used: currentUsed,
         limit,
         dateStr,
       };
     }
 
-    // Registro apos sucesso (nao conta quota em falha).
+    // Confirma reserva após sucesso (se já havia reserva atômica, atualiza image_url; senão registra).
     const imageUrlForLog = apiResult.url || (apiResult.buffer ? '<b64>' : '');
     try {
-      repository.register({
-        scopeKey,
-        userJid,
-        prompt: finalPrompt,
-        command,
-        imageUrl: imageUrlForLog,
-        dateStr,
-        now: ts,
-      });
+      if (quota.reservationId && typeof repository.confirmReservation === 'function') {
+        repository.confirmReservation({
+          id: quota.reservationId,
+          prompt: finalPrompt,
+          imageUrl: imageUrlForLog,
+        });
+      } else {
+        repository.register({
+          scopeKey,
+          userJid,
+          prompt: finalPrompt,
+          command,
+          imageUrl: imageUrlForLog,
+          dateStr,
+          now: ts,
+        });
+      }
     } catch (err) {
-      log('warn', { err: err?.message }, 'imageGen register failed (quota may be inconsistent)');
-      // Nao propaga falha de registro para nao invalidar a imagem gerada.
+      log('warn', { err: err?.message }, 'imageGen register failed (quota already reserved)');
     }
 
     const used = repository.countByDate(dateStr);

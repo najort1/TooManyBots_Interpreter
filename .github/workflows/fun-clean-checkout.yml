@@ -1,0 +1,76 @@
+name: fun-clean-checkout
+
+# F01: o smoke do bot Fun precisa provar que um CHECKOUT LIMPO contém os módulos
+# de dados e que `fun/index.js` carrega com o preload de teste. Sem isso, um
+# `fun/services/data/*` não versionado passa localmente (arquivo existe na
+# máquina) e quebra no clone do CI.
+#
+# Escopo mínimo: push e pull_request, sem deploy, sem secrets.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fun-clean-checkout-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clean-checkout:
+    name: Smoke de checkout limpo (fun)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          # better-sqlite3 ^12 publica prebuilds para a linha LTS; 22 é a LTS
+          # coberta pelo pacote.
+          node-version: '22'
+          cache: npm
+
+      - name: F01 — os 6 módulos de dados precisam estar versionados no Git
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          for rel in \
+            fun/services/data/guessGameFallback.js \
+            fun/services/data/mathPuzzleGenerator.js \
+            fun/services/data/moviesFallback.js \
+            fun/services/data/riddles.js \
+            fun/services/data/whoAmIFallback.js \
+            fun/services/data/wordsFallback.js; do
+            if ! git ls-files --error-unmatch "$rel" >/dev/null 2>&1; then
+              echo "::error file=$rel::não versionado — um checkout limpo não terá este módulo"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "F01: arquivos de dados não versionados. Adicione-os ao commit antes do CI." >&2
+            exit 1
+          fi
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Smoke direto do import (com preload de isolamento)
+        run: |
+          node --import ./tests/test-env-setup.js --input-type=module -e "
+            const fun = await import('./fun/index.js');
+            if (typeof fun.createFunModule !== 'function') throw new Error('createFunModule ausente');
+            const daily = await import('./fun/services/dailyChallengeService.js');
+            if (typeof daily.createDailyChallengeService !== 'function') throw new Error('dailyChallengeService ausente');
+            const mod = fun.createFunModule({ getConfig: () => ({}), getLogger: () => null });
+            if (typeof mod.onIncomingMessage !== 'function') throw new Error('facade sem onIncomingMessage');
+          "
+
+      - name: R1 — auditoria de bootstrap/scripts em checkout limpo
+        run: node --test --import ./tests/test-env-setup.js tests/fun-audit-wave1-bootstrap-scripts.test.js

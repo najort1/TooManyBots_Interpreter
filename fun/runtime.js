@@ -28,7 +28,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  */
 const ZEN_BOOT_PROBE_TIMEOUT_MS = 10_000;
 
-import { initDb, getContactDisplayName, upsertContactDisplayName } from '../db/index.js';
+import { initDb, getContactDisplayName, upsertContactDisplayName, getDbDataDir } from '../db/index.js';
 import { useSqliteAuthState } from '../db/authState.js';
 import { parseMessage } from '../engine/messageParser.js';
 import { sendTextMessage as sendTextMessageOriginal, sendImageMessage as sendImageMessageOriginal, sendStickerMessage as sendStickerMessageOriginal, sendAudioStickerMessage as sendAudioStickerMessageOriginal } from '../engine/sender.js';
@@ -92,7 +92,7 @@ import { createLidIdentityMigrationService } from '../runtime/lidIdentityMigrati
 import { createInstanceLock } from '../runtime/instanceLock.js';
 import { createReconnectController } from '../runtime/reconnectController.js';
 import { createFunModule } from './index.js';
-import { loadFunUserConfig, FUN_DEFAULT_DATA_DIR } from './config.js';
+import { loadFunUserConfig, resolveEffectiveDataDir } from './config.js';
 import { runFunSetupWizard, shouldRunFunWizard } from './wizard.js';
 import { startFunDashboardServer } from './dashboard/server.js';
 import { extractMentionedJids } from './utils/mentions.js';
@@ -351,12 +351,57 @@ function createConnectionOpenGate({ timeoutMs = 5 * 60_000 } = {}) {
 }
 
 /**
+ * Resolve os caminhos de runtime (data dir + lock) pela FONTE ÚNICA de
+ * precedência (`fun/config.js#resolveEffectiveDataDir`): `TMB_DATA_DIR` >
+ * `dataDir` da config > `data/fun/`.
+ *
+ * Antes desta função o runtime lia `config.dataDir` PRIMEIRO. Com
+ * `TMB_DATA_DIR=/a` e `config.dataDir=/b` o bootstrap/banco iam para `/a` e o
+ * lock ia para `/b`, permitindo duas instâncias "com lock" escrevendo o mesmo
+ * SQLite. Pura de propósito: o teste prova a resolução sem conectar WhatsApp.
+ *
+ * @param {{ env?: Record<string, string | undefined>, config?: object | null }} [options]
+ * @returns {{ dataDir: string, lockPath: string, source: 'env' | 'config' | 'default' }}
+ */
+export function resolveRuntimeDataPaths({ env = process.env, config = null } = {}) {
+  const { dataDir, source } = resolveEffectiveDataDir(env, { config });
+  return { dataDir, lockPath: path.join(dataDir, 'fun-runtime.lock'), source };
+}
+
+/**
+ * Garante que o diretório do lock é o MESMO em que o SQLite foi aberto.
+ *
+ * `db/index.js` congela o diretório no import; se a config/ambiente pedirem
+ * outro caminho, não dá para "consertar" depois sem reabrir o banco — então o
+ * boot falha explícito em vez de rodar com lock e banco em pastas diferentes.
+ *
+ * @param {{ dataDir: string, dbDataDir?: string }} params
+ * @returns {{ dataDir: string, dbDataDir: string }}
+ */
+export function assertRuntimeDataDirAligned({ dataDir, dbDataDir = getDbDataDir() }) {
+  const resolvedRuntime = path.resolve(String(dataDir || ''));
+  const resolvedDb = path.resolve(String(dbDataDir || ''));
+  if (resolvedRuntime !== resolvedDb) {
+    throw new Error(
+      `[fun] Diretório de dados divergente: lock/SQLite deveriam usar o mesmo caminho. ` +
+        `runtime=${resolvedRuntime} banco=${resolvedDb}. ` +
+        `Defina TMB_DATA_DIR=${resolvedRuntime} (ou remova "dataDir" da config) e reinicie — ` +
+        `rodar com caminhos diferentes faz dois processos deterem o mesmo "lock" em pastas distintas.`
+    );
+  }
+  return { dataDir: resolvedRuntime, dbDataDir: resolvedDb };
+}
+
+/**
  * @param {{ config?: object, skipWizard?: boolean }} [options]
  */
 export async function startFunBot(options = {}) {
   let config = options.config || loadFunUserConfig();
-  const dataDir = String(config.dataDir || process.env.TMB_DATA_DIR || FUN_DEFAULT_DATA_DIR);
-  const lockPath = path.join(dataDir, 'fun-runtime.lock');
+  // Mesma conta do bootstrap (`fun/start.js`) e do SQLite (`db/index.js`).
+  const { dataDir, lockPath, source } = resolveRuntimeDataPaths({ config });
+  // Falha ANTES de criar/pegar o lock: nunca deixar um lock órfão apontando
+  // para um diretório que o banco não usa.
+  assertRuntimeDataDirAligned({ dataDir });
 
   const instanceLock = createInstanceLock(lockPath);
   instanceLock.acquire();
@@ -388,7 +433,7 @@ export async function startFunBot(options = {}) {
 
   await initDb();
   const lidIdentityMigration = createLidIdentityMigrationService({ getLogger: () => logger });
-  console.log(`[fun] Banco isolado em: ${dataDir}`);
+  console.log(`[fun] Banco isolado em: ${dataDir} (origem: ${source})`);
   console.log(
     `[fun] Respostas de comando: ${
       config.replyCommandsInPrivate !== false
@@ -504,8 +549,8 @@ export async function startFunBot(options = {}) {
   let saveCreds = null;
   let dashboardStarted = false;
   let messagesEnabled = false;
-  /** @type {ReturnType<typeof setInterval> | null} */
-  let worldTickTimer = null;
+  /** @type {{ stop: () => void } | null} */
+  let worldClockHandle = null;
   let worldTickRunning = false;
   /** @type {ReturnType<typeof createConnectionOpenGate> | null} */
   let openGate = null;
@@ -671,22 +716,17 @@ export async function startFunBot(options = {}) {
       }
     };
 
-    worldTickTimer = setInterval(() => {
-      void runTick();
-    }, ms);
-    if (typeof worldTickTimer.unref === 'function') {
-      worldTickTimer.unref();
-    }
-    // primeiro tick após 20s (dá tempo da sessão assentar)
-    setTimeout(() => {
-      void runTick();
-    }, 20_000).unref?.();
+    worldClockHandle = scheduleWorldClockTimers({
+      intervalMs: ms,
+      initialDelayMs: 20_000,
+      onTick: runTick,
+    });
   }
 
   function stopWorldClock() {
-    if (worldTickTimer) {
-      clearInterval(worldTickTimer);
-      worldTickTimer = null;
+    if (worldClockHandle) {
+      worldClockHandle.stop();
+      worldClockHandle = null;
     }
   }
 
@@ -848,8 +888,6 @@ export async function startFunBot(options = {}) {
     return 'text';
   }
 
-  const reportDebug = (hypothesisId, location, msg, data = {}) => { void Promise.resolve().then(() => fetch(process.env.DEBUG_SERVER_URL || 'http://127.0.0.1:7777/event', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: process.env.DEBUG_SESSION_ID || 'persona-runtime-signals', runId: 'pre-fix', hypothesisId, location, msg: `[DEBUG] ${msg}`, data, ts: Date.now() }) })).catch(() => {}); };
-  const jidDomain = (jid) => String(jid || '').includes('@') ? `@${String(jid).split('@').pop()}` : '';
   const historyIdentityFetchAtByChat = new Map();
 
   const hasPersistedDisplayName = (jid) => {
@@ -958,10 +996,6 @@ export async function startFunBot(options = {}) {
     const quotedMessageId = extractQuotedMessageId(msg);
     const quotedText = extractQuotedText(msg);
 
-    // #region debug-point persona-runtime-A
-    reportDebug('A', 'runtime.processIncoming.before-loadGroupIdentity', 'sinais extraídos', { remoteDomain: jidDomain(parsed.jid), isGroup: Boolean(parsed.isGroup), messageType: parsed.messageType || extractMessageType(msg), mentionedCount: mentionedJids.length, mentionedDomains: [...new Set(mentionedJids.map(jidDomain).filter(Boolean))], hasQuotedParticipant: Boolean(quotedParticipant), quotedDomain: jidDomain(quotedParticipant), hasQuotedMessageId: Boolean(quotedMessageId), hasParticipantPn: Boolean(msg?.message?.extendedTextMessage?.contextInfo?.participantPn), hasParticipant: Boolean(msg?.message?.extendedTextMessage?.contextInfo?.participant) });
-    // #endregion
-
     // Aprende e migra o par LID/PN antes de encaminhar a mensagem aos serviços.
     if (actorJid) {
       identityMap?.learnFromMessageKey?.(msg?.key || parsed.messageKey, actorJid);
@@ -1006,10 +1040,6 @@ export async function startFunBot(options = {}) {
       mentionedJids = mentionedJids.map((jid) => identityMap?.resolve?.(jid) || jid);
       quotedParticipant = identityMap?.resolve?.(quotedParticipant) || quotedParticipant;
     }
-
-    // #region debug-point persona-runtime-B
-    reportDebug('B', 'runtime.processIncoming.after-identity-resolution', 'identidades mapeadas', { mentionedCount: mentionedJids.length, mentionedDomains: [...new Set(mentionedJids.map(jidDomain).filter(Boolean))], quotedFormat: jidDomain(quotedParticipant), hasQuotedParticipant: Boolean(quotedParticipant), identityMapAvailable: Boolean(identityMap?.resolve), hydratedFromHistory, baileysLidMappingCount: baileysLidMappings.length });
-    // #endregion
 
     if (config.debugMode) {
       console.log('[fun] msg', {
@@ -1150,6 +1180,7 @@ export async function startFunBot(options = {}) {
         connectionLastStatusCode = null;
         console.log('[fun] Conectado ao WhatsApp.\n');
         messagesEnabled = true;
+        funModule.invalidateGroupMembership?.();
         openGate?.signalOpen('connection-open');
         auditBus.emit({ category: 'connection', level: 'ok', kind: 'open', scope: null, ok: true });
       }
@@ -1263,6 +1294,19 @@ export async function startFunBot(options = {}) {
     sock.ev.on('groups.update', (groups) => {
       if (currentGeneration !== socketGeneration) return;
       syncGroupSubjectsFromEvents(groups, { source: 'fun-runtime-groups-update' });
+      if (Array.isArray(groups)) {
+        for (const g of groups) {
+          const gid = String(g?.id || '').trim();
+          if (gid.endsWith('@g.us')) {
+            funModule.invalidateGroupMembership?.(gid);
+          }
+        }
+      }
+    });
+
+    sock.ev.on('group-participants.update', (event) => {
+      if (currentGeneration !== socketGeneration) return;
+      funModule.onGroupParticipantsUpdate?.(event);
     });
 
     sock.ev.on('messages.upsert', ({ messages, type: upsertType }) => {
@@ -1413,4 +1457,35 @@ export async function startFunBot(options = {}) {
   );
 
   return { config, getSocket: () => currentSocket, funModule, stopWorldClock, tui, auditBus };
+}
+
+export function scheduleWorldClockTimers({
+  intervalMs,
+  initialDelayMs = 20_000,
+  onTick,
+  setIntervalFn = setInterval,
+  clearIntervalFn = clearInterval,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+}) {
+  const intervalTimer = setIntervalFn(() => {
+    void onTick?.();
+  }, intervalMs);
+  intervalTimer?.unref?.();
+
+  let initialTimer = setTimeoutFn(() => {
+    initialTimer = null;
+    void onTick?.();
+  }, initialDelayMs);
+  initialTimer?.unref?.();
+
+  return {
+    stop() {
+      if (initialTimer) {
+        clearTimeoutFn(initialTimer);
+        initialTimer = null;
+      }
+      clearIntervalFn(intervalTimer);
+    },
+  };
 }

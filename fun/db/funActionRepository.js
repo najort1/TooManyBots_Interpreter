@@ -121,9 +121,10 @@ export function createFunActionRepository({ getDatabase = getDb } = {}) {
   function deleteAction(id) {
     ensureSchema();
     const db = getDatabase();
-    db.prepare(
-      `DELETE FROM ${ANALYTICS_SCHEMA}.fun_pending_actions WHERE id = ?`
-    ).run(String(id || ''));
+    const res = db
+      .prepare(`DELETE FROM ${ANALYTICS_SCHEMA}.fun_pending_actions WHERE id = ?`)
+      .run(String(id || ''));
+    return (res?.changes || 0) > 0;
   }
 
   function deleteBetween({ scopeKey, fromJid, toJid, actionType }) {
@@ -169,5 +170,6 @@ export function createFunActionRepository({ getDatabase = getDb } = {}) {
     listOutgoing,
     clearMarryInvolving,
     purgeExpired,
+    getDatabase,
   };
 }

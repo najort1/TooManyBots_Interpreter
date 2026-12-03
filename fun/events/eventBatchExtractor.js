@@ -64,12 +64,13 @@ function parseJsonObject(raw) {
   }
 }
 
-function dateTimeLabel(value) {
+function dateTimeLabel(value, timeZone = 'America/Sao_Paulo') {
   const at = Number(value);
   if (!Number.isFinite(at) || at <= 0) return '';
+  const tz = text(timeZone, 'America/Sao_Paulo');
   try {
     return new Intl.DateTimeFormat('pt-BR', {
-      timeZone: 'America/Sao_Paulo',
+      timeZone: tz,
       dateStyle: 'short',
       timeStyle: 'short',
       hourCycle: 'h23',
@@ -84,7 +85,7 @@ function assumedTime(title, eventType) {
   return ASSUMED_TIME_BY_TYPE.find((rule) => rule.pattern.test(subject))?.time || '';
 }
 
-function formatMessage(message, index, contextCount, messageMaxChars) {
+function formatMessage(message, index, contextCount, messageMaxChars, timeZone = 'America/Sao_Paulo') {
   const kind = index < contextCount ? 'CONTEXTO' : 'NOVA';
   const author = trimText(message?.name || message?.userJid || 'Participante', 80);
   const body = trimText(message?.text, messageMaxChars);
@@ -94,17 +95,17 @@ function formatMessage(message, index, contextCount, messageMaxChars) {
       ? `menções: ${message.mentionedJids.slice(0, 8).join(', ')}`
       : '',
   ].filter(Boolean);
-  return `[${index}] ${kind} · ${dateTimeLabel(message?.at)} · ${author}: ${body}${extras.length ? ` (${extras.join(' · ')})` : ''}`;
+  return `[${index}] ${kind} · ${dateTimeLabel(message?.at, timeZone)} · ${author}: ${body}${extras.length ? ` (${extras.join(' · ')})` : ''}`;
 }
 
-function formatActiveEvents(events) {
+function formatActiveEvents(events, timeZone = 'America/Sao_Paulo') {
   if (!events.length) return 'Nenhum evento ativo persistido.';
   return events.map((event) => [
     `id=${event.id}`,
     `autor=${event.authorJid}`,
     `título=${event.title}`,
     `tipo=${event.eventType}`,
-    `início=${dateTimeLabel(event.startsAt)}`,
+    `início=${dateTimeLabel(event.startsAt, event.timezone || timeZone)}`,
     `local=${event.location || '-'}`,
   ].join(' | ')).join('\n');
 }
@@ -233,10 +234,10 @@ export function createEventBatchExtractor({ generateZen = openaiChatComplete, ge
     const endpoint = resolveZenEndpoint(funConfig);
     const prompt = [
       'Eventos ativos para update/cancel:',
-      formatActiveEvents(activeEvents),
+      formatActiveEvents(activeEvents, timeZone),
       '',
       'Mensagens do grupo:',
-      batch.map((message, index) => formatMessage(message, index, contextCount, messageMaxChars)).join('\n'),
+      batch.map((message, index) => formatMessage(message, index, contextCount, messageMaxChars, timeZone)).join('\n'),
     ].join('\n');
     const totalTries = Math.max(1, Math.min(8, Number(funConfig.groupEventBatchMaxRetries ?? funConfig.zenMaxRetries ?? 3) + 1));
     let lastError = null;

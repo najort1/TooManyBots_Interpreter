@@ -36,6 +36,21 @@ function normalizeContent(content) {
 }
 
 /**
+ * Política de redirect do fetch: `redirect: 'error'` quando explicitamente
+ * pedido por opção ou por ambiente (`FUN_LLM_DISALLOW_REDIRECTS=1`).
+ *
+ * Um redirect 307/308 preserva método e corpo, então um endpoint que passa na
+ * validação de host (loopback/allowlist) poderia reenviar o prompt com dados
+ * reais para outro host. O gate vale para TODAS as chamadas quando ligado.
+ *
+ * @returns {boolean}
+ */
+export function shouldDisallowRedirects(disallowRedirects = false) {
+  if (disallowRedirects === true) return true;
+  return String(process.env.FUN_LLM_DISALLOW_REDIRECTS || '').trim() === '1';
+}
+
+/**
  * Detecta rascunho / raciocínio incompleto (comum em DeepSeek free).
  * Ex.: "Mas \"cair duro\" pode ser" · "Assim, em português"
  *
@@ -374,6 +389,7 @@ export async function openaiChatComplete({
    */
   sendSamplingParams = true,
   fetchImpl,
+  signal = null,
   task = '',
   scopeKey = '',
   userJid = '',
@@ -389,6 +405,13 @@ export async function openaiChatComplete({
    * que ecoariam o conteúdo. Default false — nenhum outro turno muda.
    */
   redactContent = false,
+  /**
+   * Bloqueia redirects HTTP. Um 307/308 reenvia o corpo (prompt + mídia) para o
+   * destino do cabeçalho `Location`, que pode estar fora do host já validado —
+   * então quem valida allowlist (probes live) precisa `redirect: 'error'`.
+   * Ativável por opção ou por `FUN_LLM_DISALLOW_REDIRECTS=1`.
+   */
+  disallowRedirects = false,
 } = {}) {
   const userText = String(prompt ?? '').trim();
   const rawImages = Array.isArray(images) ? images : (images ? [images] : []);
@@ -449,6 +472,14 @@ export async function openaiChatComplete({
   const controller = new AbortController();
   const ms = Math.max(500, Math.floor(Number(timeoutMs) || 20_000));
   const timer = setTimeout(() => controller.abort(), ms);
+  const onExternalAbort = () => controller.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+    } else {
+      signal.addEventListener?.('abort', onExternalAbort, { once: true });
+    }
+  }
 
   // Conteúdo sensível (transcrição) não pode ir para log de debug: nesse caminho
   // só a telemetria agregada (model/status/duração/tokens) permanece.
@@ -494,6 +525,11 @@ export async function openaiChatComplete({
       headers,
       body: JSON.stringify(body),
       signal: controller.signal,
+      // `redirect: 'error'` faz o fetch rejeitar em vez de reenviar o corpo para
+      // o destino do `Location`. Default do Node é `follow` (até 20 saltos).
+      ...(shouldDisallowRedirects(disallowRedirects)
+        ? { redirect: 'error' }
+        : {}),
     });
 
     if (!res.ok) {
@@ -604,6 +640,9 @@ export async function openaiChatComplete({
     throw reportedErr;
   } finally {
     clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener?.('abort', onExternalAbort);
+    }
   }
 }
 
@@ -614,23 +653,27 @@ export async function openaiPing({
   baseUrl = DEFAULT_FUN_CONFIG.zenBaseUrl,
   timeoutMs = 3_000,
   fetchImpl,
+  disallowRedirects = false,
 } = {}) {
   const fetchFn = fetchImpl || globalThis.fetch;
   if (typeof fetchFn !== 'function') return { ok: false, reason: 'fetch-unavailable' };
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(300, timeoutMs));
+  const redirectOption = shouldDisallowRedirects(disallowRedirects) ? { redirect: 'error' } : {};
   try {
     // prefer /health, fallback /v1/models
     let res = await fetchFn(joinUrl(baseUrl, '/health'), {
       method: 'GET',
       signal: controller.signal,
+      ...redirectOption,
     }).catch(() => null);
 
     if (!res || !res.ok) {
       res = await fetchFn(joinUrl(baseUrl, '/v1/models'), {
         method: 'GET',
         signal: controller.signal,
+        ...redirectOption,
       });
     }
     if (!res.ok) return { ok: false, reason: `http-${res.status}` };

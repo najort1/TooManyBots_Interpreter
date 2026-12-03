@@ -205,8 +205,11 @@ test('Dashboard API: GET /api/fun/llm/analytics retorna dados analíticos estrut
     dashboardPort: 0,
   };
 
+  // SEC-AR-12: rota exclusiva de admin — fixture autentica explicitamente.
+  const ADMIN_API_KEY = 'llm-analytics-admin-key';
   const server = await startFunDashboardServer({
     port: 0,
+    apiKey: ADMIN_API_KEY,
     getConfig: () => dummyConfig,
     funModule: dummyFunModule,
     getContactDisplayName: (jid) => (jid.includes('11') ? 'Carlos' : 'Anônimo'),
@@ -216,7 +219,20 @@ test('Dashboard API: GET /api/fun/llm/analytics retorna dados analíticos estrut
   const port = typeof addr === 'object' && addr ? addr.port : 0;
 
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/fun/llm/analytics?days=7`);
+    // SEC-AR-12 negativo: sem credencial de admin a rota nao entrega dados (nem em loopback).
+    const anon = await fetch(`http://127.0.0.1:${port}/api/fun/llm/analytics?days=7`);
+    assert.equal(anon.status, 401);
+    const anonBody = await anon.json();
+    assert.equal(anonBody.error, 'unauthorized');
+
+    const wrong = await fetch(`http://127.0.0.1:${port}/api/fun/llm/analytics?days=7`, {
+      headers: { 'x-api-key': 'chave-errada' },
+    });
+    assert.equal(wrong.status, 401);
+
+    const res = await fetch(`http://127.0.0.1:${port}/api/fun/llm/analytics?days=7`, {
+      headers: { 'x-api-key': ADMIN_API_KEY },
+    });
     assert.equal(res.status, 200);
 
     const body = await res.json();

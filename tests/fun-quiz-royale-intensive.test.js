@@ -113,28 +113,26 @@ describe('Quiz Royale - Bateria de Testes Intensivos e de Estresse', () => {
       // 20 promessas disparadas no mesmo milissegundo
       const results = await Promise.all(actionPromises);
 
-      // Todas devem ter retornado sucesso no registro
+      // Todas devem ter retornado sucesso no registro, sem vazar gabarito durante a pergunta (F15)
       assert.equal(results.length, 20);
       for (const res of results) {
         assert.equal(res.ok, true);
         assert.equal(res.answered, true);
+        assert.equal(res.isCorrect, undefined);
+        assert.equal(res.pointsEarned, undefined);
       }
-
-      // 10 devem ter acertado, 10 errado
-      const correctCount = results.filter(r => r.isCorrect).length;
-      const wrongCount = results.filter(r => !r.isCorrect).length;
-      assert.equal(correctCount, 10);
-      assert.equal(wrongCount, 10);
 
       // Como todos os 20 jogadores responderam, o motor deve ter transicionado imediatamente para REVEAL
       assert.equal(engine.getPhase(), QUIZ_PHASES.REVEAL);
 
-      // O estado público deve refletir estatísticas exatas da rodada
+      // O estado público deve refletir estatísticas exatas da rodada (10 acertos, 10 erros)
       const publicState = engine.getPublicState();
       assert.equal(publicState.roundStats.totalAnswers, 20);
       assert.equal(publicState.roundStats.correctCount, 10);
       assert.equal(publicState.roundStats.wrongCount, 10);
       assert.equal(publicState.roundStats.unansweredCount, 0);
+      assert.equal(publicState.roundStats.answers.filter(a => a.isCorrect).length, 10);
+      assert.equal(publicState.roundStats.answers.filter(a => !a.isCorrect).length, 10);
 
       // Verifica integridade de pontos individuais e das panelinhas
       let totalPlayerPoints = 0;
@@ -381,12 +379,24 @@ describe('Quiz Royale - Bateria de Testes Intensivos e de Estresse', () => {
       assert.equal(successfulResponses.length, 1, 'Exatamente UMA resposta deve ser aceita');
       assert.equal(blockedResponses.length, 19, 'Exatamente 19 tentativas devem ser rejeitadas com already_answered');
 
-      // Pontuação do jogador deve ser estritamente referente a 1 acerto (>= 100 e <= 150)
-      assert.ok(player.score >= 100 && player.score <= 150);
-
-      // Pontuação da panelinha permanece 0 durante a fase de pergunta (não vaza a resposta antecipadamente)
+      // Pontuação do jogador e da panelinha permanecem 0 durante a fase de pergunta (F15 — não vaza resposta antecipadamente)
+      assert.equal(player.score, 0, 'Pontuação individual não vaza durante a fase de pergunta');
       const faction = room.factions.get(player.faction.id);
       assert.equal(faction.score, 0, 'Pontuação da panelinha não vaza durante a fase de pergunta');
+
+      // Os demais 3 jogadores respondem errado para fechar a pergunta e revelar
+      const wrongChoice = (q0.correctIndex + 1) % 4;
+      for (const other of Array.from(room.players.values()).slice(1)) {
+        await engine.handleAction(other, {
+          action: 'answer',
+          questionIndex: 0,
+          choiceIndex: wrongChoice,
+        });
+      }
+      assert.equal(engine.getPhase(), QUIZ_PHASES.REVEAL);
+
+      // Na revelação, pontuação do jogador deve ser estritamente referente a 1 acerto (>= 100 e <= 150)
+      assert.ok(player.score >= 100 && player.score <= 150);
 
       engine.cleanup();
     });
@@ -537,11 +547,16 @@ describe('Quiz Royale - Bateria de Testes Intensivos e de Estresse', () => {
           });
 
           assert.equal(res.ok, true);
-          roundPointsByPlayer.set(player.userJid, res.pointsEarned);
+          assert.equal(res.pointsEarned, undefined);
+          assert.equal(res.isCorrect, undefined);
         }
 
         // Quando o 20º jogador respondeu, o motor transicionou imediatamente para REVEAL
         assert.equal(engine.getPhase(), QUIZ_PHASES.REVEAL);
+        const revealState = engine.getPublicState();
+        for (const ans of revealState.roundStats?.answers || []) {
+          roundPointsByPlayer.set(ans.userJid, ans.pointsEarned || 0);
+        }
 
         // INVARIANTE MATEMÁTICO DA MÉDIA COLETIVA:
         // A pontuação adicionada a cada panelinha na rodada DEVE ser a média dos pontos dos seus membros elegíveis

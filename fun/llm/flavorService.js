@@ -1351,9 +1351,10 @@ ${banHint}`.trim();
     cfg,
     key,
     vars,
-    { simple = false, assault = false, chaos = false, maxRetries = 0, timeoutOverrideMs = undefined } = {}
+    { simple = false, assault = false, chaos = false, maxRetries = 0, timeoutOverrideMs = undefined, signal = null } = {}
   ) {
     if (!zenOn(cfg, key)) return { ok: false, reason: 'zen-disabled' };
+    if (signal?.aborted) return { ok: false, reason: 'aborted', aborted: true };
     const isGroupTimes = key === 'group_times';
     const totalRetries = isGroupTimes
       ? Math.max(0, Math.floor(Number(cfg?.groupNewsMaxAttempts ? cfg.groupNewsMaxAttempts - 1 : maxRetries) || 2))
@@ -1361,7 +1362,8 @@ ${banHint}`.trim();
     const totalAttempts = totalRetries + 1;
     const scopePart = String(scopeKeyOf(vars)).slice(0, 24);
 
-    return withRetries(totalRetries, async (attempt, prevFailure) => {
+    return withRetries(totalRetries, async (attempt, prevFailure, { signal: retrySignal } = {}) => {
+      if (retrySignal?.aborted) return { ok: false, reason: 'aborted', aborted: true };
       if (!zenOn(cfg, key)) return { ok: false, reason: 'zen-disabled' };
       if (isGroupTimes) {
         if (attempt === 0) {
@@ -1385,6 +1387,7 @@ ${banHint}`.trim();
         chaos,
         attempt,
         timeoutOverrideMs,
+        signal: retrySignal,
       });
 
       if (isGroupTimes) {
@@ -1398,15 +1401,16 @@ ${banHint}`.trim();
       }
 
       return res;
-    });
+    }, { signal });
   }
 
   async function tryZenOnce(
     cfg,
     key,
     vars,
-    { simple = false, assault = false, chaos = false, attempt = 0, timeoutOverrideMs = undefined } = {}
+    { simple = false, assault = false, chaos = false, attempt = 0, timeoutOverrideMs = undefined, signal = null } = {}
   ) {
+    if (signal?.aborted) return { ok: false, reason: 'aborted', aborted: true };
     if (!zenOn(cfg, key)) return { ok: false, reason: 'zen-disabled' };
     const taskName = assault ? 'assault' : chaos ? 'chaos' : 'flavor';
     const task = resolveZenTaskParams(taskName, cfg);
@@ -1475,6 +1479,7 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         jsonMode: jsonLineMode,
         jsonOnly: jsonLineMode,
         sendSamplingParams: ep.sendSamplingParams,
+        signal,
       });
       const clean = assault
         ? sanitizeAssaultStory(raw, maxChars)
@@ -1542,10 +1547,15 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
     }
 
     // Cap alinhado com normalizeFunConfig (flavorTimeoutMs max 60s)
-    const budgetMs = Math.max(
-      1500,
-      Math.min(60_000, Math.floor(Number(cfg.flavorTimeoutMs) || 28_000))
-    );
+    const budgetMs = Number(cfg._forceBudgetMs) > 0
+      ? Number(cfg._forceBudgetMs)
+      : Math.max(
+          1500,
+          Math.min(60_000, Math.floor(Number(cfg.flavorTimeoutMs) || 28_000))
+        );
+
+    const budgetController = new AbortController();
+    let settled = false;
 
     const cascade = async () => {
       // Zen (principal) — 3 retentativas (1 chamada + 3 retries = 4 totais) antes do
@@ -1553,8 +1563,13 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
       const zenResult = await tryZen(cfg, key, vars, {
         simple: false,
         maxRetries: DEFAULT_ZEN_MAX_RETRIES,
+        signal: budgetController.signal,
       });
+      if (settled || budgetController.signal.aborted) {
+        return safeFallback;
+      }
       if (zenResult.ok) {
+        settled = true;
         setLastProvider('zen', scopeKey);
         pushRecent(zenResult.text, cfg, scopeKey);
         recordLlmHit('flavor', 'zen', { scenario: key });
@@ -1572,6 +1587,7 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         });
       }
 
+      settled = true;
       setLastProvider('template', scopeKey);
       recordLlmHit('flavor', 'template', { scenario: key });
       // flavorAlways false: devolve template mesmo assim (comando espera texto); italicLine pode omitir
@@ -1587,6 +1603,9 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         }),
         new Promise((resolve) => {
           budgetTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            budgetController.abort(new Error('flavor-budget-timeout'));
             setLastProvider('template-timeout', scopeKey);
             recordLlmHit('flavor', 'template-timeout', { scenario: key });
             resolve(safeFallback);
@@ -1597,8 +1616,12 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
       return result;
     } catch {
       if (budgetTimer) clearTimeout(budgetTimer);
-      setLastProvider('template', scopeKey);
-      recordLlmHit('flavor', 'template', { scenario: key });
+      if (!settled) {
+        settled = true;
+        budgetController.abort(new Error('flavor-cascade-error'));
+        setLastProvider('template', scopeKey);
+        recordLlmHit('flavor', 'template', { scenario: key });
+      }
       return safeFallback;
     }
   }
@@ -1634,9 +1657,14 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         );
 
     // Para group_times, o budget geral acomoda todas as tentativas com folga
-    const budgetMs = isGroupTimes
-      ? (attemptTimeoutMs * maxAttempts + 15_000)
-      : attemptTimeoutMs;
+    const budgetMs = Number(cfg._forceBudgetMs) > 0
+      ? Number(cfg._forceBudgetMs)
+      : isGroupTimes
+        ? (attemptTimeoutMs * maxAttempts + 15_000)
+        : attemptTimeoutMs;
+
+    const budgetController = new AbortController();
+    let settled = false;
 
     const cascade = async () => {
       // Zen — até maxAttempts para group_times (padrão 3 tentativas = 1 chamada + 2 retries)
@@ -1645,8 +1673,13 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         chaos: true,
         maxRetries: isGroupTimes ? (maxAttempts - 1) : DEFAULT_ZEN_MAX_RETRIES,
         timeoutOverrideMs: isGroupTimes ? attemptTimeoutMs : undefined,
+        signal: budgetController.signal,
       });
+      if (settled || budgetController.signal.aborted) {
+        return safeFallback;
+      }
       if (zenResult.ok) {
+        settled = true;
         setLastProvider('zen', scopeKey);
         pushRecent(zenResult.text, cfg, scopeKey);
         recordLlmHit('chaos', 'zen', { scenario: key, scope: scopeKey.slice(0, 24) });
@@ -1664,6 +1697,7 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         }, 'Fun chaos');
       }
 
+      settled = true;
       setLastProvider('template', scopeKey);
       recordLlmHit('chaos', 'template', { scenario: key });
       pushRecent(safeFallback, cfg, scopeKey);
@@ -1678,6 +1712,9 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         }),
         new Promise((resolve) => {
           budgetTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            budgetController.abort(new Error('chaos-budget-timeout'));
             setLastProvider('template-timeout', scopeKey);
             recordLlmHit('chaos', 'template-timeout', { scenario: key });
             if (key === 'group_times') {
@@ -1693,8 +1730,12 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
       return result;
     } catch {
       if (budgetTimer) clearTimeout(budgetTimer);
-      setLastProvider('template', scopeKey);
-      recordLlmHit('chaos', 'template', { scenario: key });
+      if (!settled) {
+        settled = true;
+        budgetController.abort(new Error('chaos-cascade-error'));
+        setLastProvider('template', scopeKey);
+        recordLlmHit('chaos', 'template', { scenario: key });
+      }
       return safeFallback;
     }
   }
@@ -1724,6 +1765,9 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
           )
         );
 
+    const budgetController = new AbortController();
+    let settled = false;
+
     const cascade = async () => {
       // Zen — 3 retentativas (1 chamada + 3 retries = 4 totais) antes do template mockado.
       // Fallback Ollama descontinuado.
@@ -1731,8 +1775,13 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         simple: false,
         assault: true,
         maxRetries: DEFAULT_ZEN_MAX_RETRIES,
+        signal: budgetController.signal,
       });
+      if (settled || budgetController.signal.aborted) {
+        return safeFallback;
+      }
       if (zenResult.ok) {
+        settled = true;
         setLastProvider('zen', scopeKey);
         pushRecent(zenResult.text.slice(0, 120), cfg, scopeKey);
         recordLlmHit('assault', 'zen', { scenario: key });
@@ -1750,6 +1799,7 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         });
       }
 
+      settled = true;
       setLastProvider('template', scopeKey);
       recordLlmHit('assault', 'template', { scenario: key });
       return safeFallback;
@@ -1763,6 +1813,9 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
         }),
         new Promise((resolve) => {
           budgetTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            budgetController.abort(new Error('assault-budget-timeout'));
             setLastProvider('template-timeout', scopeKey);
             recordLlmHit('assault', 'template-timeout', { scenario: key });
             resolve(safeFallback);
@@ -1773,8 +1826,12 @@ Invente o gênero e o título. NÃO invente coins/saldo/%. ${
       return result;
     } catch {
       if (budgetTimer) clearTimeout(budgetTimer);
-      setLastProvider('template', scopeKey);
-      recordLlmHit('assault', 'template', { scenario: key });
+      if (!settled) {
+        settled = true;
+        budgetController.abort(new Error('assault-cascade-error'));
+        setLastProvider('template', scopeKey);
+        recordLlmHit('assault', 'template', { scenario: key });
+      }
       return safeFallback;
     }
   }

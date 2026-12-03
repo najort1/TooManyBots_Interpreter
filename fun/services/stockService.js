@@ -22,6 +22,7 @@ import {
   formatYieldHint,
 } from '../economy/dividends.js';
 import { getPublicBaseUrl } from '../utils/publicUrl.js';
+import { runInTransaction, txRollback, runIdempotent } from '../db/transaction.js';
 
 function numOr(v, fb) {
   const n = Number(v);
@@ -309,6 +310,7 @@ export function createStockService({
     qty,
     funConfig = {},
     now = Date.now(),
+    idempotencyKey = '',
   }) {
     const o = opts(funConfig);
     if (!o.enabled) return { ok: false, reason: 'disabled' };
@@ -322,89 +324,104 @@ export function createStockService({
     const q = Math.floor(Number(qty) || 0);
     if (q < o.minQty) return { ok: false, reason: 'min-qty', minQty: o.minQty };
 
-    const lastAt = stockRepository.getLastTradeAt(u, s);
-    if (o.cooldownMs > 0 && lastAt > 0 && now - lastAt < o.cooldownMs) {
-      return {
-        ok: false,
-        reason: 'cooldown',
-        retryInMs: o.cooldownMs - (now - lastAt),
-      };
-    }
+    const exec = () => {
+      const lastAt = stockRepository.getLastTradeAt(u, s);
+      if (o.cooldownMs > 0 && lastAt > 0 && now - lastAt < o.cooldownMs) {
+        return {
+          ok: false,
+          reason: 'cooldown',
+          retryInMs: o.cooldownMs - (now - lastAt),
+        };
+      }
 
-    ensureScope(s, now);
-    const quote = getQuoteHydrated(s, company.id, now);
-    const price = quote.price;
-    const cost = price * q;
+      ensureScope(s, now);
+      const quote = getQuoteHydrated(s, company.id, now);
+      const price = quote.price;
+      const cost = price * q;
 
-    const holding = stockRepository.getHolding(u, s, company.id);
-    const curQty = holding?.qty || 0;
-    if (curQty + q > o.maxQty) {
-      return {
-        ok: false,
-        reason: 'max-qty',
-        maxQty: o.maxQty,
-        holding: curQty,
-      };
-    }
+      const holding = stockRepository.getHolding(u, s, company.id);
+      const curQty = holding?.qty || 0;
+      if (curQty + q > o.maxQty) {
+        return {
+          ok: false,
+          reason: 'max-qty',
+          maxQty: o.maxQty,
+          holding: curQty,
+        };
+      }
 
-    const mtm = markToMarket(u, s, funConfig, now);
-    if (mtm + cost > o.maxPosition) {
-      return {
-        ok: false,
-        reason: 'max-position',
-        maxPosition: o.maxPosition,
-        markToMarket: mtm,
-        cost,
-      };
-    }
+      const mtm = markToMarket(u, s, funConfig, now);
+      if (mtm + cost > o.maxPosition) {
+        return {
+          ok: false,
+          reason: 'max-position',
+          maxPosition: o.maxPosition,
+          markToMarket: mtm,
+          cost,
+        };
+      }
 
-    const stats = repository.ensureUserRow(u, s, now);
-    const coins = Number(stats?.coins) || 0;
-    if (coins < cost) {
+      const stats = repository.ensureUserRow(u, s, now);
+      const coins = Number(stats?.coins) || 0;
+      if (coins < cost) {
+        return {
+          ok: false,
+          reason: 'insufficient-funds',
+          coins,
+          cost,
+          price,
+          qty: q,
+        };
+      }
+
+      const debited = repository.addCoins({
+        userJid: u,
+        scopeKey: s,
+        amount: -cost,
+        now,
+        reason: `stock-buy:${company.id}`,
+      });
+      if (!debited.ok) return txRollback({ ok: false, reason: 'spend-failed' });
+
+      const newQty = curQty + q;
+      const prevCostBasis = (holding?.avgCost || 0) * curQty;
+      const avgCost = Math.round((prevCostBasis + cost) / newQty);
+      stockRepository.setHolding({
+        userJid: u,
+        scopeKey: s,
+        companyId: company.id,
+        qty: newQty,
+        avgCost,
+        lastDividendAt: holding?.lastDividendAt || 0,
+        now,
+      });
+      stockRepository.setLastTradeAt(u, s, now);
+
       return {
-        ok: false,
-        reason: 'insufficient-funds',
-        coins,
-        cost,
-        price,
+        ok: true,
+        side: 'buy',
+        company,
         qty: q,
+        price,
+        cost,
+        holdingQty: newQty,
+        avgCost,
+        coins: debited.coins,
       };
-    }
-
-    const debited = repository.addCoins({
-      userJid: u,
-      scopeKey: s,
-      amount: -cost,
-      now,
-      reason: `stock-buy:${company.id}`,
-    });
-    if (!debited.ok) return { ok: false, reason: 'spend-failed' };
-
-    const newQty = curQty + q;
-    const prevCostBasis = (holding?.avgCost || 0) * curQty;
-    const avgCost = Math.round((prevCostBasis + cost) / newQty);
-    stockRepository.setHolding({
-      userJid: u,
-      scopeKey: s,
-      companyId: company.id,
-      qty: newQty,
-      avgCost,
-      lastDividendAt: holding?.lastDividendAt || 0,
-      now,
-    });
-    stockRepository.setLastTradeAt(u, s, now);
-
-    return {
-      ok: true,
-      side: 'buy',
-      company,
-      qty: q,
-      price,
-      cost,
-      holdingQty: newQty,
-      avgCost,
-      coins: debited.coins,
     };
+
+    return idempotencyKey
+      ? runIdempotent(
+          {
+            sources: [repository, stockRepository],
+            scopeKey: s,
+            operation: `stock-buy:${u}:${company.id}`,
+            idempotencyKey,
+            now,
+          },
+          exec
+        )
+      : runInTransaction([repository, stockRepository], exec);
   }
 
   function sell({
@@ -414,6 +431,7 @@ export function createStockService({
     qty,
     funConfig = {},
     now = Date.now(),
+    idempotencyKey = '',
   }) {
     const o = opts(funConfig);
     if (!o.enabled) return { ok: false, reason: 'disabled' };
@@ -427,78 +445,83 @@ export function createStockService({
     const q = Math.floor(Number(qty) || 0);
     if (q < o.minQty) return { ok: false, reason: 'min-qty', minQty: o.minQty };
 
-    const lastAt = stockRepository.getLastTradeAt(u, s);
-    if (o.cooldownMs > 0 && lastAt > 0 && now - lastAt < o.cooldownMs) {
-      return {
-        ok: false,
-        reason: 'cooldown',
-        retryInMs: o.cooldownMs - (now - lastAt),
-      };
-    }
+    const exec = () => {
+      const lastAt = stockRepository.getLastTradeAt(u, s);
+      if (o.cooldownMs > 0 && lastAt > 0 && now - lastAt < o.cooldownMs) {
+        return {
+          ok: false,
+          reason: 'cooldown',
+          retryInMs: o.cooldownMs - (now - lastAt),
+        };
+      }
 
-    const holding = stockRepository.getHolding(u, s, company.id);
-    const curQty = holding?.qty || 0;
-    if (curQty < q) {
-      return {
-        ok: false,
-        reason: 'insufficient-shares',
-        holding: curQty,
-        qty: q,
-      };
-    }
+      const holding = stockRepository.getHolding(u, s, company.id);
+      const curQty = holding?.qty || 0;
+      if (curQty < q) {
+        return {
+          ok: false,
+          reason: 'insufficient-shares',
+          holding: curQty,
+          qty: q,
+        };
+      }
 
-    ensureScope(s, now);
-    const quote = getQuoteHydrated(s, company.id, now);
-    const price = quote.price;
-    const proceeds = price * q;
+      ensureScope(s, now);
+      const quote = getQuoteHydrated(s, company.id, now);
+      const price = quote.price;
+      const proceeds = price * q;
 
-    stockRepository.setHolding({
-      userJid: u,
-      scopeKey: s,
-      companyId: company.id,
-      qty: curQty - q,
-      avgCost: holding?.avgCost || 0,
-      lastDividendAt: holding?.lastDividendAt || 0,
-      now,
-    });
-
-    const credited = repository.addCoins({
-      userJid: u,
-      scopeKey: s,
-      amount: proceeds,
-      now,
-      reason: `stock-sell:${company.id}`,
-    });
-    if (!credited.ok) {
-      // rollback holding
       stockRepository.setHolding({
         userJid: u,
         scopeKey: s,
         companyId: company.id,
-        qty: curQty,
+        qty: curQty - q,
         avgCost: holding?.avgCost || 0,
         lastDividendAt: holding?.lastDividendAt || 0,
         now,
       });
-      return { ok: false, reason: 'credit-failed' };
-    }
 
-    stockRepository.setLastTradeAt(u, s, now);
-    const costBasis = (holding?.avgCost || 0) * q;
-    const realized = proceeds - costBasis;
+      const credited = repository.addCoins({
+        userJid: u,
+        scopeKey: s,
+        amount: proceeds,
+        now,
+        reason: `stock-sell:${company.id}`,
+      });
+      if (!credited.ok) {
+        return txRollback({ ok: false, reason: 'credit-failed' });
+      }
 
-    return {
-      ok: true,
-      side: 'sell',
-      company,
-      qty: q,
-      price,
-      proceeds,
-      holdingQty: curQty - q,
-      avgCost: holding?.avgCost || 0,
-      realizedPnl: realized,
-      coins: credited.coins,
+      stockRepository.setLastTradeAt(u, s, now);
+      const costBasis = (holding?.avgCost || 0) * q;
+      const realized = proceeds - costBasis;
+
+      return {
+        ok: true,
+        side: 'sell',
+        company,
+        qty: q,
+        price,
+        proceeds,
+        holdingQty: curQty - q,
+        avgCost: holding?.avgCost || 0,
+        realizedPnl: realized,
+        coins: credited.coins,
+      };
     };
+
+    return idempotencyKey
+      ? runIdempotent(
+          {
+            sources: [repository, stockRepository],
+            scopeKey: s,
+            operation: `stock-sell:${u}:${company.id}`,
+            idempotencyKey,
+            now,
+          },
+          exec
+        )
+      : runInTransaction([repository, stockRepository], exec);
   }
 
   /**
@@ -539,40 +562,48 @@ export function createStockService({
         random,
       });
 
-      // marca o período mesmo em miss (evita re-roll a cada /carteira no mesmo dia)
-      stockRepository.setHolding({
-        userJid: u,
-        scopeKey: s,
-        companyId: h.companyId,
-        qty: h.qty,
-        avgCost: h.avgCost,
-        lastDividendAt: now,
-        now,
-      });
+      const outcome = runInTransaction([repository, stockRepository], () => {
+        // marca o período mesmo em miss (evita re-roll a cada /carteira no mesmo dia)
+        stockRepository.setHolding({
+          userJid: u,
+          scopeKey: s,
+          companyId: h.companyId,
+          qty: h.qty,
+          avgCost: h.avgCost,
+          lastDividendAt: now,
+          now,
+        });
 
-      if (!roll.pays || roll.yield <= 0) continue;
+        if (!roll.pays || roll.yield <= 0) return null;
 
-      const raw = Math.floor(h.qty * quote.price * roll.yield);
-      if (raw <= 0) continue;
-      const pay = Math.min(raw, remaining);
-      const credited = repository.addCoins({
-        userJid: u,
-        scopeKey: s,
-        amount: pay,
-        now,
-        reason: `stock-dividend:${h.companyId}`,
+        const raw = Math.floor(h.qty * quote.price * roll.yield);
+        if (raw <= 0) return null;
+        const pay = Math.min(raw, remaining);
+        const credited = repository.addCoins({
+          userJid: u,
+          scopeKey: s,
+          amount: pay,
+          now,
+          reason: `stock-dividend:${h.companyId}`,
+        });
+        if (!credited.ok) return txRollback(null);
+        return {
+          pay,
+          line: {
+            companyId: h.companyId,
+            name: company.name,
+            emoji: company.emoji,
+            amount: pay,
+            yield: roll.yield,
+            rare: roll.rare,
+          },
+        };
       });
-      if (!credited.ok) continue;
-      remaining -= pay;
-      total += pay;
-      lines.push({
-        companyId: h.companyId,
-        name: company.name,
-        emoji: company.emoji,
-        amount: pay,
-        yield: roll.yield,
-        rare: roll.rare,
-      });
+      if (outcome) {
+        remaining -= outcome.pay;
+        total += outcome.pay;
+        lines.push(outcome.line);
+      }
     }
 
     return { ok: true, total, lines };

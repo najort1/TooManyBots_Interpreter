@@ -42,6 +42,13 @@ export const ROOM_STATUS = Object.freeze({
   ABORTED: 'aborted',
 });
 
+export const GAME_PRIZE_LIMITS = Object.freeze({
+  MIN: 100,
+  DEFAULT: 1000,
+  MAX: 5000,
+  HARD_MAX: 50000,
+});
+
 /**
  * Gerenciador Central de Salas e Eventos de Jogos Multiplayer de Panelinhas.
  */
@@ -146,11 +153,17 @@ export function createGameManager({
     const currentTime = now();
     pruneExpiredRooms(currentTime);
 
+    const normalizedIsTest = Boolean(isTest);
+
     // Se já existir sala ativa no grupo, reaproveita ou fecha
     const existing = getActiveRoomByScope(scopeKey);
     if (existing) {
-      // Em modo de teste (isTest), se force=true ou se a sala anterior era de teste, substitui limpando a antiga
-      if (force || isTest || existing.isTest) {
+      // Sala de teste NUNCA pode derrubar ou sobrescrever uma sala real ativa
+      if (normalizedIsTest && !existing.isTest) {
+        return { ok: false, reason: 'real_room_active', room: publicRoomState(existing) };
+      }
+      // Em modo de teste (quando a anterior também é teste) ou force em sala real, substitui limpando a antiga
+      if (force || normalizedIsTest || existing.isTest) {
         cleanupRoom(existing);
         rooms.delete(existing.id);
       } else {
@@ -161,6 +174,24 @@ export function createGameManager({
     const roomId = generateRoomId();
     const startsAt = currentTime + Math.max(1, startInMinutes) * 60_000;
 
+    let finalPrize = 0;
+    let finalAnnounce = false;
+    if (!normalizedIsTest) {
+      const activeCfg = (typeof getConfig === 'function' ? getConfig() : null) || funConfig || {};
+      const configuredMax = Number(activeCfg.gameMaxPrize);
+      const effectiveMax = Math.min(
+        GAME_PRIZE_LIMITS.HARD_MAX,
+        Math.max(
+          GAME_PRIZE_LIMITS.MIN,
+          Number.isFinite(configuredMax) && configuredMax > 0 ? Math.floor(configuredMax) : GAME_PRIZE_LIMITS.MAX
+        )
+      );
+      const rawPrize = Number(prize);
+      const basePrize = Number.isFinite(rawPrize) && rawPrize > 0 ? Math.floor(rawPrize) : GAME_PRIZE_LIMITS.DEFAULT;
+      finalPrize = Math.min(effectiveMax, Math.max(GAME_PRIZE_LIMITS.MIN, basePrize));
+      finalAnnounce = Boolean(announce);
+    }
+
     const room = {
       id: roomId,
       scopeKey,
@@ -170,10 +201,10 @@ export function createGameManager({
       description: meta.description,
       minPlayers: meta.minPlayers,
       maxPlayers: meta.maxPlayers,
-      prize: Math.max(100, Math.floor(Number(prize) || 1000)),
+      prize: finalPrize,
       status: ROOM_STATUS.WAITING,
-      announce: Boolean(announce && !isTest),
-      isTest: Boolean(isTest),
+      announce: finalAnnounce,
+      isTest: normalizedIsTest,
       createdAt: currentTime,
       startsAt,
       finishedAt: null,
@@ -349,14 +380,15 @@ export function createGameManager({
     const room = getRoom(roomId);
     if (!room || room.status !== ROOM_STATUS.WAITING) return false;
 
-    // Checa se há pelo menos o mínimo de jogadores e pelo menos 2 panelinhas para competir
-    if (room.players.size < 2 || room.factions.size < 2) {
+    // Checa se há pelo menos o mínimo de jogadores (room.minPlayers) e pelo menos 2 panelinhas para competir
+    const minPlayers = Math.max(2, Number(room.minPlayers) || 4);
+    if (room.players.size < minPlayers || room.factions.size < 2) {
       room.status = ROOM_STATUS.ABORTED;
       room.finishedAt = now();
       const abortReason = room.factions.size < 2 ? 'insufficient_factions' : 'insufficient_players';
       const abortMessage = room.factions.size < 2
         ? 'A partida foi cancelada porque apenas uma panelinha se inscreveu. São necessárias pelo menos 2 panelinhas rivais para competir.'
-        : 'A partida foi cancelada por falta de jogadores suficientes.';
+        : `A partida foi cancelada por falta de jogadores suficientes (mínimo de ${minPlayers} participantes).`;
       room.abortReason = abortReason;
       room.abortMessage = abortMessage;
 
@@ -371,7 +403,7 @@ export function createGameManager({
           '',
           room.factions.size < 2
             ? '❌ *Motivo:* Apenas uma panelinha se inscreveu na sala. São necessárias pelo menos *2 panelinhas rivais* para haver disputa!'
-            : '❌ *Motivo:* Não houve jogadores suficientes para iniciar a partida (mínimo de 2 participantes).',
+            : `❌ *Motivo:* Não houve jogadores suficientes para iniciar a partida (mínimo de ${minPlayers} participantes).`,
           '',
           '💰 *Nenhuma premiação foi distribuída.* Fiquem atentos ao próximo evento no grupo!',
         ].join('\n');
@@ -431,8 +463,9 @@ export function createGameManager({
 
     room.winnerFaction = winningFaction;
 
-    // Premiação no cofre da panelinha
-    if (winningFaction && room.prize > 0 && factionRepository) {
+    // Premiação no cofre da panelinha (nunca credita em modo teste)
+    const prizePaid = (!room.isTest && winningFaction && room.prize > 0) ? room.prize : 0;
+    if (!room.isTest && winningFaction && room.prize > 0 && factionRepository) {
       try {
         if (typeof factionRepository.depositToVault === 'function') {
           factionRepository.depositToVault({
@@ -472,6 +505,7 @@ export function createGameManager({
       })),
       extraStats,
       prize: room.prize,
+      prizePaid,
     });
 
     // Envia anúncio de vitória no grupo do WhatsApp

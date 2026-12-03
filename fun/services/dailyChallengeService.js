@@ -28,6 +28,7 @@ import { resolveZenEndpoint } from '../llm/zenEndpoint.js';
 import { resolveZenTaskParams } from '../llm/zenTaskParams.js';
 import { isLlmFeatureEnabled, resolveLlmModel } from '../llm/llmGovernance.js';
 import { normalizeIdentityKey } from '../utils/identity.js';
+import { runInTransaction, txRollback } from '../db/transaction.js';
 
 const CHALLENGE_TYPES = [
   'guess_game',
@@ -117,6 +118,31 @@ function normalizeAnswer(s) {
     .replace(/[^a-z0-9\s]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function parseStrictIntAnswer(s) {
+  const trimmed = String(s ?? '').trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num)) return null;
+  return num === 0 ? 0 : num;
+}
+
+export function deduplicateByCanonicalKey(universe) {
+  const seen = new Set();
+  const deduped = [];
+  for (const item of Array.isArray(universe) ? universe : []) {
+    const rawKey = item?.key || item?.game || item?.riddle || item?.name || item?.word || '';
+    const key = normalizeAnswer(rawKey);
+    if (!key) {
+      deduped.push(item);
+      continue;
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(item);
+  }
+  return deduped;
 }
 
 /** filtra ano/edicao/subtitulo: "Call of Duty: Modern Warfare II (2022)" -> "Call of Duty" */
@@ -357,22 +383,23 @@ export function createDailyChallengeService(deps = {}) {
   /* ---------- dedup de conteudo ---------- */
 
   function pickNonRepeating(scopeKey, contentType, universe, memoryLimit) {
+    const uniqueUniverse = deduplicateByCanonicalKey(universe);
     const recent = repository.getRecentContent
       ? repository.getRecentContent(scopeKey, contentType, memoryLimit || 30)
       : [];
     const recentSet = new Set(recent.map((v) => normalizeAnswer(v)));
-    const available = universe.filter((item) => {
+    const available = uniqueUniverse.filter((item) => {
       const key = normalizeAnswer(item.key || item.game || item.riddle || item.name || item.word || '');
       return !recentSet.has(key);
     });
     let pool = available;
     if (pool.length === 0) {
-      const lastFew = new Set(recent.slice(0, Math.min(3, Math.max(1, universe.length - 1))).map(normalizeAnswer));
-      const filtered = universe.filter((item) => {
+      const lastFew = new Set(recent.slice(0, Math.min(3, Math.max(1, uniqueUniverse.length - 1))).map(normalizeAnswer));
+      const filtered = uniqueUniverse.filter((item) => {
         const key = normalizeAnswer(item.key || item.game || item.riddle || item.name || item.word || '');
         return !lastFew.has(key);
       });
-      pool = filtered.length > 0 ? filtered : universe;
+      pool = filtered.length > 0 ? filtered : uniqueUniverse;
     }
     return pickOne(pool, random);
   }
@@ -397,71 +424,113 @@ export function createDailyChallengeService(deps = {}) {
     return 'coins';
   }
 
-  function applyReward(userJid, scopeKey, rewardType, mult) {
+  function planReward(rewardType, mult) {
     const c = cfg();
     const m = Math.max(0, Number(mult) || 0);
-    try {
-      if (rewardType === 'boost_xp') {
-        const dur = Math.round((c.dailyChallengeRewardBoostXpDurationMs || 4 * 3600_000) * m);
-        if (effectsRepository?.setTimedEffect) {
-          effectsRepository.setTimedEffect({
-            userJid,
-            scopeKey,
-            effectKey: 'xp_boost',
-            durationMs: dur,
-            payload: { source: 'daily_challenge', mult: m },
-          });
-        }
-        return { type: rewardType, label: `${REWARD_LABEL.boost_xp} (${formatDuration(dur)})` };
-      }
-      if (rewardType === 'coins') {
-        const base = randomInt(
-          c.dailyChallengeRewardCoinsMin ?? 20,
-          c.dailyChallengeRewardCoinsMax ?? 50,
-          random
-        );
-        const amount = Math.max(1, Math.round(base * m));
-        if (statsRepository?.addCoins) {
-          statsRepository.addCoins({ userJid, scopeKey, amount, reason: 'daily_challenge' });
-        }
-        return { type: rewardType, label: `${amount} moedas`, value: amount };
-      }
-      if (rewardType === 'daily_bonus') {
-        const bonusMult = (c.dailyChallengeRewardDailyBonusMultiplier || 2) * m;
-        if (effectsRepository?.setTimedEffect) {
-          effectsRepository.setTimedEffect({
-            userJid,
-            scopeKey,
-            effectKey: 'daily_bonus',
-            durationMs: 36 * 3600_000,
-            payload: { multiplier: bonusMult, source: 'daily_challenge' },
-          });
-        }
-        return {
-          type: rewardType,
-          label: `${REWARD_LABEL.daily_bonus} (x${bonusMult.toFixed(2)})`,
-        };
-      }
-      if (rewardType === 'jackpot') {
-        const amount = Number(c.dailyChallengeRewardJackpotAmount) || 100;
-        if (statsRepository?.addCoins) {
-          statsRepository.addCoins({
-            userJid,
-            scopeKey,
-            amount,
-            reason: 'daily_challenge_jackpot',
-          });
-        }
-        return {
-          type: rewardType,
-          label: `${REWARD_EMOJI.jackpot} Jackpot! ${amount} moedas`,
-          value: amount,
-        };
-      }
-    } catch (err) {
-      log({ err: err?.message }, 'dailyChallenge applyReward fail');
+    if (rewardType === 'boost_xp') {
+      const dur = Math.round((c.dailyChallengeRewardBoostXpDurationMs || 4 * 3600_000) * m);
+      return {
+        type: rewardType,
+        dur,
+        mult: m,
+        value: 0,
+        label: `${REWARD_LABEL.boost_xp} (${formatDuration(dur)})`,
+      };
     }
-    return { type: rewardType, label: REWARD_LABEL[rewardType] || rewardType };
+    if (rewardType === 'coins') {
+      const base = randomInt(
+        c.dailyChallengeRewardCoinsMin ?? 20,
+        c.dailyChallengeRewardCoinsMax ?? 50,
+        random
+      );
+      const amount = Math.max(1, Math.round(base * m));
+      return {
+        type: rewardType,
+        amount,
+        value: amount,
+        label: `${amount} moedas`,
+      };
+    }
+    if (rewardType === 'daily_bonus') {
+      const extraBase = Math.max(0.25, (Number(c.dailyChallengeRewardDailyBonusMultiplier) || 2) - 1);
+      const bonusMult = Math.max(1.1, Number((1 + extraBase * m).toFixed(2)));
+      return {
+        type: rewardType,
+        bonusMult,
+        value: 0,
+        label: `${REWARD_LABEL.daily_bonus} (x${bonusMult.toFixed(2)})`,
+      };
+    }
+    if (rewardType === 'jackpot') {
+      const amount = Number(c.dailyChallengeRewardJackpotAmount) || 100;
+      return {
+        type: rewardType,
+        amount,
+        value: amount,
+        label: `${REWARD_EMOJI.jackpot} Jackpot! ${amount} moedas`,
+      };
+    }
+    return { type: rewardType, value: 0, label: REWARD_LABEL[rewardType] || rewardType };
+  }
+
+  function applyPlannedReward(userJid, scopeKey, plan, now = Date.now()) {
+    if (plan.type === 'boost_xp') {
+      if (effectsRepository?.setTimedEffect) {
+        effectsRepository.setTimedEffect({
+          userJid,
+          scopeKey,
+          effectKey: 'xp_boost',
+          durationMs: plan.dur,
+          payload: { source: 'daily_challenge', mult: plan.mult },
+          now,
+        });
+      }
+      return plan;
+    }
+    if (plan.type === 'coins') {
+      if (statsRepository?.addCoins) {
+        const res = statsRepository.addCoins({
+          userJid,
+          scopeKey,
+          amount: plan.amount,
+          reason: 'daily_challenge',
+          now,
+        });
+        if (!res?.ok) {
+          throw new Error('reward-credit-failed');
+        }
+      }
+      return plan;
+    }
+    if (plan.type === 'daily_bonus') {
+      if (effectsRepository?.setTimedEffect) {
+        effectsRepository.setTimedEffect({
+          userJid,
+          scopeKey,
+          effectKey: 'daily_bonus',
+          durationMs: 36 * 3600_000,
+          payload: { multiplier: plan.bonusMult, source: 'daily_challenge' },
+          now,
+        });
+      }
+      return plan;
+    }
+    if (plan.type === 'jackpot') {
+      if (statsRepository?.addCoins) {
+        const res = statsRepository.addCoins({
+          userJid,
+          scopeKey,
+          amount: plan.amount,
+          reason: 'daily_challenge_jackpot',
+          now,
+        });
+        if (!res?.ok) {
+          throw new Error('reward-credit-failed');
+        }
+      }
+      return plan;
+    }
+    return plan;
   }
 
   /* ---------- agendamento diario ---------- */
@@ -1126,7 +1195,7 @@ export function createDailyChallengeService(deps = {}) {
 
   async function launchMathPuzzle(scopeKey, now) {
     const puzzle = generateMathPuzzle(random);
-    const answer = normalizeAnswer(puzzle.answer);
+    const answer = String(puzzle.answer ?? '').trim();
     const data = {
       problemText: puzzle.problemText,
       hints: puzzle.hints,
@@ -1828,35 +1897,69 @@ export function createDailyChallengeService(deps = {}) {
 
     const normGuess = normalizeAnswer(guess);
     const correct =
-      isCorrectGuess(challenge, normGuess) ||
+      isCorrectGuess(challenge, normGuess, guess) ||
       (challenge.challengeType === QUIZ_CHALLENGE_TYPE && isWhoSaidItMention(challenge, mentionedJids));
 
-    repository.addAttempt({
-      challengeId: challenge.id,
-      userJid,
-      guess: String(guess || ''),
-      correct: correct ? 1 : 0,
-      now: ts,
-    });
-
     if (!correct) {
-      return { ok: false, message: buildWrongFeedback(challenge, normGuess) };
+      repository.addAttempt({
+        challengeId: challenge.id,
+        userJid,
+        guess: String(guess || ''),
+        correct: 0,
+        now: ts,
+      });
+      return { ok: false, message: buildWrongFeedback(challenge, normGuess, guess) };
     }
 
-    /* acertou — apenas primeiro ganha */
+    /* acertou — apenas primeiro ganha (conclusão + liquidação atômica) */
     const solveTimeMs = Math.max(0, ts - challenge.launchedAt);
     const solveTimeSec = Math.max(0, Math.round(solveTimeMs / 1000));
     const rewardType = pickRewardType();
     const mult = computeSpeedMultiplier(solveTimeSec, c.dailyChallengeSpeedBonus);
-    const reward = applyReward(userJid, scopeKey, rewardType, mult);
-    repository.completeChallenge(
-      challenge.id,
-      userJid,
-      reward.type,
-      reward.value || 0,
-      solveTimeSec,
-      ts
-    );
+    const rewardPlan = planReward(rewardType, mult);
+
+    let txResult;
+    try {
+      txResult = runInTransaction([repository, statsRepository, effectsRepository], () => {
+        // A tentativa correta entra na MESMA transação da conclusão + prêmio:
+        // se o crédito falhar (rollback), a contagem de tentativas também é
+        // revertida e o usuário pode tentar de novo quando o banco recuperar.
+        repository.addAttempt({
+          challengeId: challenge.id,
+          userJid,
+          guess: String(guess || ''),
+          correct: 1,
+          now: ts,
+        });
+        const claim = repository.completeChallenge(
+          challenge.id,
+          userJid,
+          rewardPlan.type,
+          rewardPlan.value || 0,
+          solveTimeSec,
+          ts
+        );
+        const changes = claim?.changes ?? (claim?.completed ? 1 : 0);
+        if (changes !== 1) {
+          txRollback({ won: false, reason: 'already-completed' });
+        }
+        const applied = applyPlannedReward(userJid, scopeKey, rewardPlan, ts);
+        return { won: true, reward: applied };
+      });
+    } catch (err) {
+      log({ err: err?.message }, 'dailyChallenge settle fail');
+      return {
+        ok: false,
+        error: true,
+        message: 'Erro ao registrar conclusao do desafio. Tente novamente!',
+      };
+    }
+
+    if (!txResult?.won) {
+      return { ok: false, message: 'O desafio ja foi encerrado! Alguem ja acertou.' };
+    }
+
+    const reward = txResult.reward;
     const name = (gcdn || getContactDisplayName)(userJid) || 'alguem';
 
     /* Pokemon: revela a imagem colorida ao acertar. */
@@ -1884,7 +1987,28 @@ export function createDailyChallengeService(deps = {}) {
     };
   }
 
-  function isCorrectGuess(challenge, normGuess) {
+  function isCorrectGuess(challenge, normGuess, rawGuess) {
+    if (challenge?.challengeType === 'math_puzzle') {
+      const guessInt = parseStrictIntAnswer(rawGuess !== undefined ? rawGuess : normGuess);
+      if (guessInt === null) return false;
+      const expectedInt = parseStrictIntAnswer(challenge.answer ?? challenge.challengeData?.answer);
+      if (expectedInt !== null && guessInt === expectedInt) return true;
+      const data = challenge.challengeData || {};
+      if (Array.isArray(data.aliases)) {
+        for (const a of data.aliases) {
+          const aliasInt = parseStrictIntAnswer(a);
+          if (aliasInt !== null && guessInt === aliasInt) return true;
+        }
+      }
+      if (Array.isArray(data.answers)) {
+        for (const a of data.answers) {
+          const ansInt = parseStrictIntAnswer(a);
+          if (ansInt !== null && guessInt === ansInt) return true;
+        }
+      }
+      return false;
+    }
+
     if (!normGuess) return false;
     if (normalizeAnswer(challenge.answer) === normGuess) return true;
     const data = challenge.challengeData || {};
@@ -1901,7 +2025,17 @@ export function createDailyChallengeService(deps = {}) {
     return false;
   }
 
-  function buildWrongFeedback(challenge, normGuess) {
+  function buildWrongFeedback(challenge, normGuess, rawGuess) {
+    if (challenge?.challengeType === 'math_puzzle') {
+      const g = String(rawGuess ?? normGuess ?? '').trim();
+      const target = String(displayAnswer(challenge) ?? '').trim();
+      if (g === target) return '❌ Resposta incorreta. Tente novamente!';
+      const dist = levenshteinDistance(g, target);
+      if (dist > 0 && dist <= 1 && g.length === target.length && g.startsWith('-') === target.startsWith('-')) {
+        return '🔥 Voce passou muito perto! Tente novamente.';
+      }
+      return '❌ Resposta incorreta. Tente novamente!';
+    }
     const target = normalizeAnswer(displayAnswer(challenge));
     const dist = levenshteinDistance(normGuess, target);
     if (dist > 0 && dist <= 2) {

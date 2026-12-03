@@ -39,11 +39,23 @@ const VALID_LEVELS = new Set(['ok', 'info', 'warn', 'error']);
 
 /** Palavras/regex de conteúdo sensível — descartadas do detail. */
 const NSFW_HINTS = /\b(nsfw|porn|xxx|erotic|explicit|nude)\b/i;
-const PII_HINTS = /\d{6,}@s\.whatsapp\.net|@lid\b/i;
+const PERSONAL_JID_RE = /@(s\.whatsapp\.net|lid|c\.us)\b/i;
+const PII_HINTS = /(@s\.whatsapp\.net|@lid|@c\.us)\b/i;
+
+function redactPersonalLocal(local) {
+  const s = String(local || '');
+  if (s.length <= 2) return '***';
+  if (s.length <= 4) return `…${s.slice(-1)}`;
+  const keepTail = Math.min(4, Math.floor(s.length / 2));
+  return `…${s.slice(-keepTail)}`;
+}
 
 /**
- * Trunca um JID de grupo para exibição segura (FR-015).
+ * Trunca um JID de grupo para exibição segura (FR-015) e redige JIDs pessoais
+ * (@s.whatsapp.net, @lid, @c.us) de qualquer comprimento.
  * Ex.: `120363abc…5678@g.us` → `…5678@g.us`
+ *      `5511999998888@s.whatsapp.net` → `…8888@s.whatsapp.net`
+ *      `123@lid` → `…3@lid`
  * @param {string} jid
  * @param {number} [head=4]
  * @param {number} [tail=8]
@@ -54,20 +66,22 @@ export function truncateJid(jid, head = 4, tail = 8) {
   const at = s.indexOf('@');
   const domain = at > 0 ? s.slice(at) : '';
   const local = at > 0 ? s.slice(0, at) : s;
+  if (PERSONAL_JID_RE.test(domain)) {
+    return `${redactPersonalLocal(local)}${domain}`;
+  }
   if (local.length <= head + tail) return s;
   return `…${local.slice(-tail)}${domain}`;
 }
 
 /**
- * Sanitiza o scope: se for um JID de grupo (termina em @g.us), trunca;
- * se for nome amigável (sem @), mantém.
+ * Sanitiza o scope: se for um JID de grupo (termina em @g.us) ou JID pessoal,
+ * trunca/redige; se for nome amigável (sem @), mantém.
  * @param {string|null|undefined} scope
  */
 export function sanitizeScope(scope) {
   const s = String(scope ?? '').trim();
   if (!s) return null;
-  if (s.includes('@g.us')) return truncateJid(s);
-  if (s.includes('@s.whatsapp.net') || s.includes('@lid')) return truncateJid(s);
+  if (s.includes('@g.us') || PERSONAL_JID_RE.test(s)) return truncateJid(s);
   return s;
 }
 

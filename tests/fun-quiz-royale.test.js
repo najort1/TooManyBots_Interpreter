@@ -220,10 +220,11 @@ describe('Quiz Royale das Panelinhas (Engine & Integration)', () => {
     });
 
     assert.equal(res1.ok, true);
-    assert.equal(res1.isCorrect, true);
-    // Pontos individuais = 100 base + bônus velocidade (14/15 * 50 = 47)
-    assert.ok(res1.pointsEarned >= 140, `Pontos com bônus devem ser >= 140, recebido: ${res1.pointsEarned}`);
-    assert.equal(player1.score, res1.pointsEarned);
+    assert.equal(res1.accepted, true);
+    // F15: durante a fase de pergunta, não vaza isCorrect nem pointsEarned na resposta do voto
+    assert.equal(res1.isCorrect, undefined);
+    assert.equal(res1.pointsEarned, undefined);
+    assert.equal(player1.score, 0, 'Score individual não vaza durante a pergunta');
 
     // Na nova arquitetura, o score da panelinha NÃO sobe no meio da pergunta (evita vazamento em tempo real)
     // Ele será computado no momento da revelação pela média dos membros elegíveis
@@ -251,8 +252,31 @@ describe('Quiz Royale das Panelinhas (Engine & Integration)', () => {
     });
 
     assert.equal(res2.ok, true);
-    assert.equal(res2.isCorrect, false);
-    assert.equal(res2.pointsEarned, 0);
+    assert.equal(res2.accepted, true);
+    assert.equal(res2.isCorrect, undefined);
+    assert.equal(res2.pointsEarned, undefined);
+    assert.equal(player2.score, 0);
+
+    // 6. Jogadores 3 e 4 respondem para acionar a fase de revelação e validar bônus de velocidade
+    const player3 = Array.from(room.players.values())[2];
+    const player4 = Array.from(room.players.values())[3];
+    await engine.handleAction(
+      { userJid: player3.userJid, username: player3.username, faction: player3.faction },
+      { action: 'answer', questionIndex: 0, choiceIndex: wrongChoice }
+    );
+    await engine.handleAction(
+      { userJid: player4.userJid, username: player4.username, faction: player4.faction },
+      { action: 'answer', questionIndex: 0, choiceIndex: wrongChoice }
+    );
+
+    assert.equal(engine.getPhase(), QUIZ_PHASES.REVEAL);
+    const revealState = engine.getPublicState();
+    const p1Answer = revealState.roundStats?.answers?.find((a) => a.userJid === player1.userJid);
+    assert.ok(p1Answer, 'Resposta do jogador 1 deve aparecer na revelação');
+    assert.equal(p1Answer.isCorrect, true);
+    // Pontos individuais = 100 base + bônus velocidade (14/15 * 50 = 47)
+    assert.ok(p1Answer.pointsEarned >= 140, `Pontos com bônus devem ser >= 140, recebido: ${p1Answer.pointsEarned}`);
+    assert.equal(player1.score, p1Answer.pointsEarned);
     assert.equal(player2.score, 0);
 
     engine.cleanup();

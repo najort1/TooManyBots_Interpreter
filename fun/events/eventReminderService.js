@@ -15,6 +15,38 @@ function fallbackReminder(event, reminderKind) {
   return lines.join('\n');
 }
 
+const REMINDER_KIND_CONFIG_KEYS = {
+  three_days: 'groupEventReminderThreeDaysEnabled',
+  three_hours: 'groupEventReminderThreeHoursEnabled',
+};
+
+/**
+ * Um tipo de lembrete é "habilitado" quando o flag global de funConfig não o
+ * desliga explicitamente. Tipos custom (custom::<key>) seguem o flag próprio,
+ * com default habilitado para preservar o comportamento histórico.
+ */
+export function isReminderKindEnabled(reminderKind, funConfig = {}) {
+  const kind = text(reminderKind);
+  if (!kind) return false;
+  const configKey = REMINDER_KIND_CONFIG_KEYS[kind];
+  if (configKey) return funConfig[configKey] !== false;
+  if (kind.startsWith('custom::') || kind === 'custom') return funConfig.groupEventReminderCustomEnabled !== false;
+  return true;
+}
+
+/**
+ * Lista de tipos habilitados para alimentar o filtro SQL de listDueReminders.
+ * Quando todos os tipos estão desligados a lista volta vazia e o repositório
+ * responde [] sem consultar o banco.
+ */
+export function resolveEnabledReminderTypes(funConfig = {}) {
+  const types = [];
+  if (funConfig.groupEventReminderThreeDaysEnabled !== false) types.push('three_days');
+  if (funConfig.groupEventReminderThreeHoursEnabled !== false) types.push('three_hours');
+  if (funConfig.groupEventReminderCustomEnabled !== false) types.push('custom');
+  return types;
+}
+
 export function createEventReminderService({ eventRepository, personaService = null, getLogger = () => null } = {}) {
   if (!eventRepository) throw new Error('[eventReminderService] eventRepository required');
   const logger = getLogger();
@@ -54,15 +86,32 @@ export function createEventReminderService({ eventRepository, personaService = n
     if (funConfig.groupEventsEnabled === false) return [];
     if (!sock || typeof sendText !== 'function') return [];
 
+    // O filtro de tipos desligados vai para o SQL (antes do LIMIT): um lote cheio
+    // de tipos desabilitados não pode consumir as vagas e bloquear os habilitados.
+    const enabledTypes = resolveEnabledReminderTypes(funConfig);
+    if (!enabledTypes.length) return [];
     const due = eventRepository.listDueReminders({
       scopeKey: scope,
       now,
       limit: funConfig.groupEventReminderBatchSize,
+      enabledTypes,
     });
     const results = [];
     for (const entry of due) {
       const { event, reminder } = entry;
       if (event.status !== 'active') {
+        continue;
+      }
+      // Defesa em profundidade: repositórios que não aplicam `enabledTypes` na
+      // query podem devolver um tipo desligado. Ele sai da fila (skipped) em vez
+      // de reocupar o lote em todo tick.
+      if (!isReminderKindEnabled(reminder.reminderKind, funConfig)) {
+        eventRepository.skipReminder?.({
+          eventId: reminder.eventId,
+          reminderKind: reminder.reminderKind,
+          reason: 'reminder-kind-disabled',
+          now,
+        });
         continue;
       }
       const claimed = eventRepository.claimReminder({

@@ -168,7 +168,9 @@ export function snapshotBingoPlayers(players, drawn) {
  * @param {{ houseEdge?: number }} [opts]
  */
 export function resolveBingoRound(players, drawn, pot, opts = {}) {
-  const edge = Math.min(0.2, Math.max(0, Number(opts.houseEdge) ?? BINGO_DEFAULTS.houseEdge));
+  const rawEdge = opts?.houseEdge;
+  const parsedEdge = rawEdge === undefined || rawEdge === null ? BINGO_DEFAULTS.houseEdge : Number(rawEdge);
+  const edge = Math.min(0.2, Math.max(0, Number.isFinite(parsedEdge) ? parsedEdge : BINGO_DEFAULTS.houseEdge));
   const rawPot = Math.max(0, Math.floor(Number(pot) || 0));
   const netPot = Math.max(0, Math.floor(rawPot * (1 - edge)));
   const drawnList = (Array.isArray(drawn) ? drawn : []).map((n) => Math.floor(Number(n) || 0)).filter((n) => n > 0);

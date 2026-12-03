@@ -114,6 +114,15 @@ export function createFunSoundSystemRepository({ getDatabase = getDb } = {}) {
     return result.changes ? getTrack(trackId) : null;
   }
 
+  function countActive(scopeKey) {
+    ensureSchema();
+    const row = database().prepare(`
+      SELECT COUNT(*) AS n FROM ${ANALYTICS_SCHEMA}.fun_sound_queue
+      WHERE scope_key = ? AND status IN ('playing', 'queued')
+    `).get(String(scopeKey || ''));
+    return Number(row?.n || 0);
+  }
+
   function nextQueued(scopeKey) {
     ensureSchema();
     return mapTrack(database().prepare(`SELECT * FROM ${ANALYTICS_SCHEMA}.fun_sound_queue WHERE scope_key = ? AND status = 'queued' ORDER BY added_at ASC, id ASC LIMIT 1`).get(String(scopeKey || '')));
@@ -124,5 +133,5 @@ export function createFunSoundSystemRepository({ getDatabase = getDb } = {}) {
     return database().transaction(operation)();
   }
 
-  return { ensureSchema, ensureState, getState, getTrack, getCurrent, listActive, appendTrack, startTrack, finishCurrent, setDuration, nextQueued, transaction };
+  return { ensureSchema, ensureState, getState, getTrack, getCurrent, listActive, countActive, appendTrack, startTrack, finishCurrent, setDuration, nextQueued, transaction };
 }

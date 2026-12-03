@@ -2,7 +2,7 @@ import { isFunCommandText, parseFunCommand, routeFunCommand } from '../commands/
 import { formatLevelUp } from '../formatters/rankCard.js';
 import { isUserJid } from '../../runtime/contactUtils.js';
 import { getFunGroupWhitelistSet } from '../config.js';
-import { FUN_PUBLIC_GROUP_COMMANDS } from '../constants.js';
+import { FUN_COMMANDS, FUN_PUBLIC_GROUP_COMMANDS } from '../constants.js';
 import { isWorldQuietHours } from '../utils/worldQuietHours.js';
 import {
   createUserFormatter,
@@ -25,8 +25,140 @@ import {
 } from '../commands/helpers/announceAchievements.js';
 import { checkPurgaAssaultWin } from '../services/chaosEventService.js';
 
-const reportDebug = (hypothesisId, location, msg, data = {}) => { void Promise.resolve().then(() => fetch(process.env.DEBUG_SERVER_URL || 'http://127.0.0.1:7777/event', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: process.env.DEBUG_SESSION_ID || 'persona-runtime-signals', runId: 'pre-fix', hypothesisId, location, msg: `[DEBUG] ${msg}`, data, ts: Date.now() }) })).catch(() => {}); };
-const jidDomain = (jid) => String(jid || '').includes('@') ? `@${String(jid).split('@').pop()}` : '';
+/**
+ * Comandos que podem ser atendidos no privado (DM) e que, por isso, exigem
+ * membership verificado AO VIVO (`forceRefresh: true`) antes de qualquer
+ * mutação ou de qualquer link pessoal ser gerado.
+ *
+ * Critério de entrada — qualquer comando admitido em DM que:
+ *   1. altere moedas (ganho, gasto, aposta, prêmio, multa, taxa);
+ *   2. grave/invalide cooldown, efeito, cargo, emprego ou inventário/ativo;
+ *   3. emita link pessoal/sensível;
+ *   4. consuma/quente estado econômico compartilhado do escopo.
+ *
+ * Regra de manutenção: se o comando NÃO está em `FUN_PUBLIC_GROUP_COMMANDS`,
+ * ele roda no privado e DEVE constar aqui quando satisfizer algum critério.
+ * `getDmSensitiveCommandIds()` + o teste de cobertura em
+ * `tests/fun-dm.test.js` impedem que um comando econômico novo entre na fila
+ * de DM sem essa verificação.
+ */
+export const DM_SENSITIVE_COMMANDS = new Set(
+  [
+    FUN_COMMANDS.PAY,
+    FUN_COMMANDS.DAILY,
+    FUN_COMMANDS.COINS,
+    FUN_COMMANDS.SHOP,
+    FUN_COMMANDS.BUY,
+    FUN_COMMANDS.TITLE,
+    FUN_COMMANDS.BAZAAR,
+    FUN_COMMANDS.SELL_ITEM,
+    FUN_COMMANDS.BUY_COLLECTIBLE,
+    FUN_COMMANDS.REPAIR_ITEM,
+    FUN_COMMANDS.MARKET_EVENT,
+    FUN_COMMANDS.BOLSA,
+    FUN_COMMANDS.CARTEIRA,
+    FUN_COMMANDS.PROPERTY,
+    FUN_COMMANDS.COLLECT,
+    FUN_COMMANDS.ROULETTE,
+    FUN_COMMANDS.SLOT,
+    FUN_COMMANDS.JACKPOT,
+    FUN_COMMANDS.DICE_DUEL,
+    FUN_COMMANDS.CRASH,
+    FUN_COMMANDS.CASHOUT,
+    FUN_COMMANDS.BLACKJACK,
+    FUN_COMMANDS.HIT,
+    FUN_COMMANDS.STAND,
+    FUN_COMMANDS.TOURNAMENT,
+    FUN_COMMANDS.BINGO,
+    FUN_COMMANDS.FLIP,
+    FUN_COMMANDS.BET,
+    FUN_COMMANDS.LUCKY,
+    FUN_COMMANDS.BOUNTY,
+    FUN_COMMANDS.ASSAULT,
+    FUN_COMMANDS.FACTION,
+    FUN_COMMANDS.CARTAS,
+    FUN_COMMANDS.RESIGN,
+    FUN_COMMANDS.JOB,
+    FUN_COMMANDS.HOUSE,
+    FUN_COMMANDS.AVATAR,
+    FUN_COMMANDS.CAR,
+    FUN_COMMANDS.MY_CAR,
+  ].filter(Boolean)
+);
+
+/** Ids ordenados — auditoria/testes do conjunto de comandos sensíveis em DM. */
+export function getDmSensitiveCommandIds() {
+  return [...DM_SENSITIVE_COMMANDS].sort();
+}
+
+/**
+ * Comandos que o pipeline admite no privado: qualquer comando conhecido fora de
+ * `FUN_PUBLIC_GROUP_COMMANDS` (os de grupo são recusados em DM) mais o próprio
+ * `/grupo`, que existe para escolher o escopo do privado.
+ */
+export function getDmAdmittedCommandIds() {
+  return Object.values(FUN_COMMANDS)
+    .filter((id) => id && (id === FUN_COMMANDS.GROUP_SCOPE || !FUN_PUBLIC_GROUP_COMMANDS.has(id)))
+    .sort();
+}
+
+/**
+ * Comandos admitidos em DM que alteram economia/emprego/ativos e por isso não
+ * podem ficar fora de `DM_SENSITIVE_COMMANDS`.
+ */
+export function getDmEconomicCommandIds() {
+  return [
+    FUN_COMMANDS.PAY,
+    FUN_COMMANDS.DAILY,
+    FUN_COMMANDS.COINS,
+    FUN_COMMANDS.SHOP,
+    FUN_COMMANDS.BUY,
+    FUN_COMMANDS.TITLE,
+    FUN_COMMANDS.BAZAAR,
+    FUN_COMMANDS.SELL_ITEM,
+    FUN_COMMANDS.BUY_COLLECTIBLE,
+    FUN_COMMANDS.REPAIR_ITEM,
+    FUN_COMMANDS.MARKET_EVENT,
+    FUN_COMMANDS.BOLSA,
+    FUN_COMMANDS.CARTEIRA,
+    FUN_COMMANDS.PROPERTY,
+    FUN_COMMANDS.COLLECT,
+    FUN_COMMANDS.ROULETTE,
+    FUN_COMMANDS.SLOT,
+    FUN_COMMANDS.JACKPOT,
+    FUN_COMMANDS.DICE_DUEL,
+    FUN_COMMANDS.CRASH,
+    FUN_COMMANDS.CASHOUT,
+    FUN_COMMANDS.BLACKJACK,
+    FUN_COMMANDS.HIT,
+    FUN_COMMANDS.STAND,
+    FUN_COMMANDS.TOURNAMENT,
+    FUN_COMMANDS.BINGO,
+    FUN_COMMANDS.FLIP,
+    FUN_COMMANDS.BET,
+    FUN_COMMANDS.LUCKY,
+    FUN_COMMANDS.BOUNTY,
+    FUN_COMMANDS.ASSAULT,
+    FUN_COMMANDS.FACTION,
+    FUN_COMMANDS.CARTAS,
+    FUN_COMMANDS.RESIGN,
+    FUN_COMMANDS.JOB,
+    FUN_COMMANDS.HOUSE,
+    FUN_COMMANDS.AVATAR,
+    FUN_COMMANDS.CAR,
+    FUN_COMMANDS.MY_CAR,
+  ]
+    .filter(Boolean)
+    .sort();
+}
+
+function redactScopeForLog(scopeKey = '') {
+  const s = String(scopeKey || '').trim();
+  if (!s) return 'none';
+  const at = s.indexOf('@');
+  if (at <= 4) return at > 0 ? `***${s.slice(at)}` : '***';
+  return `${s.slice(0, 4)}***${s.slice(at)}`;
+}
 
 /**
  * Respostas no privado desabilitadas por padrão (ban/spam do WhatsApp).
@@ -329,15 +461,30 @@ export async function handleFunIncomingMessage(deps, ctx) {
       scope.reason = `dm-${parsedCommand.command}`;
     } else if (membershipService?.resolveDmScope && prefsRepository) {
       const prefs = prefsRepository.get(userJid);
+      const isSensitiveDmCommand = Boolean(
+        parsedCommand?.command && DM_SENSITIVE_COMMANDS.has(parsedCommand.command)
+      );
       const dm = await membershipService.resolveDmScope({
         sock,
         userJid,
         funConfig,
         preferredScopeKey: prefs.preferredScopeKey,
         lastGroupJid: prefs.lastGroupJid,
+        forceRefresh: isSensitiveDmCommand,
       });
 
       if (!dm.ok) {
+        if (dm.reason === 'membership-check-failed') {
+          await replyDmEarly(
+            'Não foi possível validar sua participação no grupo agora. Tente novamente em instantes.'
+          );
+          return {
+            handled: true,
+            skipFlows: true,
+            reason: 'membership-check-failed',
+            isDm: true,
+          };
+        }
         if (dm.reason === 'need-group-pick') {
           const lines = [
             'Você está em *vários* grupos liberados.',
@@ -917,13 +1064,22 @@ export async function handleFunIncomingMessage(deps, ctx) {
         const groupSettings = groupRepository?.getGroupSettings
           ? groupRepository.getGroupSettings(scope.scopeKey)
           : null;
-        getLogger?.()?.info?.(
-          '[persona-debug] tryRespond chamado scope=%s text=%j mentionedJids=%j quoted=%j msgType=%s settingsPersona=%s',
-          scope.scopeKey, String(text || '').slice(0, 80), mentionedJids, quotedParticipant, messageType, groupSettings?.personaEnabled
-        );
-        // #region debug-point persona-runtime-D
-        reportDebug('D', 'pipeline.before-personaService.tryRespond', 'tentativa de persona', { isGroup: Boolean(isGroup), scopeDomain: jidDomain(scope.scopeKey), isCommand: Boolean(isCommand), messageType: String(messageType || ''), mentionedCount: mentionedJids.length, mentionedDomains: [...new Set(mentionedJids.map(jidDomain).filter(Boolean))], hasQuotedParticipant: Boolean(quotedParticipant), quotedDomain: jidDomain(quotedParticipant), hasQuotedMessageId: Boolean(quotedMessageId), groupPersonaEnabled: groupSettings?.personaEnabled, sockUser: { id: Boolean(sock?.user?.id), lid: Boolean(sock?.user?.lid), pn: Boolean(sock?.user?.pn), jid: Boolean(sock?.user?.jid) } });
-        // #endregion
+        if (process.env.FUN_PERSONA_DEBUG_LOG === '1') {
+          getLogger?.()?.info?.(
+            '[persona-debug] tryRespond chamado scope=%s text=%j mentionedJids=%j quoted=%j msgType=%s settingsPersona=%s',
+            scope.scopeKey, String(text || '').slice(0, 80), mentionedJids, quotedParticipant, messageType, groupSettings?.personaEnabled
+          );
+        } else {
+          getLogger?.()?.info?.(
+            '[persona] tryRespond scope=%s textLength=%d mentionCount=%d hasQuote=%s msgType=%s settingsPersona=%s',
+            redactScopeForLog(scope.scopeKey),
+            String(text || '').length,
+            Array.isArray(mentionedJids) ? mentionedJids.length : 0,
+            Boolean(quotedParticipant),
+            messageType,
+            groupSettings?.personaEnabled
+          );
+        }
         void personaService.tryRespond({
           scopeKey: scope.scopeKey,
           text,
@@ -965,17 +1121,11 @@ export async function handleFunIncomingMessage(deps, ctx) {
               now: Date.now(),
             });
           }
-          // #region debug-point persona-runtime-D-result
-          reportDebug('D', 'pipeline.personaService.tryRespond.result', 'resultado da persona', { responded: Boolean(r?.responded), reason: String(r?.reason || ''), usedFallback: Boolean(r?.usedFallback) });
-          // #endregion
           getLogger?.()?.info?.(
             '[persona-debug] tryRespond resultado responded=%s reason=%s usedFallback=%s',
             r?.responded, r?.reason, r?.usedFallback
           );
         }).catch((err) => {
-          // #region debug-point persona-runtime-E-result-error
-          reportDebug('E', 'pipeline.personaService.tryRespond.error', 'erro da persona', { errorName: String(err?.name || 'Error') });
-          // #endregion
           getLogger?.()?.warn?.('[persona-debug] tryRespond erro: %s', String(err?.message || err));
           // persona nunca quebra o pipeline
         });

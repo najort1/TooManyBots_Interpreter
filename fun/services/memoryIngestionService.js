@@ -33,12 +33,17 @@ export function createMemoryIngestionService({ conversationMemoryRepository, get
       const factKey = `preference:${subject}`;
       const existing = conversationMemoryRepository.listRankable({ scopeKey, now, limit: 200 })
         .find((item) => item.subjectUserJid === authorJid && item.factKey === factKey && item.factText === `${match[1].toLowerCase()}:${subject}`);
+      const nextConfirmationLevel = explicit
+        ? (existing?.confirmationLevel === 'explicit' || existing?.confirmationLevel === 'corroborated' || existing?.confirmationLevel === 'confirmed'
+          ? 'corroborated'
+          : 'explicit')
+        : existing?.confirmationLevel;
       memory = existing
         ? conversationMemoryRepository.reinforce({
           scopeKey,
           id: existing.id,
           confidence: explicit ? 1 : Math.max(existing.confidence, 0.45),
-          confirmationLevel: explicit && existing.confirmationLevel === 'explicit' ? 'corroborated' : existing.confirmationLevel,
+          confirmationLevel: nextConfirmationLevel,
           now,
         })
         : conversationMemoryRepository.create({

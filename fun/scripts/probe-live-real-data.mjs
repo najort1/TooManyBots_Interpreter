@@ -1,6 +1,11 @@
 /**
- * Live probe: Zen + dados reais do analytics.db (lore, stats, casamentos, cassino).
- * node fun/scripts/probe-live-real-data.mjs
+ * Probe: Zen + lore (usa fixtures sintéticas e modo offline por padrão).
+ * Para ler analytics.db real, exige --allow-real-data --group <groupJid>.
+ * Para enviar prompts ao LLM, exige --live-llm (e valida endpoint loopback/allowlist).
+ *
+ * Uso:
+ *   node fun/scripts/probe-live-real-data.mjs
+ *   node fun/scripts/probe-live-real-data.mjs --allow-real-data --group 120363390006674987@g.us --live-llm
  */
 import fs from 'fs';
 import path from 'path';
@@ -10,106 +15,143 @@ import { resolveFunConfig } from '../config.js';
 import { createFlavorService } from '../llm/flavorService.js';
 import { openaiChatComplete } from '../llm/openaiClient.js';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const raw = JSON.parse(fs.readFileSync(path.join(root, 'fun', 'config.user.json'), 'utf8'));
-const cfg = resolveFunConfig(raw);
-const dataDir = cfg.dataDir || path.join(root, 'data', 'fun');
-const analyticsPath = path.join(dataDir, 'analytics.db');
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
-console.log('=== LIVE PROBE (dados reais analytics.db) ===');
-console.log({
-  zenBaseUrl: cfg.zenBaseUrl,
-  zenModel: cfg.zenModel,
-  analyticsPath,
-  exists: fs.existsSync(analyticsPath),
-});
-
-try {
-  const t0 = Date.now();
-  const ping = await openaiChatComplete({
-    baseUrl: cfg.zenBaseUrl,
-    model: cfg.zenModel,
-    system: 'Responda só a palavra ok',
-    prompt: 'ping',
-    timeoutMs: 45_000,
-    maxTokens: 32,
-    sendSamplingParams: false,
-  });
-  console.log('zen ping', Date.now() - t0 + 'ms', JSON.stringify(String(ping).slice(0, 80)));
-} catch (e) {
-  console.error('ZEN OFFLINE:', e.message);
-  process.exit(1);
+export function normalizeGroupScope(rawGroup) {
+  const trimmed = String(rawGroup || '').trim();
+  if (!trimmed) return '';
+  return trimmed.includes('@') ? trimmed : `${trimmed}@g.us`;
 }
 
-const db = new Database(analyticsPath, { readonly: true, fileMustExist: true });
+export function parseProbeArgs(argv = []) {
+  const args = {
+    allowRealData: false,
+    liveLlm: false,
+    allowRemoteHost: false,
+    allowedHosts: [],
+    group: '',
+    baseUrl: '',
+  };
 
-const topScopes = db
-  .prepare(
-    `SELECT scope_key, COUNT(*) AS c FROM fun_group_memories
-     GROUP BY scope_key ORDER BY c DESC LIMIT 8`
-  )
-  .all();
-console.log('\n--- memory by scope ---');
-console.log(topScopes);
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '--allow-real-data') {
+      args.allowRealData = true;
+    } else if (token === '--live-llm') {
+      args.liveLlm = true;
+    } else if (token === '--allow-remote-host') {
+      args.allowRemoteHost = true;
+    } else if (token === '--group' && argv[i + 1]) {
+      args.group = normalizeGroupScope(argv[++i]);
+    } else if (token.startsWith('--group=')) {
+      args.group = normalizeGroupScope(token.slice('--group='.length));
+    } else if (token === '--allow-host' && argv[i + 1]) {
+      args.allowedHosts.push(String(argv[++i]).trim().toLowerCase());
+    } else if (token.startsWith('--allow-host=')) {
+      args.allowedHosts.push(String(token.slice('--allow-host='.length)).trim().toLowerCase());
+    } else if (token === '--base-url' && argv[i + 1]) {
+      args.baseUrl = String(argv[++i]).trim();
+    } else if (token.startsWith('--base-url=')) {
+      args.baseUrl = String(token.slice('--base-url='.length)).trim();
+    }
+  }
 
-const scopeKey = topScopes[0]?.scope_key || raw.groupWhitelistJids?.[0];
-if (!scopeKey) {
-  console.error('sem scope');
-  process.exit(1);
+  args.allowedHosts = [...new Set(args.allowedHosts.filter(Boolean))];
+  return args;
 }
 
-const facts = db
-  .prepare(
-    `SELECT kind, summary, subjects_json, score, hits
-     FROM fun_group_memories WHERE scope_key = ?
-     ORDER BY score DESC, hits DESC, last_seen_at DESC LIMIT 40`
-  )
-  .all(scopeKey);
-
-const persona = db
-  .prepare(`SELECT persona_text, fact_count FROM fun_group_persona WHERE scope_key = ?`)
-  .get(scopeKey);
-
-const users = db
-  .prepare(
-    `SELECT user_jid, level, xp, coins, message_count
-     FROM fun_user_stats WHERE scope_key = ?
-     ORDER BY xp DESC LIMIT 15`
-  )
-  .all(scopeKey);
-
-const profiles = db
-  .prepare(
-    `SELECT user_jid, nickname, bio, title, raw_note
-     FROM fun_user_profiles WHERE scope_key = ? LIMIT 20`
-  )
-  .all(scopeKey);
-
-// marriages may be bidirectional rows
-const marriages = db
-  .prepare(
-    `SELECT user_jid, partner_jid FROM fun_marriages WHERE scope_key = ? LIMIT 12`
-  )
-  .all(scopeKey);
-
-const casino = db
-  .prepare(
-    `SELECT user_jid, wagered, won, lost, games
-     FROM fun_casino_stats WHERE scope_key = ?
-     ORDER BY lost DESC LIMIT 10`
-  )
-  .all(scopeKey);
-
-const nameMap = new Map();
-for (const c of db.prepare(`SELECT jid, display_name FROM contact_profiles`).all()) {
-  if (c.display_name) nameMap.set(c.jid, c.display_name);
-}
-for (const p of profiles) {
-  if (p.nickname) nameMap.set(p.user_jid, p.nickname);
+export function validateEndpointUrl(rawUrl, { allowRemoteHost = false, allowedHosts = [] } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || ''));
+  } catch {
+    throw new Error(`Endpoint inválido: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Protocolo não permitido para endpoint: ${parsed.protocol}`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = LOOPBACK_HOSTS.has(host);
+  const isExplicitlyAllowed = allowedHosts.includes(host);
+  if (!isLoopback && !isExplicitlyAllowed && !allowRemoteHost) {
+    throw new Error(
+      `Destino externo bloqueado por padrão (${host}). Use loopback, --allow-host ${host}, ou --allow-remote-host.`
+    );
+  }
+  return parsed.toString();
 }
 
-function nameOf(jid) {
-  return nameMap.get(jid) || String(jid || '').split('@')[0]?.slice(-8) || '?';
+export function validateProbeOptions(opts = {}) {
+  if (opts.allowRealData && !normalizeGroupScope(opts.group)) {
+    throw new Error('--allow-real-data exige --group <groupJid> explícito.');
+  }
+  if (opts.liveLlm) {
+    validateEndpointUrl(opts.baseUrl, {
+      allowRemoteHost: Boolean(opts.allowRemoteHost),
+      allowedHosts: opts.allowedHosts || [],
+    });
+  }
+}
+
+/**
+ * Liga o bloqueio de redirects HTTP enquanto uma seção `--live-llm` roda.
+ *
+ * `validateEndpointUrl` aprova o host do endpoint, mas um 307/308 reenvia método
+ * e corpo para o `Location` — sem esta trava o probe poderia mandar dados reais
+ * (lore de grupo, nomes) para um host não autorizado. O gate é do cliente LLM
+ * (`openaiClient.js`, `redirect: 'error'`) e é restaurado no `finally`.
+ *
+ * @returns {() => void} restaura o valor anterior
+ */
+export function enableLiveLlmRedirectGuard(env = process.env) {
+  const previous = env.FUN_LLM_DISALLOW_REDIRECTS;
+  env.FUN_LLM_DISALLOW_REDIRECTS = '1';
+  return () => {
+    if (previous === undefined) delete env.FUN_LLM_DISALLOW_REDIRECTS;
+    else env.FUN_LLM_DISALLOW_REDIRECTS = previous;
+  };
+}
+
+export function createSyntheticFixtureData() {
+  const scopeKey = 'synthetic-group-0001@g.us';
+  const nameMap = new Map([
+    ['synthetic-user-1@s.whatsapp.net', 'Alice Sintética'],
+    ['synthetic-user-2@s.whatsapp.net', 'Bruno Teste'],
+  ]);
+  const facts = [
+    {
+      kind: 'meme',
+      summary: 'Alice Sintética prometeu acordar cedo e apareceu só às 15h com café.',
+      subjects_json: JSON.stringify(['synthetic-user-1@s.whatsapp.net']),
+      score: 95,
+      hits: 8,
+    },
+    {
+      kind: 'habit',
+      summary: 'Bruno Teste sempre aposta tudo no vermelho e perde na última rodada.',
+      subjects_json: JSON.stringify(['synthetic-user-2@s.whatsapp.net']),
+      score: 80,
+      hits: 5,
+    },
+  ];
+  const persona = {
+    persona_text: 'Grupo fictício de teste com humor leve e zoeira amigável.',
+    fact_count: facts.length,
+  };
+  const users = [
+    { user_jid: 'synthetic-user-1@s.whatsapp.net', level: 7, xp: 1200, coins: 350, message_count: 42 },
+    { user_jid: 'synthetic-user-2@s.whatsapp.net', level: 5, xp: 800, coins: 120, message_count: 27 },
+  ];
+  const profiles = [
+    { user_jid: 'synthetic-user-1@s.whatsapp.net', nickname: 'Alice Sintética', bio: 'Café e código', title: 'Coruja', raw_note: 'fixture' },
+  ];
+  const marriages = [
+    { user_jid: 'synthetic-user-1@s.whatsapp.net', partner_jid: 'synthetic-user-2@s.whatsapp.net' },
+  ];
+  const casino = [
+    { user_jid: 'synthetic-user-2@s.whatsapp.net', wagered: 500, won: 100, lost: 400, games: 10 },
+  ];
+  return { scopeKey, facts, persona, users, profiles, marriages, casino, nameMap, source: 'synthetic' };
 }
 
 function parseSubjects(rawJson) {
@@ -121,8 +163,14 @@ function parseSubjects(rawJson) {
   }
 }
 
-/** A = produção (limit 4 facts). B = mid 12. C = fat 24 + persona cheia + identidades. */
-function buildLore({ limit, personaMax = 280, includeIdentity = false, includeCasino = false }) {
+export function buildLoreFromData(
+  data,
+  { limit, personaMax = 280, includeIdentity = false, includeCasino = false }
+) {
+  const { facts, persona, users, profiles, marriages, casino, nameMap } = data;
+  const nameOf = (jid) =>
+    nameMap.get(jid) || String(jid || '').split('@')[0]?.slice(-8) || '?';
+
   const lines = [
     '<group_lore>',
     'Regras: use só se encaixar; NUNCA troque autor; se não encaixar IGNORE.',
@@ -157,7 +205,6 @@ function buildLore({ limit, personaMax = 280, includeIdentity = false, includeCa
         lines.push(`- ${bits.join(' · ')}`);
       }
     }
-    // also dump top users levels as soft context (no coin numbers for the model to echo)
     if (users.length) {
       lines.push('', 'Níveis (só tom):');
       for (const u of users.slice(0, 8)) {
@@ -191,224 +238,165 @@ function buildLore({ limit, personaMax = 280, includeIdentity = false, includeCa
   return lines.join('\n');
 }
 
-console.log('\n--- chosen scope ---', {
-  scopeKey,
-  facts: facts.length,
-  personaChars: persona?.persona_text?.length || 0,
-  users: users.length,
-  profiles: profiles.length,
-  marriages: marriages.length,
-  casino: casino.length,
-});
-console.log('\n--- top facts ---');
-for (const f of facts.slice(0, 8)) {
-  const who = parseSubjects(f.subjects_json).map(nameOf).join(', ');
-  console.log(`  [${f.kind}] ${who}: ${f.summary}`);
-}
-if (persona?.persona_text) {
-  console.log('\n--- persona ---\n' + persona.persona_text.slice(0, 400));
-}
+function loadRealDataFromDb(analyticsPath, scopeKey) {
+  const db = new Database(analyticsPath, { readonly: true, fileMustExist: true });
+  try {
+    const facts = db
+      .prepare(
+        `SELECT kind, summary, subjects_json, score, hits
+         FROM fun_group_memories WHERE scope_key = ?
+         ORDER BY score DESC, hits DESC, last_seen_at DESC LIMIT 40`
+      )
+      .all(scopeKey);
+    const persona = db
+      .prepare(`SELECT persona_text, fact_count FROM fun_group_persona WHERE scope_key = ?`)
+      .get(scopeKey);
+    const users = db
+      .prepare(
+        `SELECT user_jid, level, xp, coins, message_count
+         FROM fun_user_stats WHERE scope_key = ?
+         ORDER BY xp DESC LIMIT 15`
+      )
+      .all(scopeKey);
+    const profiles = db
+      .prepare(
+        `SELECT user_jid, nickname, bio, title, raw_note
+         FROM fun_user_profiles WHERE scope_key = ? LIMIT 20`
+      )
+      .all(scopeKey);
+    const marriages = db
+      .prepare(`SELECT user_jid, partner_jid FROM fun_marriages WHERE scope_key = ? LIMIT 12`)
+      .all(scopeKey);
+    const casino = db
+      .prepare(
+        `SELECT user_jid, wagered, won, lost, games
+         FROM fun_casino_stats WHERE scope_key = ?
+         ORDER BY lost DESC LIMIT 10`
+      )
+      .all(scopeKey);
 
-const topUser = users[0];
-const topUserName = topUser ? nameOf(topUser.user_jid) : nameOf(parseSubjects(facts[0]?.subjects_json)[0]) || 'Fulano';
-const shipA = users[0] ? nameOf(users[0].user_jid) : 'Eduardo';
-const shipB = users[1] ? nameOf(users[1].user_jid) : nameMap.get('558293639334@s.whatsapp.net') || 'lucy';
-
-// Pick a known-real person from facts if better
-const factAuthor = parseSubjects(facts[0]?.subjects_json)[0];
-const focusName = factAuthor ? nameOf(factAuthor) : topUserName;
-
-const loreA = buildLore({ limit: 4, personaMax: 280 }); // ~prod level_up
-const loreB = buildLore({ limit: 12, personaMax: 450 });
-const loreC = buildLore({
-  limit: 24,
-  personaMax: 900,
-  includeIdentity: true,
-  includeCasino: true,
-});
-
-console.log('\n--- lore sizes ---', {
-  A_prod4: loreA.length,
-  B_mid12: loreB.length,
-  C_fat24: loreC.length,
-});
-
-const flavor = createFlavorService({
-  getConfig: () => cfg,
-  allowLiveLlm: true,
-});
-
-const scenarios = [
-  {
-    key: 'level_up',
-    varsBase: {
-      level: topUser?.level || 7,
-      user: focusName,
-      scopeKey,
-    },
-  },
-  {
-    key: 'ship',
-    varsBase: {
-      a: shipA,
-      b: shipB,
-      percent: 73,
-      label: 'Tá rolando algo',
-      scopeKey,
-    },
-  },
-  {
-    key: 'roulette_win',
-    varsBase: {
-      user: focusName,
-      pick: 'vermelho',
-      ball: 19,
-      scopeKey,
-    },
-  },
-  {
-    key: 'roast_personal',
-    chaos: true,
-    varsBase: {
-      user: focusName,
-      facts: [
-        `Apelido/nome: ${focusName}`,
-        `Nível ${topUser?.level || '?'}, coins no sistema (não invente valor no roast se não souber)`,
-        casino.find((c) => nameOf(c.user_jid) === focusName)
-          ? 'Tem histórico de cassino no grupo'
-          : 'Sem grande marca no cassino',
-        marriages.some((m) => nameOf(m.user_jid) === focusName || nameOf(m.partner_jid) === focusName)
-          ? 'Casado(a) no bot'
-          : 'Solteiro(a) no sistema',
-      ].join('\n'),
-      scopeKey,
-    },
-  },
-  {
-    key: 'cancel_absurd',
-    chaos: true,
-    varsBase: { user: focusName, scopeKey },
-  },
-  {
-    key: 'gossip_fake',
-    chaos: true,
-    varsBase: { user: focusName, scopeKey },
-  },
-  {
-    key: 'oracle_insane',
-    chaos: true,
-    varsBase: {
-      question: `${focusName} vai parar de pagar mico essa semana?`,
-      user: focusName,
-      scopeKey,
-    },
-  },
-];
-
-const variants = [
-  { name: 'A_prod4', lore: loreA },
-  { name: 'B_mid12', lore: loreB },
-  { name: 'C_fat24', lore: loreC },
-];
-
-console.log('\n=== A/B live Zen ===\n');
-const results = [];
-
-for (const sc of scenarios) {
-  for (const cv of variants) {
-    const vars = { ...sc.varsBase, groupLore: cv.lore };
-    const t0 = Date.now();
-    let text = '';
-    try {
-      text =
-        sc.chaos && flavor.chaosLine
-          ? await flavor.chaosLine(sc.key, vars)
-          : await flavor.italicLine(sc.key, vars);
-    } catch (e) {
-      text = `ERR ${e.message}`;
+    const nameMap = new Map();
+    for (const c of db.prepare(`SELECT jid, display_name FROM contact_profiles`).all()) {
+      if (c.display_name) nameMap.set(c.jid, c.display_name);
     }
-    const ms = Date.now() - t0;
-    const provider = flavor.lastProvider?.() || '?';
-    const meta = /aqui vai|como pediu|no tom que|as an AI|em português/i.test(String(text));
-    const t = String(text);
-    const usesFocus = t.toLowerCase().includes(String(focusName).toLowerCase().slice(0, 4));
-    // lore specificity: any distinctive token from top facts
-    const tokens = facts
-      .slice(0, 15)
-      .flatMap((f) =>
-        String(f.summary || '')
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '')
-          .split(/[^a-z0-9]+/)
-          .filter((w) => w.length >= 6)
-      );
-    const uniq = [...new Set(tokens)].slice(0, 40);
-    const loreHits = uniq.filter((w) =>
-      t
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .includes(w)
-    );
+    for (const p of profiles) {
+      if (p.nickname) nameMap.set(p.user_jid, p.nickname);
+    }
 
-    const row = {
-      scenario: sc.key,
-      ctx: cv.name,
-      provider,
-      ms,
-      len: t.length,
-      meta,
-      usesFocus,
-      loreHits: loreHits.length,
-      loreSample: loreHits.slice(0, 4),
-      text: t.replace(/\n/g, ' ⏎ ').slice(0, 320),
-    };
-    results.push(row);
-    console.log(
-      `${meta ? '✗' : '✓'} ${sc.key.padEnd(16)} ${cv.name.padEnd(10)} ${String(provider).padEnd(8)} ${String(ms).padStart(5)}ms len=${row.len} focus=${usesFocus} loreTok=${row.loreHits}`
-    );
-    if (row.loreSample.length) console.log(`   lore→ ${row.loreSample.join(', ')}`);
-    console.log(`   ${row.text}`);
-    console.log('');
+    return { scopeKey, facts, persona, users, profiles, marriages, casino, nameMap, source: 'analytics.db' };
+  } finally {
+    db.close();
   }
 }
 
-// Assault with real name + mid lore
-console.log('=== ASSAULT live ===');
-{
-  const t0 = Date.now();
-  const out = await flavor.assaultStory('assault_shop_fail', {
-    attacker: focusName,
-    target: 'lojinha',
-    weapon: 'faca',
-    success: 'não',
-    scopeKey,
-    groupLore: loreB,
+export async function runLiveRealDataProbe(options = {}) {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const configPath = path.join(root, 'fun', 'config.user.json');
+  const raw = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, 'utf8')) : {};
+  const cfg = resolveFunConfig(raw);
+  const baseUrl = options.baseUrl || cfg.zenBaseUrl;
+
+  validateProbeOptions({
+    ...options,
+    baseUrl,
   });
-  console.log(flavor.lastProvider?.(), Date.now() - t0 + 'ms');
-  console.log(String(out || '').slice(0, 900));
-}
 
-console.log('\n=== SUMMARY ===');
-for (const name of variants.map((v) => v.name)) {
-  const rows = results.filter((r) => r.ctx === name);
-  const n = rows.length || 1;
-  console.log(name, {
-    meta: rows.filter((r) => r.meta).length,
-    focus: `${rows.filter((r) => r.usesFocus).length}/${rows.length}`,
-    avgLoreTok: (rows.reduce((s, r) => s + r.loreHits, 0) / n).toFixed(2),
-    avgMs: Math.round(rows.reduce((s, r) => s + r.ms, 0) / n),
-    avgLen: Math.round(rows.reduce((s, r) => s + r.len, 0) / n),
-    zenRate: `${rows.filter((r) => r.provider === 'zen').length}/${rows.length}`,
+  const dataDir = cfg.dataDir || path.join(root, 'data', 'fun');
+  const analyticsPath = path.join(dataDir, 'analytics.db');
+  const data = options.allowRealData
+    ? loadRealDataFromDb(analyticsPath, normalizeGroupScope(options.group))
+    : createSyntheticFixtureData();
+
+  const loreA = buildLoreFromData(data, { limit: 4, personaMax: 280 });
+  const loreB = buildLoreFromData(data, { limit: 12, personaMax: 450 });
+  const loreC = buildLoreFromData(data, {
+    limit: 24,
+    personaMax: 900,
+    includeIdentity: true,
+    includeCasino: true,
   });
+
+  const nameOf = (jid) =>
+    data.nameMap.get(jid) || String(jid || '').split('@')[0]?.slice(-8) || '?';
+  const topUser = data.users[0];
+  const factAuthor = parseSubjects(data.facts[0]?.subjects_json)[0];
+  const focusName = factAuthor ? nameOf(factAuthor) : (topUser ? nameOf(topUser.user_jid) : 'Fulano');
+
+  const scenarios = [
+    {
+      key: 'level_up',
+      varsBase: { level: topUser?.level || 7, user: focusName, scopeKey: data.scopeKey },
+    },
+    {
+      key: 'ship',
+      varsBase: {
+        a: data.users[0] ? nameOf(data.users[0].user_jid) : 'Alice',
+        b: data.users[1] ? nameOf(data.users[1].user_jid) : 'Bruno',
+        percent: 73,
+        label: 'Tá rolando algo',
+        scopeKey: data.scopeKey,
+      },
+    },
+  ];
+
+  if (!options.liveLlm) {
+    return {
+      mode: 'synthetic-offline',
+      source: data.source,
+      scopeKey: data.scopeKey,
+      focusName,
+      loreSizes: { A_prod4: loreA.length, B_mid12: loreB.length, C_fat24: loreC.length },
+      scenarios: scenarios.map((s) => s.key),
+      liveSent: false,
+    };
+  }
+
+  // Modo live: nenhum redirect HTTP é seguido até o fim do probe.
+  const restoreRedirectGuard = enableLiveLlmRedirectGuard();
+  try {
+    await openaiChatComplete({
+      baseUrl,
+      model: cfg.zenModel,
+      system: 'Responda só a palavra ok',
+      prompt: 'ping',
+      timeoutMs: 45_000,
+      maxTokens: 32,
+      sendSamplingParams: false,
+      disallowRedirects: true,
+    });
+
+    const flavor = createFlavorService({
+      getConfig: () => ({ ...cfg, zenBaseUrl: baseUrl }),
+      allowLiveLlm: true,
+    });
+
+    const results = [];
+    for (const sc of scenarios) {
+      const vars = { ...sc.varsBase, groupLore: loreB };
+      const text = await flavor.italicLine(sc.key, vars);
+      results.push({ scenario: sc.key, provider: flavor.lastProvider?.() || '?', text });
+    }
+
+    return {
+      mode: 'live',
+      source: data.source,
+      scopeKey: data.scopeKey,
+      focusName,
+      loreSizes: { A_prod4: loreA.length, B_mid12: loreB.length, C_fat24: loreC.length },
+      results,
+      liveSent: true,
+    };
+  } finally {
+    restoreRedirectGuard();
+  }
 }
 
-// Side-by-side level_up for human read
-console.log('\n=== SIDE-BY-SIDE level_up ===');
-for (const r of results.filter((x) => x.scenario === 'level_up')) {
-  console.log(`\n[${r.ctx}] (${r.provider})\n${r.text}`);
-}
+const isMain =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-db.close();
-console.log('\nDONE');
+if (isMain) {
+  const args = parseProbeArgs(process.argv.slice(2));
+  const summary = await runLiveRealDataProbe(args);
+  console.log('=== PROBE LIVE REAL DATA ===');
+  console.log(JSON.stringify(summary, null, 2));
+}

@@ -4,6 +4,7 @@
  */
 
 export const DEFAULT_GAME_TEST_KEY = 'tmb-local-dev-test-key';
+export const TEST_GAME_SCOPE_KEY = '120363020000000000@g.us';
 
 function safeStringify(val) {
   try {
@@ -34,6 +35,9 @@ export function createGameRoutes({
   gameManager,
   authService,
   authorizeCreateRoom = () => false,
+  allowedTestScopes = [TEST_GAME_SCOPE_KEY],
+  productionScopes = [],
+  getProductionScopes = null,
   readBody = async (req) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -43,6 +47,28 @@ export function createGameRoutes({
 } = {}) {
   if (!gameManager) throw new Error('[gameRoutes] gameManager é obrigatório');
   if (!authService) throw new Error('[gameRoutes] authService é obrigatório');
+
+  const allowedTestScopeSet = new Set(
+    Array.from(allowedTestScopes || [TEST_GAME_SCOPE_KEY], (s) => String(s || '').trim()).filter(Boolean)
+  );
+  if (allowedTestScopeSet.size === 0) {
+    allowedTestScopeSet.add(TEST_GAME_SCOPE_KEY);
+  }
+
+  function isScopeAllowedForTest(scopeKey) {
+    const normalized = String(scopeKey || '').trim();
+    if (!normalized) return false;
+    const prodList = [
+      ...Array.from(productionScopes || []),
+      ...(typeof getProductionScopes === 'function' ? (getProductionScopes() || []) : []),
+    ];
+    for (const prodScope of prodList) {
+      if (String(prodScope || '').trim() === normalized) {
+        return false;
+      }
+    }
+    return allowedTestScopeSet.has(normalized);
+  }
 
   /**
    * Trata requisições que iniciam com `/api/fun/games/`.
@@ -75,22 +101,29 @@ export function createGameRoutes({
         const body = await readBody(req);
         const {
           gameType = 'quiz_royale',
-          scopeKey = '120363020000000000@g.us',
-          prize = 1000,
+          scopeKey = TEST_GAME_SCOPE_KEY,
           startInMinutes = 3,
         } = body || {};
 
+        const targetScopeKey = String(scopeKey || TEST_GAME_SCOPE_KEY).trim();
+        if (!isScopeAllowedForTest(targetScopeKey)) {
+          sendJson(res, 403, { ok: false, error: 'test_scope_not_allowed' });
+          return true;
+        }
+
+        // Rota de teste SEMPRE força isTest: true, announce: false e prize: 0
         const result = await gameManager.createRoom({
-          scopeKey,
+          scopeKey: targetScopeKey,
           gameType,
-          prize,
+          prize: 0,
           startInMinutes,
-          announce: Boolean(body?.announce ?? false),
-          isTest: Boolean(body?.isTest ?? true),
+          announce: false,
+          isTest: true,
           force: Boolean(body?.force ?? false),
         });
 
-        sendJson(res, result.ok ? 200 : 400, result);
+        const status = result.ok ? 200 : (result.reason === 'real_room_active' ? 409 : 400);
+        sendJson(res, status, result);
         return true;
       } catch (err) {
         console.error('[gameRoutes] Erro ao criar sala via API:', err);
@@ -241,8 +274,17 @@ export function createGameRoutes({
 
         const result = await gameManager.handlePlayerAction(roomId, playerSession, body);
         const activeRoom = gameManager.getRoom(roomId);
-        sendJson(res, result.ok ? 200 : 400, {
-          ...result,
+        const safeResult = { ...(result || {}) };
+        if (activeRoom?.engine?.getPhase?.() === 'question') {
+          delete safeResult.correct;
+          delete safeResult.isCorrect;
+          delete safeResult.points;
+          delete safeResult.pointsEarned;
+          delete safeResult.correctIndex;
+          delete safeResult.answer;
+        }
+        sendJson(res, safeResult.ok ? 200 : 400, {
+          ...safeResult,
           room: activeRoom ? gameManager.publicRoomState(activeRoom, playerSession) : null,
         });
         return true;

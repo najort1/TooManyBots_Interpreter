@@ -31,6 +31,16 @@ function streetSpawn(room, stableParticipantId) {
   return STREET_SPAWNS[seed % STREET_SPAWNS.length];
 }
 
+const VALID_SCENES = new Set(['house', 'street']);
+const MAX_SCENE_ID_LENGTH = 128;
+
+function isValidSceneIdFormat(sceneId) {
+  const s = String(sceneId ?? '').trim();
+  if (!s || s.length > MAX_SCENE_ID_LENGTH) return false;
+  if (/[\x00-\x1f\x7f]/.test(s)) return false;
+  return true;
+}
+
 export function createHouseRealtimeHub({
   now = Date.now,
   collision = () => false,
@@ -41,11 +51,73 @@ export function createHouseRealtimeHub({
   // Keeping one wire format avoids rejecting every house movement outside cell 5,7.
   houseBounds = { minX: 0, maxX: 100, minY: 0, maxY: 100 },
   maxSpeed = Infinity,
+  allowedSceneIds = null,
+  pruneIntervalMs = 5_000,
 } = {}) {
   const rooms = new Map();
   const sessions = new Map();
   const rates = new Map();
   const tickets = new Map();
+  let lastPruneAt = 0;
+
+  function isAllowedScene(scene, sceneId, scopeKey) {
+    if (!VALID_SCENES.has(scene)) return false;
+    if (!isValidSceneIdFormat(sceneId)) return false;
+    if (allowedSceneIds == null) return true;
+    if (typeof allowedSceneIds === 'function') {
+      return Boolean(allowedSceneIds({ scene, sceneId, scopeKey }));
+    }
+    if (allowedSceneIds instanceof Set) {
+      return allowedSceneIds.has(sceneId);
+    }
+    if (Array.isArray(allowedSceneIds)) {
+      return allowedSceneIds.includes(sceneId);
+    }
+    if (typeof allowedSceneIds === 'object') {
+      const list = allowedSceneIds[scene];
+      if (list instanceof Set) return list.has(sceneId);
+      if (Array.isArray(list)) return list.includes(sceneId);
+    }
+    return false;
+  }
+
+  function pruneAll({ force = false } = {}) {
+    const currentNow = now();
+    if (!force && currentNow - lastPruneAt < pruneIntervalMs) {
+      return { prunedSessions: 0, prunedRooms: 0, prunedTickets: 0 };
+    }
+    lastPruneAt = currentNow;
+    const roomsBefore = rooms.size;
+    let prunedSessions = 0;
+    let prunedTickets = 0;
+
+    for (const session of [...sessions.values()]) {
+      const room = rooms.get(session.roomId);
+      if (!room || expired(session, room)) {
+        close(session);
+        prunedSessions += 1;
+      }
+    }
+    for (const [roomId, room] of [...rooms.entries()]) {
+      if (!room.clients.size && !room.participants.size) {
+        rooms.delete(roomId);
+      }
+    }
+    const prunedRooms = Math.max(0, roomsBefore - rooms.size);
+    for (const [ticket, record] of [...tickets.entries()]) {
+      if (!record || record.expiresAt < currentNow || !sessions.has(record.sessionId)) {
+        tickets.delete(ticket);
+        prunedTickets += 1;
+      }
+    }
+    for (const [rateKey, state] of [...rates.entries()]) {
+      const sid = rateKey.split(':')[0];
+      if (!sessions.has(sid) || currentNow - state.start >= 60_000) {
+        rates.delete(rateKey);
+      }
+    }
+    return { prunedSessions, prunedRooms, prunedTickets };
+  }
 
   function roomFor(key) {
     if (!rooms.has(key)) rooms.set(key, { seq: 0, clients: new Map(), participants: new Map(), messages: [], signalQueues: new Map() });
@@ -104,8 +176,17 @@ export function createHouseRealtimeHub({
     }
     return event;
   }
-  function open({ actor, scopeKey, scene, sceneId, nickname = 'VIZINHO', avatar = null }) {
-    const roomId = sceneKey(scopeKey, scene, sceneId);
+  function open({ actor, scopeKey, scene = 'house', sceneId = 'home', nickname = 'VIZINHO', avatar = null }) {
+    const normalizedScene = String(scene ?? 'house').trim();
+    const normalizedSceneId = String(sceneId ?? 'home').trim();
+    if (!isAllowedScene(normalizedScene, normalizedSceneId, scopeKey)) {
+      const err = new Error('invalid-scene');
+      err.status = 400;
+      err.code = 'invalid-scene';
+      throw err;
+    }
+    pruneAll();
+    const roomId = sceneKey(scopeKey, normalizedScene, normalizedSceneId);
     const id = randomUUID();
     const stableParticipantId = publicId(`${scopeKey}:${actor.userJid}`);
     const participantId = `${stableParticipantId}.${randomUUID().slice(0, 8)}`;
@@ -294,19 +375,44 @@ export function createHouseRealtimeHub({
     if (!room.clients.size && !room.participants.size) rooms.delete(session.roomId);
   }
   function issueStreamTicket(session, ttlMs = 30_000) {
+    pruneAll();
     const ticket = randomUUID();
     tickets.set(ticket, { sessionId: session.id, expiresAt: now() + ttlMs });
     return ticket;
   }
 
   function consumeStreamTicket(ticket) {
+    pruneAll();
     const record = tickets.get(String(ticket || ''));
     tickets.delete(String(ticket || ''));
     if (!record || record.expiresAt < now()) return null;
     return sessions.get(record.sessionId) || null;
   }
 
-  return { open, authorize, attach, snapshot, poll, updateAvatar, updateActorAvatar, move, chat, signal, close, issueStreamTicket, consumeStreamTicket, publicId, sceneKey };
+  return {
+    open,
+    authorize,
+    attach,
+    snapshot,
+    poll,
+    updateAvatar,
+    updateActorAvatar,
+    move,
+    chat,
+    signal,
+    close,
+    issueStreamTicket,
+    consumeStreamTicket,
+    pruneGlobal: () => pruneAll({ force: true }),
+    stats: () => ({
+      rooms: rooms.size,
+      sessions: sessions.size,
+      tickets: tickets.size,
+      rates: rates.size,
+    }),
+    publicId,
+    sceneKey,
+  };
 }
 
 function sanitizePublicAvatar(value) {

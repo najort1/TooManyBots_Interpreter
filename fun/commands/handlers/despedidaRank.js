@@ -46,8 +46,9 @@ export async function handleDespedidaRankCommand({
     lines.push('');
     lines.push(`Total no grupo: *${total}* despedida${total > 1 ? 's' : ''}`);
     if (userPos.count > 0) {
+      const rankSuffix = userPos.rank > 0 ? ` (#${userPos.rank})` : ' (#>50)';
       lines.push(
-        `Você: *${userPos.count}* despedida${userPos.count > 1 ? 's' : ''} (#${userPos.rank})`
+        `Você: *${userPos.count}* despedida${userPos.count > 1 ? 's' : ''}${rankSuffix}`
       );
     } else {
       lines.push('Você ainda não se despediu aqui. Use `/despedir`.');

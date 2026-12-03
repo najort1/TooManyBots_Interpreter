@@ -42,11 +42,20 @@ export async function handleStickerCommand({
 
   await say('⏳ Gerando figurinha(s)…');
 
+  const maxItemBytes = Number(funConfig?.stickerMaxBytes) || 12 * 1024 * 1024;
+  const maxAlbumItems = Math.max(1, Math.floor(Number(funConfig?.stickerMaxAlbumItems) || 10));
+  const maxAlbumTotalBytes = Math.max(
+    maxItemBytes,
+    Math.floor(Number(funConfig?.stickerMaxAlbumTotalBytes) || 30 * 1024 * 1024)
+  );
+
   const downloaded = await downloadAllResolvedMedia({
     rawMsg: rawMessage,
     sock,
     logger: getLogger?.() || null,
-    maxBytes: Number(funConfig?.stickerMaxBytes) || 12 * 1024 * 1024,
+    maxBytes: maxItemBytes,
+    maxItems: maxAlbumItems,
+    maxTotalBytes: maxAlbumTotalBytes,
   });
 
   // Filtra apenas os downloads bem-sucedidos
@@ -65,6 +74,14 @@ export async function handleStickerCommand({
         ].join('\n')
       );
       return { handled: true, reason: 'no-media' };
+    }
+    if (firstFail.reason === 'album-too-many-items') {
+      await say(`Álbum grande demais (máx. ${maxAlbumItems} itens por vez).`);
+      return { handled: true, reason: 'album-too-many-items' };
+    }
+    if (firstFail.reason === 'album-too-large') {
+      await say('Álbum excede o limite total de tamanho permitido. Mande menos mídias ou arquivos menores.');
+      return { handled: true, reason: 'album-too-large' };
     }
     if (firstFail.reason === 'media-too-large') {
       await say('Arquivo grande demais (máx. ~12 MB). Manda um menor.');
@@ -103,6 +120,9 @@ export async function handleStickerCommand({
     if (successCount > 1) {
       await say(`✅ ${successCount} figurinha(s) criada(s)!`);
     }
+    if (failed.some((f) => f.reason === 'album-too-large')) {
+      await say('⚠️ Parte do álbum foi ignorada por exceder o limite total de bytes.');
+    }
     return { handled: true, successCount, failCount, results };
   }
 
@@ -126,6 +146,10 @@ export async function handleStickerCommand({
   if (hasError('sharp-unavailable')) {
     await say('Conversão de imagem indisponível (sharp). Reinstale as dependências com `npm install`.');
     return { handled: true, reason: 'sharp-unavailable' };
+  }
+  if (hasError('sticker-too-large')) {
+    await say('A figurinha animada ficou acima do limite de 900 KB mesmo após compressão. Tente um vídeo/GIF mais curto.');
+    return { handled: true, reason: 'sticker-too-large' };
   }
   if (hasError('media-too-large')) {
     await say('Mídia grande demais pra virar figurinha.');

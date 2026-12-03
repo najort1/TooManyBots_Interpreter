@@ -198,6 +198,7 @@ export function createFunPropertyRepository({ getDatabase = getDb } = {}) {
   }
 
   return {
+    getDatabase,
     listByUser,
     listByScope,
     getByUserType,

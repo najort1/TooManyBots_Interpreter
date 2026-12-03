@@ -95,9 +95,91 @@ export function createFunImageGenerationRepository({ getDatabase = getDb } = {})
     return Number(info?.changes || 0);
   }
 
+  /**
+   * Reserva atomicamente uma vaga de quota diária antes da chamada ao provedor.
+   * Retorna `{ allowed: true, reservationId, used, limit, remaining }` ou
+   * `{ allowed: false, reason: 'quota-exceeded', used, limit, remaining: 0 }`.
+   */
+  function reserveSlot({ scopeKey, userJid, prompt, command, dateStr, limit, now = Date.now() }) {
+    ensureSchema();
+    const db = getDatabase();
+    const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
+    const safeDate = String(dateStr || '');
+    const tx = db.transaction(() => {
+      const row = db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM ${ANALYTICS_SCHEMA}.fun_image_generations
+           WHERE date_str = ?`
+        )
+        .get(safeDate);
+      const used = Number(row?.n || 0);
+      if (used >= safeLimit) {
+        return { allowed: false, reason: 'quota-exceeded', used, limit: safeLimit, remaining: 0 };
+      }
+      const info = db
+        .prepare(
+          `INSERT INTO ${ANALYTICS_SCHEMA}.fun_image_generations
+              (scope_key, user_jid, prompt, command, image_url, created_at, date_str)
+           VALUES (?, ?, ?, ?, '__reserved__', ?, ?)`
+        )
+        .run(
+          String(scopeKey || ''),
+          String(userJid || ''),
+          String(prompt || ''),
+          String(command || ''),
+          Number(now) || Date.now(),
+          safeDate
+        );
+      const newUsed = used + 1;
+      return {
+        allowed: true,
+        reservationId: Number(info?.lastInsertRowid || 0),
+        used: newUsed,
+        limit: safeLimit,
+        remaining: Math.max(0, safeLimit - newUsed),
+      };
+    });
+    return tx();
+  }
+
+  /** Confirma uma reserva após sucesso do provedor. */
+  function confirmReservation({ id, prompt, imageUrl }) {
+    const rid = Number(id || 0);
+    if (!rid) return false;
+    ensureSchema();
+    const db = getDatabase();
+    const info = db
+      .prepare(
+        `UPDATE ${ANALYTICS_SCHEMA}.fun_image_generations
+            SET prompt = COALESCE(?, prompt),
+                image_url = ?
+          WHERE id = ?`
+      )
+      .run(prompt != null ? String(prompt) : null, String(imageUrl || ''), rid);
+    return Number(info?.changes || 0) > 0;
+  }
+
+  /** Libera uma reserva quando o provedor falha antes de produzir imagem. */
+  function releaseReservation(id) {
+    const rid = Number(id || 0);
+    if (!rid) return false;
+    ensureSchema();
+    const db = getDatabase();
+    const info = db
+      .prepare(
+        `DELETE FROM ${ANALYTICS_SCHEMA}.fun_image_generations
+          WHERE id = ? AND image_url = '__reserved__'`
+      )
+      .run(rid);
+    return Number(info?.changes || 0) > 0;
+  }
+
   return {
     countByDate,
     register,
+    reserveSlot,
+    confirmReservation,
+    releaseReservation,
     listByDate,
     pruneBefore,
   };

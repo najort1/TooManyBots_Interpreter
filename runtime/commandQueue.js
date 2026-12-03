@@ -83,6 +83,7 @@ function computeClass(commandText = '', messageType = '') {
 
 export function createCommandQueueManager({
   maxConcurrency = 8,
+  globalConcurrency = undefined,
   fastConcurrency = 4,
   stateConcurrency = 2,
   heavyConcurrency = 1,
@@ -121,7 +122,81 @@ export function createCommandQueueManager({
     },
   };
 
-  const totalConcurrencyLimit = Math.max(1, maxConcurrency);
+  const totalConcurrencyLimit = Math.max(
+    1,
+    Math.floor(Number(globalConcurrency ?? maxConcurrency) || 1)
+  );
+  let globalActive = 0;
+  let schedulerRunning = false;
+  let schedulerPending = false;
+  let rotationCursor = 0;
+
+  /**
+   * Fila de classes em RODÍZIO. O cursor avança a cada vaga concedida, então a
+   * próxima concessão começa na classe SEGUINTE à que acabou de receber.
+   *
+   * Antes, cada classe tentava pegar a vaga por conta própria (pull): a classe
+   * que terminava reaproveitava a vaga de forma síncrona e, com backlog
+   * sustentado e teto global, as irmãs nunca eram atendidas. Aqui a decisão é
+   * única e rotativa — nenhuma classe pode monopolizar o semáforo, mantendo os
+   * limites por classe e a serialização por chave intactos.
+   */
+  function grantNextSlot() {
+    for (let step = 0; step < CLASS_ORDER.length; step += 1) {
+      const index = (rotationCursor + step) % CLASS_ORDER.length;
+      const queue = queues[CLASS_ORDER[index]];
+      if (!queue?.hasPendingWork?.()) continue;
+
+      // Concede ANTES de iniciar: a fila consome a vaga dentro de
+      // `tryStartGranted()`; se não conseguir começar (item cancelado/expirado
+      // na janela) ou lançar, a vaga é devolvida e o rodízio continua.
+      globalActive += 1;
+      rotationCursor = (index + 1) % CLASS_ORDER.length;
+      let started = false;
+      try {
+        started = queue.tryStartGranted();
+      } finally {
+        if (!started) globalActive -= 1;
+      }
+      if (started) return true;
+    }
+    return false;
+  }
+
+  function runScheduler() {
+    let guard = 0;
+    while (globalActive < totalConcurrencyLimit) {
+      if (guard++ > 4096) break; // trava contra loop patológico
+      if (!grantNextSlot()) break;
+    }
+  }
+
+  /**
+   * Acorda o scheduler. Roda de forma síncrona (como o pull antigo) para não
+   * atrasar o primeiro item, mas com guarda de reentrância: uma concessão nunca
+   * dispara o scheduler dentro dele mesmo.
+   */
+  function wakeScheduler() {
+    if (schedulerRunning) {
+      schedulerPending = true;
+      return;
+    }
+    schedulerRunning = true;
+    try {
+      runScheduler();
+    } finally {
+      schedulerRunning = false;
+    }
+    if (schedulerPending) {
+      schedulerPending = false;
+      wakeScheduler();
+    }
+  }
+
+  function releaseGlobalSlot() {
+    globalActive = Math.max(0, globalActive - 1);
+    wakeScheduler();
+  }
 
   const serialQueues = new Map();
 
@@ -150,9 +225,29 @@ export function createCommandQueueManager({
       maxTaskDurationMs: cfg.maxTaskDurationMs,
       onWarn: onWarn ? () => onWarn(klass) : null,
     });
+    // O semáforo global é do MANAGER (soma das classes) e o gerencia em RODÍZIO:
+    // a fila só sinaliza trabalho (`request`) e o manager chama
+    // `tryStartGranted()` na classe da vez. A fila só retira um item do bucket
+    // quando a vaga já é dela, então o relógio de execução nunca começa enquanto
+    // o item espera concorrência do processo inteiro.
+    queues[klass].attachGlobalSlot({
+      request: wakeScheduler,
+      release: releaseGlobalSlot,
+    });
   }
 
-  function enqueue({ key, payload, handler, priority = 'high', commandText = '', messageType = '', serializationKey = '' }) {
+  function enqueue({
+    key,
+    payload,
+    handler,
+    priority = 'high',
+    commandText = '',
+    messageType = '',
+    serializationKey = '',
+    waitTimeoutMs,
+    executionTimeoutMs,
+    signal,
+  }) {
     const klass = computeClass(commandText, messageType);
     const queue = queues[klass];
 
@@ -161,7 +256,15 @@ export function createCommandQueueManager({
       ? (p, ctx) => runSerial(normalizedSerialKey, () => handler(p, ctx))
       : handler;
 
-    const result = queue.enqueue({ key, payload, handler: wrappedHandler, priority });
+    const result = queue.enqueue({
+      key,
+      payload,
+      handler: wrappedHandler,
+      priority,
+      waitTimeoutMs,
+      executionTimeoutMs,
+      signal,
+    });
     return {
       accepted: result.accepted,
       reason: result.accepted ? null : result.reason,
@@ -211,6 +314,7 @@ export function createCommandQueueManager({
       totalRejected,
       totalCompleted,
       totalFailed,
+      globalActive,
       totalConcurrencyLimit,
       updatedAt: Date.now(),
     };

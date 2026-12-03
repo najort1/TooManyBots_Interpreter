@@ -884,6 +884,36 @@ export type WealthDistribution = {
   brackets: WealthBracket[];
 };
 
+/**
+ * AR-005: cobertura real do ledger diário devolvida por
+ * `fun/dashboard/server.js` (ECON-AR-10).
+ * - `full`: o ledger cobre toda a janela de 24h.
+ * - `partial`: o primeiro registro `daily` é posterior ao início da janela.
+ * - `unknown_historical`: não há registro de cobertura (não inventar data).
+ */
+export type EconomyDailyCoverage = "full" | "partial" | "unknown_historical";
+
+export type EconomyMintSink = {
+  minted: number;
+  sunk: number;
+  net: number;
+  /** Volume transferido entre jogadores na janela (flow_type `transfer`). */
+  transfers?: number;
+  /** Moedas presas em escrow (locks) na janela. */
+  escrowLocked?: number;
+  /** Moedas liberadas do escrow (payout/refund) na janela. */
+  escrowReleased?: number;
+  /** `escrowLocked - escrowReleased`. */
+  escrowDelta?: number;
+  /** `true` quando o fluxo é medido pelo ledger diário. */
+  dailyTrackedInLedger?: boolean;
+  /** Primeiro registro `daily` do ledger do escopo (ms) — `null` se ausente. */
+  dailyLedgerSince?: number | null;
+  dailyCoverage?: EconomyDailyCoverage;
+  /** Início da janela de 24h usada no cálculo (ms). */
+  windowStartAt?: number | null;
+};
+
 export type EconomyMetrics = {
   ok: boolean;
   scope: string;
@@ -901,11 +931,10 @@ export type EconomyMetrics = {
   eventsLast24h: number;
   inflationState: "stable" | "inflationary" | "deflationary" | "high_inequality" | "hyperinflation";
   inflationLabel: string;
-  mintSink24h: {
-    minted: number;
-    sunk: number;
-    net: number;
-  };
+  mintSink24h: EconomyMintSink;
+  /** AR-005: cobertura do ledger diário no topo da resposta (ECON-AR-10). */
+  dailyLedgerSince?: number | null;
+  dailyCoverage?: EconomyDailyCoverage;
   jackpot: number;
   factionsCount: number;
   factionsVaultTotal: number;

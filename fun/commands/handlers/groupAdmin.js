@@ -43,6 +43,7 @@ export async function handleGroupBanCommand({
   mentionedJids = [],
   quotedParticipant = '',
   reply,
+  membershipService = null,
 }) {
   const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup });
   if (!perm.ok) {
@@ -73,6 +74,7 @@ export async function handleGroupBanCommand({
       participants: [targetJid],
       action: 'remove',
     });
+    membershipService?.invalidate?.(chatJid);
 
     await reply(`🚪 ${formatTargetMention(targetJid)} foi removido do grupo.`);
     return { handled: true, success: true, targetJid };

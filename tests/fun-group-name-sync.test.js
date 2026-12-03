@@ -18,8 +18,12 @@ import {
 
 await initDb();
 
+let groupSequence = 0;
+
 function uniqueGroup() {
-  return `120363${String(Date.now()).slice(-10)}${Math.floor(Math.random() * 90 + 10)}@g.us`;
+  // A fixture usa o banco isolado do processo; um contador evita colisões
+  // entre grupos criados no mesmo milissegundo.
+  return `120363${String(++groupSequence).padStart(12, '0')}@g.us`;
 }
 
 /** Sobe o dashboard com o mínimo que a rota /api/fun/groups consome. */

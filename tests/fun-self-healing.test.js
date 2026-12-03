@@ -261,7 +261,9 @@ test('C5: falha de LLM não altera lore', async () => {
 test('US2: promote_confidence aplica somente no scope e merge_duplicates consolida', async () => {
   const deps = setup(); const scope = group();
   const primary = deps.conversationMemory.create({ scopeKey: scope, subjectUserJid: jid(), factText: 'Prefere café sem açúcar', factKey: 'cafe', confidence: 0.35 });
-  const duplicate = deps.conversationMemory.create({ scopeKey: scope, subjectUserJid: primary.memory.subjectUserJid, factText: 'Prefere café sem açúcar mesmo', factKey: 'cafe', confidence: 0.8, keywords: ['café'] });
+  // Duplicata canônica: variação apenas de capitalização — o merge automático
+  // exige igualdade após normalização não destrutiva (sem merge por semelhança).
+  const duplicate = deps.conversationMemory.create({ scopeKey: scope, subjectUserJid: primary.memory.subjectUserJid, factText: 'PREFERE CAFÉ SEM AÇÚCAR', factKey: 'cafe', confidence: 0.8, keywords: ['café'] });
   const service = selfHealing(deps, async () => ({ domain: 'conversation_memory', findings: [
     { targetId: primary.memory.id, action: 'promote_confidence', confidence: 95, suggestedConfidence: 0.9, reason: 'confirmações repetidas' },
     { targetId: primary.memory.id, action: 'merge_duplicates', duplicateId: duplicate.memory.id, confidence: 90, reason: 'mesmo sujeito e fato' },

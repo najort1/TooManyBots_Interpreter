@@ -18,6 +18,17 @@ function colorLabel(c) {
   return String(c || '?');
 }
 
+/** Data curta (pt-BR, fuso do grupo) para ressalvas de série histórica. */
+function formatDay(ts) {
+  const value = Number(ts) || 0;
+  if (value <= 0) return '';
+  try {
+    return new Date(value).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  } catch {
+    return '';
+  }
+}
+
 async function fl(flavorService, scenario, vars, loreCtx = {}) {
   return flavorWithLore(flavorService, scenario, vars, loreCtx);
 }
@@ -1329,20 +1340,41 @@ export async function handleRankCasinoCommand({
     return { handled: true };
   }
 
+  // ECON-AR-04: empates antigos de blackjack não gravaram `won`, então o lucro
+  // anterior ao corte (`accountingSince`) é parcialmente indeterminado. A
+  // estatística histórica NÃO é alterada: só sinalizamos no texto, no card e na
+  // legenda. Sem série parcial, a saída fica exatamente como era.
+  const accountingSince =
+    Number(mine?.accountingSince) ||
+    Number(board.find((row) => Number(row?.accountingSince) > 0)?.accountingSince) ||
+    0;
+  const sinceLabel = formatDay(accountingSince);
+  const partialRows = board.filter((row) => row?.historicalPartial);
+  const partialMine = Boolean(mine?.historicalPartial);
+  const hasPartial = partialRows.length > 0 || partialMine;
+  const partialShort = `histórico parcial${sinceLabel ? ` até ${sinceLabel}` : ''}: lucro anterior é indeterminado (empates antigos de blackjack sem \`won\`)`;
+  const partialLong = `⚠ *Histórico parcial*${sinceLabel ? ` até ${sinceLabel}` : ''}: o lucro anterior a esse corte é *parcialmente indeterminado* — empates antigos de blackjack não registraram \`won\`. A estatística histórica não foi alterada.`;
+  const mark = ' †';
+
   const lines = ['🃏 *Rank Cassino* (lucro/prejuízo)', ''];
   for (const row of board) {
     const sign = row.profit >= 0 ? '+' : '';
     lines.push(
-      `${row.rank}. *${nameOf(getContactDisplayName, row.userJid)}* — ${sign}${row.profit} (${row.games} jogos)`
+      `${row.rank}. *${nameOf(getContactDisplayName, row.userJid)}*${row.historicalPartial ? mark : ''} — ${sign}${row.profit} (${row.games} jogos)`
     );
   }
   lines.push(
     '',
-    `Você: *${mine.profit >= 0 ? '+' : ''}${mine.profit}* · apostado ${mine.wagered} · ${mine.games} jogos`
+    `Você: *${mine.profit >= 0 ? '+' : ''}${mine.profit}* · apostado ${mine.wagered} · ${mine.games} jogos${partialMine ? mark : ''}`
   );
+  if (hasPartial) {
+    lines.push('', partialLong);
+  }
 
   if (funConfig.rankCardImage !== false && typeof replyImage === 'function') {
     try {
+      // O glifo `†` é renderizado pelo card a partir de `historicalPartial`
+      // (desenhado ao lado do nome já truncado, nunca engolido pelo corte).
       const enriched = board.map((row) => ({
         ...row,
         displayName: displayNameOnly(getContactDisplayName, row.userJid),
@@ -1352,10 +1384,13 @@ export async function handleRankCasinoCommand({
         theme: 'casino',
         entries: enriched,
         footer: `VOCE: LUCRO ${mine.profit >= 0 ? '+' : ''}${mine.profit}  ·  APOSTADO ${mine.wagered}  ·  ${mine.games} JOGOS`,
+        footerNote: hasPartial
+          ? `HISTÓRICO PARCIAL${sinceLabel ? ` ATÉ ${sinceLabel}` : ''}: lucro anterior é indeterminado (empates antigos de blackjack sem won)`
+          : '',
       });
       await replyImage(
         png,
-        `🃏 Rank cassino · lucro ${mine.profit >= 0 ? '+' : ''}${mine.profit}`
+        `🃏 Rank cassino · lucro ${mine.profit >= 0 ? '+' : ''}${mine.profit}${hasPartial ? ` · ${partialShort}` : ''}`
       );
       return { handled: true, image: true, board };
     } catch {

@@ -10,7 +10,7 @@ import {
   resolveLlmModel,
   getLlmFeaturesStatus,
 } from '../fun/llm/llmGovernance.js';
-import { normalizeFunConfig, loadFunUserConfig, saveFunUserConfig } from '../fun/config.js';
+import { normalizeFunConfig, loadFunUserConfig, saveFunUserConfig, getFunUserConfigPath } from '../fun/config.js';
 import { generateQuizQuestions, FALLBACK_QUESTIONS } from '../fun/games/engines/quizRoyaleEngine.js';
 import { createFlavorService } from '../fun/llm/flavorService.js';
 import { startFunDashboardServer } from '../fun/dashboard/server.js';
@@ -137,9 +137,15 @@ describe('Governança Centralizada de LLM (fun/llm/llmGovernance)', () => {
   });
 
   test('saveFunUserConfig preserva groupWhitelistJids existente em atualizações parciais', () => {
+    const dataDir = String(process.env.TMB_DATA_DIR || '').trim();
+    assert.ok(dataDir, 'TMB_DATA_DIR deve estar configurado pelo test-env-setup.js');
+    assert.ok(getFunUserConfigPath().startsWith(dataDir), 'config.user.json deve estar isolado em TMB_DATA_DIR');
+
+    const seededWhitelist = ['120363000000000001@g.us', '120363000000000002@g.us'];
+    saveFunUserConfig({ groupWhitelistJids: seededWhitelist });
+
     const current = loadFunUserConfig();
-    assert.ok(Array.isArray(current.groupWhitelistJids));
-    const previousWhitelist = [...current.groupWhitelistJids];
+    assert.deepStrictEqual(current.groupWhitelistJids, seededWhitelist);
 
     // Salva apenas alteração de LLM sem passar groupWhitelistJids
     const saved = saveFunUserConfig({
@@ -147,9 +153,9 @@ describe('Governança Centralizada de LLM (fun/llm/llmGovernance)', () => {
       llmFeatures: current.llmFeatures,
     });
 
-    assert.deepStrictEqual(saved.groupWhitelistJids, previousWhitelist);
+    assert.deepStrictEqual(saved.groupWhitelistJids, seededWhitelist);
     const reloaded = loadFunUserConfig();
-    assert.deepStrictEqual(reloaded.groupWhitelistJids, previousWhitelist);
+    assert.deepStrictEqual(reloaded.groupWhitelistJids, seededWhitelist);
   });
 });
 
@@ -328,8 +334,10 @@ describe('Dashboard API: /api/fun/llm/config', () => {
       },
     };
 
+    const testApiKey = 'test-llm-gov-key-1';
     const server = await startFunDashboardServer({
       port: 0,
+      apiKey: testApiKey,
       getConfig: () => mockRuntimeConfig,
       updateConfig: (next) => {
         updateCalledWith = next;
@@ -356,10 +364,18 @@ describe('Dashboard API: /api/fun/llm/config', () => {
       assert.ok(Array.isArray(getJson.items));
       assert.strictEqual(getJson.items.length, Object.keys(DEFAULT_LLM_FEATURES).length);
 
+      // 1b. POST sem x-api-key deve falhar com 401
+      const unauthRes = await fetch(`${baseUrl}/api/fun/llm/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ zenEnabled: false }),
+      });
+      assert.strictEqual(unauthRes.status, 401);
+
       // 2. POST /api/fun/llm/config desligando Master Switch
       const postMasterOffRes = await fetch(`${baseUrl}/api/fun/llm/config`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': testApiKey },
         body: JSON.stringify({ zenEnabled: false }),
       });
       assert.strictEqual(postMasterOffRes.status, 200);
@@ -371,7 +387,7 @@ describe('Dashboard API: /api/fun/llm/config', () => {
       // 3. POST /api/fun/llm/config ligando Master e desligando feature específica (tarot e quizRoyale)
       const postFeatureRes = await fetch(`${baseUrl}/api/fun/llm/config`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': testApiKey },
         body: JSON.stringify({
           zenEnabled: true,
           llmFeatures: { tarot: false, quizRoyale: false },
@@ -530,7 +546,13 @@ describe('Overrides de modelo por funcionalidade (llmModels)', () => {
   });
 
   test('saveFunUserConfig preserva overrides de modelo em atualização parcial', () => {
+    const dataDir = String(process.env.TMB_DATA_DIR || '').trim();
+    assert.ok(dataDir && getFunUserConfigPath().startsWith(dataDir));
+
+    saveFunUserConfig({ llmModels: { socialHints: 'modelo-social-seed' } });
     const current = loadFunUserConfig();
+    assert.strictEqual(current.llmModels.socialHints, 'modelo-social-seed');
+
     const saved = saveFunUserConfig({
       zenEnabled: current.zenEnabled,
       llmFeatures: current.llmFeatures,
@@ -538,12 +560,13 @@ describe('Overrides de modelo por funcionalidade (llmModels)', () => {
     });
 
     assert.strictEqual(saved.llmModels.persona, 'modelo-parcial');
+    assert.strictEqual(saved.llmModels.socialHints, 'modelo-social-seed');
 
     const reloaded = loadFunUserConfig();
     assert.strictEqual(reloaded.llmModels.persona, 'modelo-parcial');
     assert.strictEqual(
       reloaded.llmModels.socialHints,
-      current.llmModels.socialHints,
+      'modelo-social-seed',
       'Overrides já gravados sobrevivem a merges parciais'
     );
 
@@ -554,6 +577,7 @@ describe('Overrides de modelo por funcionalidade (llmModels)', () => {
       llmModels: { persona: '' },
     });
     assert.strictEqual(cleared.llmModels.persona, '');
+    assert.strictEqual(cleared.llmModels.socialHints, 'modelo-social-seed');
   });
 });
 
@@ -929,8 +953,10 @@ describe('Dashboard API: modelos por funcionalidade em tempo real', () => {
     let updateCalledWith = null;
     let savedCount = 0;
 
+    const testApiKey = 'test-llm-gov-key-2';
     const server = await startFunDashboardServer({
       port: 0,
+      apiKey: testApiKey,
       getConfig: () => mockRuntimeConfig,
       updateConfig: (next) => {
         updateCalledWith = next;
@@ -963,10 +989,18 @@ describe('Dashboard API: modelos por funcionalidade em tempo real', () => {
       assert.strictEqual(personaItem.modelOverride, '');
       assert.strictEqual(personaItem.effectiveModel, 'modelo-padrao');
 
-      // 2. POST com modelo global novo
+      // 1b. POST sem x-api-key deve falhar com 401
       res = await fetch(`${baseUrl}/api/fun/llm/config`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ zenModel: 'modelo-global-novo' }),
+      });
+      assert.strictEqual(res.status, 401);
+
+      // 2. POST com modelo global novo
+      res = await fetch(`${baseUrl}/api/fun/llm/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': testApiKey },
         body: JSON.stringify({ zenModel: 'modelo-global-novo' }),
       });
       assert.strictEqual(res.status, 200);
@@ -980,7 +1014,7 @@ describe('Dashboard API: modelos por funcionalidade em tempo real', () => {
       // 3. Override só de persona — merge parcial preserva os outros
       res = await fetch(`${baseUrl}/api/fun/llm/config`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': testApiKey },
         body: JSON.stringify({ llmModels: { persona: 'modelo-y' } }),
       });
       assert.strictEqual(res.status, 200);
@@ -999,7 +1033,7 @@ describe('Dashboard API: modelos por funcionalidade em tempo real', () => {
       // 4. Limpar o override (string vazia) volta a herdar o global
       res = await fetch(`${baseUrl}/api/fun/llm/config`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': testApiKey },
         body: JSON.stringify({ llmModels: { persona: '' } }),
       });
       assert.strictEqual(res.status, 200);
@@ -1013,7 +1047,7 @@ describe('Dashboard API: modelos por funcionalidade em tempo real', () => {
       mockRuntimeConfig.llmModels = { ...(mockRuntimeConfig.llmModels || {}), qmp: 'modelo-qmp-novo' };
       res = await fetch(`${baseUrl}/api/fun/llm/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': testApiKey },
         body: JSON.stringify({ llmModels: { qmp: 'modelo-qmp-novo' } }),
       });
       assert.strictEqual(res.status, 200);
@@ -1025,7 +1059,7 @@ describe('Dashboard API: modelos por funcionalidade em tempo real', () => {
       // 6. Limpar llmModels.qmp também zera o legado qmpZenModel
       res = await fetch(`${baseUrl}/api/fun/llm/config`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': testApiKey },
         body: JSON.stringify({ llmModels: { qmp: '' } }),
       });
       assert.strictEqual(res.status, 200);

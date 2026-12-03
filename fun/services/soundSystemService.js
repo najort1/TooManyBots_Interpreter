@@ -98,9 +98,13 @@ export function createSoundSystemService({ repository, fetchImpl = globalThis.fe
   async function enqueue({ scopeKey, userJid, requestedByName, url, now: at = now() }) {
     const videoId = extractYouTubeVideoId(url);
     if (!videoId) return { ok: false, reason: 'youtube-link-invalid' };
-    if (repository.listActive(scopeKey, QUEUE_LIMIT + 1).length >= QUEUE_LIMIT) return { ok: false, reason: 'queue-full' };
+    const isFull = () => (typeof repository.countActive === 'function'
+      ? repository.countActive(scopeKey) >= QUEUE_LIMIT
+      : repository.listActive(scopeKey, QUEUE_LIMIT + 1).length >= QUEUE_LIMIT);
+    if (isFull()) return { ok: false, reason: 'queue-full' };
     const metadata = await resolveMetadata(videoId);
-    const track = repository.transaction(() => {
+    const txResult = repository.transaction(() => {
+      if (isFull()) return { ok: false, reason: 'queue-full' };
       const added = repository.appendTrack({
         scopeKey,
         mediaId: videoId,
@@ -113,9 +117,10 @@ export function createSoundSystemService({ repository, fetchImpl = globalThis.fe
       });
       repository.ensureState(scopeKey, at);
       if (!repository.getCurrent(scopeKey)) repository.startTrack(scopeKey, added.id, at);
-      return added;
+      return { ok: true, track: added };
     });
-    return { ok: true, track: publicTrack(track), state: getState({ scopeKey, now: at }) };
+    if (!txResult.ok) return { ok: false, reason: txResult.reason };
+    return { ok: true, track: publicTrack(txResult.track), state: getState({ scopeKey, now: at }) };
   }
 
   function reportDuration({ scopeKey, trackId, durationSeconds, now: at = now() }) {

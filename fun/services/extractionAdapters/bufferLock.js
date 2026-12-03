@@ -27,7 +27,8 @@ export function createBufferLock() {
     });
 
     // Encadeia a execução após a promessa anterior do mesmo escopo
-    scopeLocks.set(key, previousPromise.then(() => currentPromise, () => currentPromise));
+    const tailPromise = previousPromise.then(() => currentPromise, () => currentPromise);
+    scopeLocks.set(key, tailPromise);
 
     try {
       await previousPromise;
@@ -35,7 +36,7 @@ export function createBufferLock() {
     } finally {
       releaseLock();
       // Limpeza de memória quando a fila do escopo esvazia
-      if (scopeLocks.get(key) === currentPromise) {
+      if (scopeLocks.get(key) === tailPromise) {
         scopeLocks.delete(key);
       }
     }

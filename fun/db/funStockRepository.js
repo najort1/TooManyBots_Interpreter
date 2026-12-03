@@ -411,6 +411,7 @@ export function createFunStockRepository({ getDatabase = getDb } = {}) {
   }
 
   return {
+    getDatabase,
     ensureQuotes,
     getQuote,
     listQuotes,

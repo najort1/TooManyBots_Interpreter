@@ -13,11 +13,14 @@ import {
   Users,
   UserCheck,
   Info,
+  AlertTriangle,
+  History,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { formatCoins, formatNumber, formatPctGrouped } from "@/lib/format";
 import type { EconomyMetrics } from "@/lib/types";
 import { cn } from "@/lib/cn";
+import { dailyFlowExtras, describeDailyCoverage } from "./coverage.js";
 
 type Props = {
   metrics: EconomyMetrics;
@@ -39,7 +42,44 @@ export function MonetaryHealthBadge({ metrics }: Props) {
     economicPlayers,
     passiveMembers,
     participationRate,
+    dailyLedgerSince,
+    dailyCoverage,
   } = metrics;
+
+  // AR-005: cobertura do ledger diário — sem data inventada quando ausente.
+  const coverage = describeDailyCoverage({
+    dailyCoverage,
+    dailyLedgerSince,
+    windowStartAt: mintSink24h?.windowStartAt ?? null,
+  });
+  const flowExtras = dailyFlowExtras(mintSink24h);
+  const CoverageIcon =
+    coverage.coverage === "full"
+      ? CheckCircle2
+      : coverage.coverage === "partial"
+        ? AlertTriangle
+        : History;
+  const coverageTone =
+    coverage.tone === "success"
+      ? {
+          border: "border-emerald-500/30 dark:border-emerald-500/20",
+          bg: "bg-emerald-50/40 dark:bg-emerald-950/20",
+          icon: "text-emerald-600 dark:text-emerald-400",
+          text: "text-emerald-900 dark:text-emerald-200",
+        }
+      : coverage.tone === "warn"
+        ? {
+            border: "border-amber-500/40 dark:border-amber-500/30",
+            bg: "bg-amber-50/40 dark:bg-amber-950/20",
+            icon: "text-amber-600 dark:text-amber-400",
+            text: "text-amber-900 dark:text-amber-200",
+          }
+        : {
+            border: "border-zinc-300 dark:border-zinc-700",
+            bg: "bg-zinc-50 dark:bg-zinc-900",
+            icon: "text-zinc-500 dark:text-zinc-400",
+            text: "text-zinc-700 dark:text-zinc-200",
+          };
 
   // Fallback para payloads antigos sem os novos campos de participação
   const economicCount = economicPlayers ?? activePlayers;
@@ -186,6 +226,33 @@ export function MonetaryHealthBadge({ metrics }: Props) {
         </div>
       </div>
 
+      {/* AR-005: cobertura do ledger diário (ECON-AR-10) — nunca inventa data */}
+      <div
+        className={cn(
+          "flex flex-col gap-1 rounded-lg border px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between",
+          coverageTone.border,
+          coverageTone.bg
+        )}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <CoverageIcon
+            className={cn("h-4 w-4 shrink-0", coverageTone.icon)}
+            aria-hidden="true"
+          />
+          <span className={cn("text-xs font-semibold", coverageTone.text)}>
+            {coverage.label}
+          </span>
+          {coverage.hasDate && coverage.sinceLabel ? (
+            <span className="text-xs text-zinc-500 dark:text-zinc-400">
+              · início do ledger: {coverage.sinceLabel}
+            </span>
+          ) : null}
+        </div>
+        <p className="text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-300 sm:max-w-[60%] sm:text-right">
+          {coverage.detail}
+        </p>
+      </div>
+
       {/* Banner de Participação Econômica */}
       <div className="flex flex-col gap-2 rounded-lg border border-zinc-200 bg-white px-4 py-3 shadow-sm sm:flex-row sm:items-center sm:justify-between dark:border-zinc-800 dark:bg-zinc-900">
         <div className="flex items-center gap-3">
@@ -287,6 +354,17 @@ export function MonetaryHealthBadge({ metrics }: Props) {
           <div className="mt-0.5 text-[11px] text-zinc-600 dark:text-zinc-500">
             +{formatCoins(mintSink24h.minted)} / -{formatCoins(mintSink24h.sunk)}
           </div>
+          {flowExtras.transfers !== null ? (
+            <div className="mt-0.5 text-[11px] text-zinc-600 dark:text-zinc-500">
+              Transferências: {formatCoins(flowExtras.transfers)}
+            </div>
+          ) : null}
+          {flowExtras.escrowDelta !== null ? (
+            <div className="mt-0.5 text-[11px] text-zinc-600 dark:text-zinc-500">
+              Escrow: {flowExtras.escrowDelta > 0 ? "+" : ""}
+              {formatCoins(flowExtras.escrowDelta)}
+            </div>
+          ) : null}
         </div>
 
         {/* Jackpot Cassino */}

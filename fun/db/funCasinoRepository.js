@@ -126,8 +126,58 @@ export function createFunCasinoRepository({ getDatabase = getDb } = {}) {
       );
   }
 
+  /**
+   * Corte temporal da série de empates de blackjack (M2/ECON-AR-04).
+   *
+   * O baseline gravava 'bj-push' em dois caminhos indistinguíveis (natural sem
+   * `won` e stand já com `won`), então o histórico não é reconciliável sem
+   * aproximação. Em vez de backfill heurístico, expomos o corte para que
+   * ranking/API sinalizem "histórico parcialmente indeterminado".
+   *
+   * @returns {number|null} timestamp (ms) do patch, ou null se o schema ainda
+   *   não registrou o marcador.
+   */
+  let accountingSinceCache = null;
+  function getAccountingSince() {
+    if (accountingSinceCache !== null) return accountingSinceCache;
+    try {
+      const row = getDatabase()
+        .prepare(
+          `SELECT result_json FROM ${ANALYTICS_SCHEMA}.fun_economy_idempotency
+           WHERE scope_key = '__global__' AND operation = 'migration' AND idempotency_key = 'bj-push-accounting-v1'`
+        )
+        .get();
+      const parsed = parseJson(row?.result_json, {});
+      const since = Number(parsed?.accountingSince) || 0;
+      if (since > 0) accountingSinceCache = since;
+    } catch {
+      // schema antigo/sem tabela: continua indeterminado (null)
+    }
+    return accountingSinceCache;
+  }
+
+  /** Usuários com linha 'bj-push' anterior ao corte (série potencialmente incompleta). */
+  function hasLegacyBjPush(userJid, scopeKey, accountingSince) {
+    if (!accountingSince) return false;
+    try {
+      const row = getDatabase()
+        .prepare(
+          `SELECT 1 AS found FROM ${ANALYTICS_SCHEMA}.fun_coin_ledger
+           WHERE scope_key = ? AND to_jid = ? AND reason = 'bj-push'
+             AND amount > 0 AND created_at < ?
+           LIMIT 1`
+        )
+        .get(String(scopeKey || ''), String(userJid || ''), Number(accountingSince));
+      return Boolean(row);
+    } catch {
+      return false;
+    }
+  }
+
   function getStats(userJid, scopeKey) {
     ensureSchema();
+    const accountingSince = getAccountingSince();
+    const historicalPartial = hasLegacyBjPush(userJid, scopeKey, accountingSince);
     const row = getDatabase()
       .prepare(
         `SELECT * FROM ${ANALYTICS_SCHEMA}.fun_casino_stats
@@ -135,32 +185,61 @@ export function createFunCasinoRepository({ getDatabase = getDb } = {}) {
       )
       .get(String(userJid || ''), String(scopeKey || ''));
     if (!row) {
-      return { userJid, scopeKey, wagered: 0, won: 0, lost: 0, games: 0, profit: 0 };
+      return {
+        userJid,
+        scopeKey,
+        wagered: 0,
+        won: 0,
+        lost: 0,
+        games: 0,
+        profit: 0,
+        accountingSince,
+        historicalPartial,
+      };
     }
+    const wagered = Number(row.wagered) || 0;
     const won = Number(row.won) || 0;
     const lost = Number(row.lost) || 0;
     return {
       userJid: String(row.user_jid),
       scopeKey: String(row.scope_key),
-      wagered: Number(row.wagered) || 0,
+      wagered,
       won,
       lost,
       games: Number(row.games) || 0,
-      profit: won - lost,
+      profit: won - wagered,
+      accountingSince,
+      historicalPartial,
     };
   }
 
   function getLeaderboard(scopeKey, limit = 10) {
     ensureSchema();
+    const accountingSince = getAccountingSince();
+    const lim = Math.max(1, Math.min(50, Math.floor(Number(limit) || 10)));
     const rows = getDatabase()
       .prepare(
-        `SELECT user_jid, wagered, won, lost, games, (won - lost) AS profit
+        `SELECT user_jid, wagered, won, lost, games, (won - wagered) AS profit
          FROM ${ANALYTICS_SCHEMA}.fun_casino_stats
          WHERE scope_key = ?
          ORDER BY profit DESC, won DESC, games DESC
          LIMIT ?`
       )
-      .all(String(scopeKey || ''), Math.max(1, Math.min(50, Math.floor(Number(limit) || 10))));
+      .all(String(scopeKey || ''), lim);
+    let partialUsers = new Set();
+    if (accountingSince) {
+      try {
+        const partial = getDatabase()
+          .prepare(
+            `SELECT DISTINCT to_jid FROM ${ANALYTICS_SCHEMA}.fun_coin_ledger
+             WHERE scope_key = ? AND reason = 'bj-push' AND amount > 0 AND created_at < ?`
+          )
+          .all(String(scopeKey || ''), Number(accountingSince));
+        partialUsers = new Set(partial.map((r) => String(r.to_jid)));
+      } catch {
+        partialUsers = new Set();
+      }
+    }
     return rows.map((r, i) => ({
       rank: i + 1,
       userJid: String(r.user_jid),
@@ -169,6 +248,8 @@ export function createFunCasinoRepository({ getDatabase = getDb } = {}) {
       lost: Number(r.lost) || 0,
       games: Number(r.games) || 0,
       profit: Number(r.profit) || 0,
+      accountingSince,
+      historicalPartial: partialUsers.has(String(r.user_jid)),
     }));
   }
 
@@ -204,13 +285,44 @@ export function createFunCasinoRepository({ getDatabase = getDb } = {}) {
 
   function purgeExpiredSessions(now = Date.now()) {
     ensureSchema();
+    const db = getDatabase();
+    const ts = Number(now) || Date.now();
     // bingo_room: limpeza com reembolso fica no casinoService (não apagar sem refund)
-    getDatabase()
-      .prepare(
+    return db.transaction(() => {
+      const expired = db
+        .prepare(
+          `SELECT id, scope_key, user_jid, kind, stake
+           FROM ${ANALYTICS_SCHEMA}.fun_casino_sessions
+           WHERE expires_at < ? AND kind != 'bingo_room'`
+        )
+        .all(ts);
+
+      const delStmt = db.prepare(
         `DELETE FROM ${ANALYTICS_SCHEMA}.fun_casino_sessions
-         WHERE expires_at < ? AND kind != 'bingo_room'`
-      )
-      .run(Number(now) || Date.now());
+         WHERE id = ? AND expires_at < ?`
+      );
+
+      let settled = 0;
+      for (const row of expired) {
+        const res = delStmt.run(String(row.id), ts);
+        if ((res?.changes || 0) !== 1) continue;
+        const kind = String(row.kind || '');
+        const stake = Math.max(0, Math.floor(Number(row.stake) || 0));
+        if ((kind === 'crash' || kind === 'blackjack') && stake > 0) {
+          recordStats({
+            userJid: String(row.user_jid),
+            scopeKey: String(row.scope_key),
+            wagered: stake,
+            won: 0,
+            lost: stake,
+            games: 1,
+            now: ts,
+          });
+          settled += 1;
+        }
+      }
+      return settled;
+    })();
   }
 
   function mapSessionRow(row) {

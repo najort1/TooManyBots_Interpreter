@@ -847,7 +847,12 @@ test('transcribe: close atrasado desfaz a retenção fail-safe e libera a vaga',
   const transcriber = createLocalTranscriber({
     modelPath: makeModel(root),
     tempDir: root,
-    timeoutMs: 20,
+    // Orçamento TOTAL (probe + decode + whisper). 20ms era menor que o custo de
+    // `resolveFfmpegBinary` sob carga paralela e o módulo expirava ANTES de
+    // spawnar o whisper que trava no kill — o oráculo `wedged === true` nunca
+    // era exercitado. 250ms garante que o probe (5ms) e o decode (5ms) fechem e o
+    // whisper receba o restante e trave.
+    timeoutMs: 250,
     spawnImpl,
   });
 
@@ -855,7 +860,10 @@ test('transcribe: close atrasado desfaz a retenção fail-safe e libera a vaga',
   assert.deepEqual(result, { ok: false, reason: LOCAL_TRANSCRIBE_REASONS.TIMEOUT });
   assert.equal(getLocalTranscriberStatus().wedged, true, 'sem close, a vaga fica retida');
 
-  await new Promise((resolve) => setTimeout(resolve, 1_300));
+  // Carência do kill (2s) + close atrasado (3s desde o kill): esperar 2,2s dá
+  // ~1,2s de folga sobre o close, então o teste não depende de precisão de timer
+  // sob carga paralela.
+  await new Promise((resolve) => setTimeout(resolve, 2_200));
 
   const status = getLocalTranscriberStatus();
   assert.equal(status.wedged, false, 'close atrasado desfaz a retenção');
@@ -880,7 +888,12 @@ test('transcribe: filho que ignora o kill retém a vaga e o temporário (fail-sa
   const transcriber = createLocalTranscriber({
     modelPath: makeModel(root),
     tempDir: root,
-    timeoutMs: 20,
+    // Orçamento TOTAL (probe + decode + whisper), não por passo. 20ms era
+    // menor que o custo de `resolveFfmpegBinary` sob carga paralela: o módulo
+    // expirava ANTES de spawnar o whisper travado, e o oráculo do filho wedged
+    // nunca era exercitado. 250ms é determinístico — o probe e o decode deste
+    // stub fecham em ~5ms cada, e o whisper recebe o restante e trava.
+    timeoutMs: 250,
     spawnImpl,
   });
 

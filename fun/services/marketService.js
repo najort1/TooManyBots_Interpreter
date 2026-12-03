@@ -4,6 +4,7 @@
  */
 
 import { getDb } from '../../db/context.js';
+import { runInTransaction, txRollback } from '../db/transaction.js';
 import { openaiChatComplete } from '../llm/openaiClient.js';
 import { ollamaGenerate } from '../llm/ollamaClient.js';
 import { resolveZenTaskParams } from '../llm/zenTaskParams.js';
@@ -1245,59 +1246,59 @@ export function createMarketService({
       return { ok: false, reason: 'no-license' };
     }
 
-    ensureMarket(scopeKey, funConfig, now);
-    const stock = marketRepository.getStock(scopeKey, col.id);
-    if (stock <= 0) {
-      return { ok: false, reason: 'out-of-stock' };
-    }
+    return runInTransaction([repository, marketRepository], () => {
+      ensureMarket(scopeKey, funConfig, now);
+      const stock = marketRepository.getStock(scopeKey, col.id);
+      if (stock <= 0) {
+        return { ok: false, reason: 'out-of-stock' };
+      }
 
-    const p = marketRepository.getPrice(scopeKey, col.id);
-    const price = p?.price ?? col.basePrice;
-    const bal =
-      repository.getUserStats(userJid, scopeKey)?.coins ??
-      repository.ensureUserRow(userJid, scopeKey, now).coins;
-    if (bal < price) {
-      return { ok: false, reason: 'insufficient-funds', coins: bal, price };
-    }
+      const p = marketRepository.getPrice(scopeKey, col.id);
+      const price = p?.price ?? col.basePrice;
+      const bal =
+        repository.getUserStats(userJid, scopeKey)?.coins ??
+        repository.ensureUserRow(userJid, scopeKey, now).coins;
+      if (bal < price) {
+        return { ok: false, reason: 'insufficient-funds', coins: bal, price };
+      }
 
-    if (!marketRepository.consumeStock(scopeKey, col.id, now)) {
-      return { ok: false, reason: 'out-of-stock' };
-    }
+      if (!marketRepository.consumeStock(scopeKey, col.id, now)) {
+        return txRollback({ ok: false, reason: 'out-of-stock' });
+      }
 
-    const spend = repository.addCoins({
-      userJid,
-      scopeKey,
-      amount: -price,
-      now,
-      reason: `shop-buy:${col.id}`,
+      const spend = repository.addCoins({
+        userJid,
+        scopeKey,
+        amount: -price,
+        now,
+        reason: `shop-buy:${col.id}`,
+      });
+      if (!spend.ok) {
+        return txRollback({ ok: false, reason: 'spend-failed' });
+      }
+
+      const inv = marketRepository.addInventory({
+        userJid,
+        scopeKey,
+        itemId: col.id,
+        acquiredPrice: price,
+        condition: 'ok',
+        usesLeft: Number.isFinite(col.uses) ? col.uses : -1,
+        now,
+      });
+
+      recordTrade(scopeKey, col.id, 'buy', price, now);
+
+      return {
+        ok: true,
+        item: col,
+        price,
+        inventory: inv,
+        stockLeft: marketRepository.getStock(scopeKey, col.id),
+        coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
+        trend: p?.trend || 'flat',
+      };
     });
-    if (!spend.ok) {
-      // devolve estoque
-      marketRepository.setStock(scopeKey, col.id, stock, now);
-      return { ok: false, reason: 'spend-failed' };
-    }
-
-    const inv = marketRepository.addInventory({
-      userJid,
-      scopeKey,
-      itemId: col.id,
-      acquiredPrice: price,
-      condition: 'ok',
-      usesLeft: Number.isFinite(col.uses) ? col.uses : -1,
-      now,
-    });
-
-    recordTrade(scopeKey, col.id, 'buy', price, now);
-
-    return {
-      ok: true,
-      item: col,
-      price,
-      inventory: inv,
-      stockLeft: marketRepository.getStock(scopeKey, col.id),
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-      trend: p?.trend || 'flat',
-    };
   }
 
   // compat aliases
@@ -2779,60 +2780,61 @@ function formatAssaultHelp(scopeKey, funConfig = {}, userJid = '') {
   }
 
   function buyFromBazaar({ userJid, scopeKey, listingId, now = Date.now() }) {
-    const listing = marketRepository.getListing(listingId);
-    if (!listing || listing.scopeKey !== scopeKey || listing.status !== 'open') {
-      return { ok: false, reason: 'not-found' };
-    }
-    if (listing.sellerJid === userJid) return { ok: false, reason: 'self-buy' };
-    const inv = marketRepository.getInventoryById(listing.inventoryId);
-    if (!inv || inv.condition === 'broken') {
-      marketRepository.closeListing(listingId, 'cancelled');
-      return { ok: false, reason: 'item-gone' };
-    }
-    const price = listing.price;
-    const bal =
-      repository.getUserStats(userJid, scopeKey)?.coins ??
-      repository.ensureUserRow(userJid, scopeKey, now).coins;
-    if (bal < price) {
-      return { ok: false, reason: 'insufficient-funds', coins: bal, price };
-    }
-    const spend = repository.addCoins({
-      userJid,
-      scopeKey,
-      amount: -price,
-      now,
-      reason: `bazaar-buy:${listing.id}`,
+    return runInTransaction([repository, marketRepository], () => {
+      const listing = marketRepository.getListing(listingId);
+      if (!listing || listing.scopeKey !== scopeKey || listing.status !== 'open') {
+        return { ok: false, reason: 'not-found' };
+      }
+      if (listing.sellerJid === userJid) return { ok: false, reason: 'self-buy' };
+      const inv = marketRepository.getInventoryById(listing.inventoryId);
+      if (!inv || inv.condition === 'broken') {
+        marketRepository.closeListing(listingId, 'cancelled');
+        return { ok: false, reason: 'item-gone' };
+      }
+      const price = listing.price;
+      const bal =
+        repository.getUserStats(userJid, scopeKey)?.coins ??
+        repository.ensureUserRow(userJid, scopeKey, now).coins;
+      if (bal < price) {
+        return { ok: false, reason: 'insufficient-funds', coins: bal, price };
+      }
+      const closed = marketRepository.closeListing(listingId, 'sold');
+      if (!closed) {
+        return txRollback({ ok: false, reason: 'not-found' });
+      }
+      const transfer = repository.transferCoins({
+        fromJid: userJid,
+        toJid: listing.sellerJid,
+        scopeKey,
+        amount: price,
+        now,
+        reason: 'bazaar-trade',
+      });
+      if (!transfer?.ok) {
+        return txRollback({ ok: false, reason: transfer?.reason || 'spend-failed' });
+      }
+      const uses = inv.usesLeft;
+      marketRepository.deleteInventory(inv.id);
+      const newInv = marketRepository.addInventory({
+        userJid,
+        scopeKey,
+        itemId: inv.itemId,
+        acquiredPrice: price,
+        condition: 'ok',
+        usesLeft: uses,
+        now,
+      });
+      recordTrade(scopeKey, listing.itemId, 'buy', price, now);
+      return {
+        ok: true,
+        listing: closed,
+        inventory: newInv,
+        collectible: getCollectible(inv.itemId),
+        price,
+        coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
+        sellerJid: listing.sellerJid,
+      };
     });
-    if (!spend.ok) return { ok: false, reason: 'spend-failed' };
-    repository.addCoins({
-      userJid: listing.sellerJid,
-      scopeKey,
-      amount: price,
-      now,
-      reason: `bazaar-sell:${listing.id}`,
-    });
-    const uses = inv.usesLeft;
-    marketRepository.deleteInventory(inv.id);
-    const newInv = marketRepository.addInventory({
-      userJid,
-      scopeKey,
-      itemId: inv.itemId,
-      acquiredPrice: price,
-      condition: 'ok',
-      usesLeft: uses,
-      now,
-    });
-    marketRepository.closeListing(listingId, 'sold');
-    recordTrade(scopeKey, listing.itemId, 'buy', price, now);
-    return {
-      ok: true,
-      listing,
-      inventory: newInv,
-      collectible: getCollectible(inv.itemId),
-      price,
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-      sellerJid: listing.sellerJid,
-    };
   }
 
   function repairItem({
@@ -2842,37 +2844,39 @@ function formatAssaultHelp(scopeKey, funConfig = {}, userJid = '') {
     funConfig = {},
     now = Date.now(),
   }) {
-    const inv = marketRepository.getInventoryById(inventoryId);
-    if (!inv || inv.userJid !== userJid || inv.scopeKey !== scopeKey) {
-      return { ok: false, reason: 'not-found' };
-    }
-    if (inv.condition !== 'broken') return { ok: false, reason: 'not-broken' };
-    const col = getCollectible(inv.itemId);
-    const price =
-      marketRepository.getPrice(scopeKey, inv.itemId)?.price || col?.basePrice || 50;
-    const cost = Math.max(5, Math.floor(price * opts(funConfig).repairRate));
-    const bal =
-      repository.getUserStats(userJid, scopeKey)?.coins ??
-      repository.ensureUserRow(userJid, scopeKey, now).coins;
-    if (bal < cost) {
-      return { ok: false, reason: 'insufficient-funds', coins: bal, price: cost };
-    }
-    const spend = repository.addCoins({
-      userJid,
-      scopeKey,
-      amount: -cost,
-      now,
-      reason: `repair:${inv.itemId}`,
+    return runInTransaction([repository, marketRepository], () => {
+      const inv = marketRepository.getInventoryById(inventoryId);
+      if (!inv || inv.userJid !== userJid || inv.scopeKey !== scopeKey) {
+        return { ok: false, reason: 'not-found' };
+      }
+      if (inv.condition !== 'broken') return { ok: false, reason: 'not-broken' };
+      const col = getCollectible(inv.itemId);
+      const price =
+        marketRepository.getPrice(scopeKey, inv.itemId)?.price || col?.basePrice || 50;
+      const cost = Math.max(5, Math.floor(price * opts(funConfig).repairRate));
+      const bal =
+        repository.getUserStats(userJid, scopeKey)?.coins ??
+        repository.ensureUserRow(userJid, scopeKey, now).coins;
+      if (bal < cost) {
+        return { ok: false, reason: 'insufficient-funds', coins: bal, price: cost };
+      }
+      const spend = repository.addCoins({
+        userJid,
+        scopeKey,
+        amount: -cost,
+        now,
+        reason: `repair:${inv.itemId}`,
+      });
+      if (!spend.ok) return txRollback({ ok: false, reason: 'spend-failed' });
+      marketRepository.setInventoryCondition(inv.id, 'ok', now);
+      return {
+        ok: true,
+        inventory: marketRepository.getInventoryById(inv.id),
+        cost,
+        collectible: col,
+        coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
+      };
     });
-    if (!spend.ok) return { ok: false, reason: 'spend-failed' };
-    marketRepository.setInventoryCondition(inv.id, 'ok', now);
-    return {
-      ok: true,
-      inventory: marketRepository.getInventoryById(inv.id),
-      cost,
-      collectible: col,
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-    };
   }
 
   function formatShopList(scopeKey, funConfig, shop = 'utility', userJid = '') {

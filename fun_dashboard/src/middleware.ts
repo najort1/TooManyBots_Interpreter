@@ -5,7 +5,9 @@ import {
   DASHBOARD_KEY_HEADER,
   DASHBOARD_KEY_QUERY,
   extractApiKey,
+  getDashboardApiKey,
   isProtectedPath,
+  isPublicGamePath,
   isValidApiKey,
 } from "@/lib/dashboardAuth";
 import { rateLimit } from "@/lib/rateLimit";
@@ -72,9 +74,17 @@ function unauthorized(isApi: boolean, reason: string) {
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
+  // Bloqueio duro antes do rewrite: criação de sala de teste proibida pelo gateway web
+  if (pathname === "/api/fun/games/create") {
+    return NextResponse.json(
+      { ok: false, error: "test_room_creation_forbidden" },
+      { status: 403 }
+    );
+  }
+
   const publicHouseRoute = pathname === "/casas" || pathname.startsWith("/casas/") || pathname === "/api/fun/houses" || pathname.startsWith("/api/fun/houses/");
   const publicCarRoute = pathname === "/carros" || pathname.startsWith("/carros/") || pathname === "/api/fun/cars" || pathname.startsWith("/api/fun/cars/");
-  const publicGameRoute = pathname === "/jogos" || pathname.startsWith("/jogos/") || pathname === "/api/fun/games" || pathname.startsWith("/api/fun/games/");
+  const publicGameRoute = isPublicGamePath(pathname);
   const publicTokenRoute = publicHouseRoute || publicCarRoute || publicGameRoute;
 
   if (!isProtectedPath(pathname) && !publicTokenRoute) {
@@ -122,8 +132,43 @@ export function middleware(req: NextRequest) {
     return res;
   }
 
-  const key = extractApiKey(req);
   const isApi = pathname.startsWith("/api/");
+
+  if (isProtectedPath(pathname) && !getDashboardApiKey()) {
+    if (isApi) {
+      return NextResponse.json(
+        { error: "dashboard-auth-not-configured" },
+        { status: 503 }
+      );
+    }
+    const html = `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Fun · Configuração pendente</title>
+  <style>
+    body{font-family:system-ui,sans-serif;background:#fafafa;color:#18181b;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
+    .card{background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:1.5rem;max-width:26rem;width:90%}
+    h1{font-size:1.1rem;margin:0 0 .5rem}
+    p{font-size:.875rem;color:#52525b;margin:0;line-height:1.5}
+    code{font-size:.8rem;background:#f4f4f5;padding:.1rem .35rem;border-radius:4px}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Dashboard não configurado</h1>
+    <p>Defina a variável de ambiente <code>FUN_DASHBOARD_API_KEY</code> no arquivo <code>.env</code> do servidor para habilitar o acesso autenticado ao dashboard.</p>
+  </div>
+</body>
+</html>`;
+    return new NextResponse(html, {
+      status: 503,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  }
+
+  const key = extractApiKey(req);
 
   if (!isValidApiKey(key)) {
     return unauthorized(isApi, "missing-or-invalid-api-key");
@@ -172,6 +217,17 @@ export const config = {
     "/bolsa",
     "/bolsa/:path*",
     "/casas/:path*",
+    // AR-001: /logs (página + JS) estava fora do matcher e era servida sem auth,
+    // embora `/api/fun/logs` já respondesse 401. A política vive em
+    // `isProtectedPath` (fail-secure) — o matcher só precisa entregar a rota.
+    "/logs",
+    "/logs/:path*",
+    "/economia",
+    "/economia/:path*",
+    "/desafios",
+    "/desafios/:path*",
+    "/changelog",
+    "/changelog/:path*",
     "/groups/:path*",
     "/settings/:path*",
     "/selfheal/:path*",

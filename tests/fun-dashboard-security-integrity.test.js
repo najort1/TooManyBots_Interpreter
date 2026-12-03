@@ -1,7 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import Database from 'better-sqlite3';
+import { initDb } from '../db/index.js';
+import { getDb } from '../db/context.js';
 import { startFunDashboardServer } from '../fun/dashboard/server.js';
 import { DEFAULT_FUN_CONFIG } from '../fun/constants.js';
+import { ensureFunSchema } from '../fun/schema.js';
+import { createFunStatsRepository, _resetDefaultFunStatsRepository } from '../fun/db/funStatsRepository.js';
+import { createFunMarketRepository } from '../fun/db/funMarketRepository.js';
+import { createFunCasinoRepository } from '../fun/db/funCasinoRepository.js';
+import { createFunFactionRepository } from '../fun/db/funFactionRepository.js';
+import { createFunAccountRepository } from '../fun/db/funAccountRepository.js';
+import { createGameManager, GAME_PRIZE_LIMITS } from '../fun/games/gameManager.js';
+import { createGameAuthService } from '../fun/games/auth.js';
+import { DEFAULT_GAME_TEST_KEY, TEST_GAME_SCOPE_KEY } from '../fun/games/routes.js';
 
 test('constants: imageGenApiKey está vazia por padrão', () => {
   assert.equal(DEFAULT_FUN_CONFIG.imageGenApiKey, '');
@@ -375,6 +387,393 @@ test('dashboard security: bypass de ownership, rotas admin e mascaramento públi
     assert.equal(adminOverviewJson.topXp[0].userJid, ownerJid);
   } finally {
     process.env.FUN_DASHBOARD_API_KEY = oldApiKey;
+    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test('A2: hasAdminAccess fail-closed sem chave, Bearer/cookie com chave e bloqueio de bind público sem credencial', async () => {
+  const scopeKey = '120363010101010101@g.us';
+  const ownerJid = '5511999990001@s.whatsapp.net';
+  const oldApiKey = process.env.FUN_DASHBOARD_API_KEY;
+  delete process.env.FUN_DASHBOARD_API_KEY;
+
+  const baseServices = {
+    repository: {
+      countUsersInScope: () => 5,
+      getUserStats: () => ({ coins: 100 }),
+      getLeaderboard: () => [{ rank: 1, userJid: ownerJid, xp: 100, level: 2 }],
+      getCoinsLeaderboard: () => [{ rank: 1, userJid: ownerJid, coins: 100, level: 2 }],
+    },
+    groupRepository: {
+      listAll: () => [{ jid: scopeKey, name: 'Grupo A2', settings: {} }],
+      getGroupSettings: () => ({ groupJid: scopeKey, enabled: true }),
+    },
+  };
+
+  try {
+    // 1) Bind público ('0.0.0.0') sem chave deve rejeitar antes de abrir socket
+    await assert.rejects(
+      () =>
+        startFunDashboardServer({
+          port: 0,
+          apiKey: '',
+          getConfig: () => ({ dashboardHost: '0.0.0.0', groupWhitelistJids: [scopeKey] }),
+          funModule: { _services: baseServices },
+        }),
+      (err) => err?.code === 'DASHBOARD_PUBLIC_BIND_REQUIRES_API_KEY'
+    );
+
+    // 2) Bind público ('0.0.0.0') COM chave sobe normalmente
+    const publicServer = await startFunDashboardServer({
+      port: 0,
+      apiKey: 'public-bind-secret',
+      getConfig: () => ({ dashboardHost: '0.0.0.0', groupWhitelistJids: [scopeKey] }),
+      funModule: { _services: baseServices },
+    });
+    await new Promise((resolve, reject) => publicServer.close((err) => (err ? reject(err) : resolve())));
+
+    // 3) Loopback sem chave: mutações admin retornam 401 (fail-closed) e leituras públicas continuam 200 mascaradas
+    const noKeyServer = await startFunDashboardServer({
+      port: 0,
+      apiKey: '',
+      getConfig: () => ({ dashboardHost: '127.0.0.1', groupWhitelistJids: [scopeKey] }),
+      funModule: { _services: baseServices },
+    });
+    try {
+      const api = `http://127.0.0.1:${noKeyServer.address().port}`;
+      const unauthConfig = await fetch(`${api}/api/fun/config`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'anything' },
+        body: JSON.stringify({ prefix: '!' }),
+      });
+      assert.equal(unauthConfig.status, 401);
+      const unauthJson = await unauthConfig.json();
+      assert.equal(unauthJson.error, 'unauthorized');
+      assert.equal(unauthJson.reason, 'api-key-not-configured');
+
+      const pubOverview = await fetch(`${api}/api/fun/overview?scope=${encodeURIComponent(scopeKey)}`);
+      assert.equal(pubOverview.status, 200);
+      const pubOverviewJson = await pubOverview.json();
+      assert.equal(pubOverviewJson.topXp[0].userJid, 'user_****0001');
+    } finally {
+      await new Promise((resolve, reject) => noKeyServer.close((err) => (err ? reject(err) : resolve())));
+    }
+
+    // 4) Com chave configurada via deps.apiKey: aceita Bearer e cookie fun_dash_key
+    const keyedServer = await startFunDashboardServer({
+      port: 0,
+      apiKey: 'deps-secret-key',
+      getConfig: () => ({ dashboardHost: '127.0.0.1', groupWhitelistJids: [scopeKey] }),
+      funModule: { _services: baseServices },
+    });
+    try {
+      const api = `http://127.0.0.1:${keyedServer.address().port}`;
+      const bearerOverview = await fetch(`${api}/api/fun/overview?scope=${encodeURIComponent(scopeKey)}`, {
+        headers: { authorization: 'Bearer deps-secret-key' },
+      });
+      assert.equal(bearerOverview.status, 200);
+      assert.equal((await bearerOverview.json()).topXp[0].userJid, ownerJid);
+
+      const cookieOverview = await fetch(`${api}/api/fun/overview?scope=${encodeURIComponent(scopeKey)}`, {
+        headers: { cookie: 'fun_dash_key=deps-secret-key' },
+      });
+      assert.equal(cookieOverview.status, 200);
+      assert.equal((await cookieOverview.json()).topXp[0].userJid, ownerJid);
+    } finally {
+      await new Promise((resolve, reject) => keyedServer.close((err) => (err ? reject(err) : resolve())));
+    }
+  } finally {
+    if (oldApiKey === undefined) delete process.env.FUN_DASHBOARD_API_KEY;
+    else process.env.FUN_DASHBOARD_API_KEY = oldApiKey;
+  }
+});
+
+test('A1 HTTP: /api/fun/games/create e /api/fun/games/spawn exigem credenciais, rejeitam proxy/whitelist/prêmio inválido', async () => {
+  const prodScope = '120363020202020202@g.us';
+  const db = new Database(':memory:');
+  db.exec("ATTACH DATABASE ':memory:' AS analytics;");
+  ensureFunSchema(db);
+  const getDatabase = () => db;
+  const accountRepo = createFunAccountRepository({ getDatabase });
+  const factionRepo = createFunFactionRepository({ getDatabase });
+  const authService = createGameAuthService({ accountRepository: accountRepo, factionRepository: factionRepo });
+
+  let currentWhitelist = [prodScope];
+  const gameManager = createGameManager({
+    factionRepository: factionRepo,
+    accountRepository: accountRepo,
+    funConfig: { gameMaxPrize: 3000 },
+    getConfig: () => ({ gameMaxPrize: 3000 }),
+    sendGroupMessage: async () => {},
+  });
+
+  const oldGameTestKey = process.env.FUN_GAME_TEST_KEY;
+  delete process.env.FUN_GAME_TEST_KEY;
+
+  const server = await startFunDashboardServer({
+    port: 0,
+    apiKey: 'a1-admin-key',
+    getConfig: () => ({
+      dashboardHost: '127.0.0.1',
+      groupWhitelistJids: currentWhitelist,
+      gameMaxPrize: 3000,
+    }),
+    funModule: {
+      _services: {
+        repository: { countUsersInScope: () => 0 },
+        groupRepository: {},
+        gameManager,
+        gameAuthService: authService,
+      },
+    },
+  });
+
+  const api = `http://127.0.0.1:${server.address().port}`;
+  try {
+    // 1) Sem FUN_GAME_TEST_KEY configurado, mesmo enviando DEFAULT_GAME_TEST_KEY -> 403
+    const createDefaultKeyRes = await fetch(`${api}/api/fun/games/create`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-game-test-key': DEFAULT_GAME_TEST_KEY,
+      },
+      body: JSON.stringify({ gameType: 'quiz_royale', scopeKey: TEST_GAME_SCOPE_KEY }),
+    });
+    assert.equal(createDefaultKeyRes.status, 403);
+
+    // 2) Com FUN_GAME_TEST_KEY configurado, mas com headers de proxy reverso -> 403
+    process.env.FUN_GAME_TEST_KEY = 'explicit-test-key-a1';
+    for (const proxyHeader of ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'forwarded', 'via', 'cf-connecting-ip', 'cf-ray']) {
+      const proxyRes = await fetch(`${api}/api/fun/games/create`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-game-test-key': 'explicit-test-key-a1',
+          [proxyHeader]: '10.0.0.1',
+        },
+        body: JSON.stringify({ gameType: 'quiz_royale', scopeKey: TEST_GAME_SCOPE_KEY }),
+      });
+      assert.equal(proxyRes.status, 403, `Proxy header ${proxyHeader} deve ser rejeitado`);
+    }
+
+    // 3) Com FUN_GAME_TEST_KEY em escopo de produção -> 403
+    const createProdScopeRes = await fetch(`${api}/api/fun/games/create`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-game-test-key': 'explicit-test-key-a1',
+      },
+      body: JSON.stringify({ gameType: 'quiz_royale', scopeKey: prodScope }),
+    });
+    assert.equal(createProdScopeRes.status, 403);
+
+    // 4) Com FUN_GAME_TEST_KEY válido em TEST_GAME_SCOPE_KEY -> 200 e força isTest=true, announce=false, prize=0
+    const createOkRes = await fetch(`${api}/api/fun/games/create`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-game-test-key': 'explicit-test-key-a1',
+      },
+      body: JSON.stringify({ gameType: 'quiz_royale', scopeKey: TEST_GAME_SCOPE_KEY, prize: 9999 }),
+    });
+    assert.equal(createOkRes.status, 200);
+    const createOkJson = await createOkRes.json();
+    assert.equal(createOkJson.ok, true);
+    const createdRoom = gameManager.getRoom(createOkJson.room.id);
+    assert.equal(createdRoom.isTest, true);
+    assert.equal(createdRoom.announce, false);
+    assert.equal(createdRoom.prize, 0);
+
+    // 5) /api/fun/games/spawn sem admin -> 401
+    const spawnNoAuth = await fetch(`${api}/api/fun/games/spawn`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scope: prodScope, gameType: 'quiz_royale' }),
+    });
+    assert.equal(spawnNoAuth.status, 401);
+
+    // 6) /api/fun/games/spawn com whitelist vazia -> 403 scope-not-allowed
+    currentWhitelist = [];
+    const spawnEmptyWl = await fetch(`${api}/api/fun/games/spawn`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'a1-admin-key' },
+      body: JSON.stringify({ scope: prodScope, gameType: 'quiz_royale' }),
+    });
+    assert.equal(spawnEmptyWl.status, 403);
+    assert.equal((await spawnEmptyWl.json()).error, 'scope-not-allowed');
+
+    // 7) /api/fun/games/spawn com scope fora da whitelist -> 403
+    currentWhitelist = [prodScope];
+    const spawnOutsideWl = await fetch(`${api}/api/fun/games/spawn`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'a1-admin-key' },
+      body: JSON.stringify({ scope: '120363099999999999@g.us', gameType: 'quiz_royale' }),
+    });
+    assert.equal(spawnOutsideWl.status, 403);
+
+    // 8) /api/fun/games/spawn com prêmio fora da faixa -> 400 prize-out-of-range
+    for (const badPrize of [GAME_PRIZE_LIMITS.MIN - 1, 0, -50, 3001, 'invalid']) {
+      const badPrizeRes = await fetch(`${api}/api/fun/games/spawn`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'a1-admin-key' },
+        body: JSON.stringify({ scope: prodScope, gameType: 'quiz_royale', prize: badPrize }),
+      });
+      assert.equal(badPrizeRes.status, 400, `prize=${badPrize} deve retornar 400`);
+      const badPrizeJson = await badPrizeRes.json();
+      assert.equal(badPrizeJson.error, 'prize-out-of-range');
+      assert.equal(badPrizeJson.min, GAME_PRIZE_LIMITS.MIN);
+      assert.equal(badPrizeJson.max, 3000);
+    }
+  } finally {
+    gameManager.cleanup();
+    if (oldGameTestKey === undefined) delete process.env.FUN_GAME_TEST_KEY;
+    else process.env.FUN_GAME_TEST_KEY = oldGameTestKey;
+    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    db.close();
+  }
+});
+
+test('F23 HTTP: rotas de House Realtime rejeitam cena desconhecida/arbitrária com 400 invalid-scene', async () => {
+  const scopeKey = '120363030303030303@g.us';
+  const owner = { scopeKey, userJid: '551177770001@s.whatsapp.net' };
+  const noop = {};
+  const server = await startFunDashboardServer({
+    port: 0,
+    apiKey: 'house-f23-key',
+    getConfig: () => ({ dashboardHost: '127.0.0.1', groupWhitelistJids: [scopeKey] }),
+    funModule: {
+      _services: {
+        repository: {},
+        houseRepository: {
+          getHouseByPublicId: (_s, id) => (id === 'neighbor-pub-1' ? { publicId: 'neighbor-pub-1' } : null),
+          listHouses: () => [{ publicId: 'neighbor-pub-1' }],
+        },
+        houseService: noop,
+        avatarService: noop,
+        visitService: noop,
+        giftService: noop,
+        robberyService: noop,
+        houseLinkService: {
+          resolve: async (token) => (token === 'house-tok' ? owner : null),
+        },
+      },
+    },
+  });
+
+  const api = `http://127.0.0.1:${server.address().port}/api/fun/houses/house-tok`;
+  try {
+    for (const payload of [
+      { scene: 'spaceship' },
+      { scene: 'admin', sceneId: 'house-tok' },
+      { scene: 'house', sceneId: 'evil-room' },
+      { scene: 'street', sceneId: 'evil-street' },
+    ]) {
+      const badRes = await fetch(`${api}/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-house-token': 'house-tok' },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(badRes.status, 400, `Payload ${JSON.stringify(payload)} deveria retornar 400`);
+      assert.deepEqual(await badRes.json(), { ok: false, error: 'invalid-scene' });
+    }
+
+    const okOwn = await fetch(`${api}/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-house-token': 'house-tok' },
+      body: JSON.stringify({ scene: 'house', sceneId: 'house-tok' }),
+    });
+    assert.equal(okOwn.status, 201);
+
+    const okNeighbor = await fetch(`${api}/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-house-token': 'house-tok' },
+      body: JSON.stringify({ scene: 'house', sceneId: 'neighbor-pub-1' }),
+    });
+    assert.equal(okNeighbor.status, 201);
+
+    const okStreet = await fetch(`${api}/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-house-token': 'house-tok' },
+      body: JSON.stringify({ scene: 'street', sceneId: 'street' }),
+    });
+    assert.equal(okStreet.status, 201);
+  } finally {
+    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test('M1 + F04 HTTP: /api/fun/economy/metrics inclui daily em minted, exclui P2P/escrow e expõe fluxo completo', async () => {
+  await initDb();
+  _resetDefaultFunStatsRepository();
+  const statsRepo = createFunStatsRepository({ getDatabase: getDb });
+  const marketRepo = createFunMarketRepository({ getDatabase: getDb });
+  const casinoRepo = createFunCasinoRepository({ getDatabase: getDb });
+  const factionRepo = createFunFactionRepository({ getDatabase: getDb });
+
+  const scopeKey = `120363${String(Date.now()).slice(-10)}@g.us`;
+  const u1 = `551161${String(Date.now()).slice(-7)}@s.whatsapp.net`;
+  const u2 = `551162${String(Date.now()).slice(-7)}@s.whatsapp.net`;
+  const now = Date.now();
+
+  // Emissão real via daily (+250)
+  const dailyRes = statsRepo.claimDaily({ userJid: u1, scopeKey, rewardXp: 10, rewardCoins: 250, now });
+  assert.equal(dailyRes.claimed, true);
+  // Sink real (-40)
+  const sinkRes = statsRepo.addCoins({ userJid: u1, scopeKey, amount: -40, now, reason: 'market-buy', flowType: 'sink' });
+  assert.equal(sinkRes.coins, 210);
+  // Transferência P2P (100): não deve entrar em minted nem sunk
+  const transferRes = statsRepo.transferCoins({ fromJid: u1, toJid: u2, scopeKey, amount: 100, now, reason: 'pay' });
+  assert.equal(transferRes.ok, true);
+  // Escrow lock (30+30=60) + payout (60): não deve inflar minted
+  const lockRes = statsRepo.escrowBet({ scopeKey, aJid: u1, bJid: u2, amount: 30, now });
+  assert.equal(lockRes.ok, true);
+  const payoutRes = statsRepo.payoutBetWinner({ scopeKey, winnerJid: u2, pot: 60, now });
+  assert.equal(payoutRes.ok, true);
+
+  const server = await startFunDashboardServer({
+    port: 0,
+    apiKey: 'econ-m1-key',
+    getConfig: () => ({ dashboardHost: '127.0.0.1', groupWhitelistJids: [scopeKey] }),
+    funModule: {
+      _services: {
+        repository: statsRepo,
+        groupRepository: { listAll: () => [{ jid: scopeKey, name: 'Grupo M1', settings: {} }] },
+        marketRepository: marketRepo,
+        casinoRepository: casinoRepo,
+        factionRepository: factionRepo,
+      },
+    },
+  });
+
+  const api = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await fetch(`${api}/api/fun/economy/metrics?scope=${encodeURIComponent(scopeKey)}`);
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.ok, true);
+    assert.equal(json.mintSink24h.minted, 250);
+    assert.equal(json.mintSink24h.sunk, 40);
+    assert.equal(json.mintSink24h.net, 210);
+    assert.equal(json.mintSink24h.transfers, 100);
+    assert.equal(json.mintSink24h.escrowLocked, 60);
+    assert.equal(json.mintSink24h.escrowReleased, 60);
+    assert.equal(json.mintSink24h.escrowDelta, 0);
+    assert.equal(json.mintSink24h.dailyTrackedInLedger, true);
+    // ECON-AR-10: cobertura do ledger diário é explícita (nunca "zero silencioso").
+    assert.equal(
+      json.mintSink24h.dailyCoverage,
+      'partial',
+      'histórico anterior à coluna daily deve ser marcado como cobertura parcial'
+    );
+    assert.equal(typeof json.mintSink24h.dailyLedgerSince, 'number');
+    assert.ok(json.mintSink24h.dailyLedgerSince > 0);
+    assert.equal(typeof json.mintSink24h.windowStartAt, 'number');
+    assert.equal(
+      json.dailyCoverage,
+      json.mintSink24h.dailyCoverage,
+      'campo de cobertura também exposto no topo da resposta'
+    );
+  } finally {
     await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });

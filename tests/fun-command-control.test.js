@@ -37,7 +37,8 @@ test('catalog: categorias e comandos registrados', () => {
 
   const defaultDisabled = getDefaultDisabledCommandIds();
   assert.ok(defaultDisabled.includes('nsfw_reaction'));
-  assert.ok(defaultDisabled.includes(FUN_COMMANDS.NSFW_ENABLE));
+  assert.ok(!defaultDisabled.includes(FUN_COMMANDS.NSFW_ENABLE));
+  assert.ok(!defaultDisabled.includes(FUN_COMMANDS.NSFW_REJECT));
   assert.ok(defaultDisabled.includes(FUN_COMMANDS.NSFW_FORCE));
   // Comandos normais NÃO devem vir desabilitados por padrão
   assert.ok(!defaultDisabled.includes(FUN_COMMANDS.XP));

@@ -38,9 +38,9 @@ export const PERSONA_TOOL_DEFINITIONS = Object.freeze({
   help: { description: 'Mostra ajuda oficial.', schema: { topic: { type: 'string', max: 60 } }, readOnly: true, fullOutput: true },
   group_status: { description: 'Consulta o estado seguro do grupo.', schema: {}, readOnly: true, fullOutput: true },
   lore: { description: 'Consulta ou lista fatos da lore persistida do grupo.', schema: { query: { type: 'string', max: 120 } }, readOnly: true, fullOutput: false },
-  lore_add: { description: 'Adiciona um novo fato, piada interna ou momento marcante à lore persistida do grupo.', schema: { summary: { type: 'string', max: 240 }, kind: { type: 'string', max: 40 } }, readOnly: false, fullOutput: false },
-  lore_update: { description: 'Altera ou corrige um fato existente da lore do grupo por id ou query.', schema: { summary: { type: 'string', max: 240 }, id: { type: 'string', max: 64 }, query: { type: 'string', max: 120 } }, readOnly: false, fullOutput: false },
-  lore_remove: { description: 'Remove ou apaga um fato da lore do grupo por id ou query.', schema: { id: { type: 'string', max: 64 }, query: { type: 'string', max: 120 } }, readOnly: false, fullOutput: false },
+  lore_add: { description: 'Adiciona um novo fato, piada interna ou momento marcante à lore persistida do grupo.', schema: { summary: { type: 'string', max: 240 }, kind: { type: 'string', max: 40 } }, readOnly: false, sideEffect: true, fullOutput: false },
+  lore_update: { description: 'Altera ou corrige um fato existente da lore do grupo por id ou query.', schema: { summary: { type: 'string', max: 240 }, id: { type: 'string', max: 64 }, query: { type: 'string', max: 120 } }, readOnly: false, sideEffect: true, fullOutput: false },
+  lore_remove: { description: 'Remove ou apaga um fato da lore do grupo por id ou query.', schema: { id: { type: 'string', max: 64 }, query: { type: 'string', max: 120 } }, readOnly: false, sideEffect: true, fullOutput: false },
   recent_conversation: { description: 'Consulta a conversa recente da persona.', schema: { query: { type: 'string', max: 120 } }, readOnly: true, fullOutput: false },
   search_messages: { description: 'Busca mensagens humanas recentes do grupo (janela do jornal, ~3 dias) por termo ou autor.', schema: { query: { type: 'string', max: 120 }, author: { type: 'enum', values: TARGETS }, limit: { type: 'string', max: 16 } }, readOnly: true, fullOutput: false },
   group_identity: { description: 'Consulta minha identidade e lore ativa neste grupo.', schema: {}, readOnly: true, fullOutput: false },
@@ -62,7 +62,8 @@ export const PERSONA_TOOL_DEFINITIONS = Object.freeze({
 export const PERSONA_TOOL_NAMES = Object.freeze(Object.keys(PERSONA_TOOL_DEFINITIONS));
 
 export function isPersonaSideEffectTool(name) {
-  return Boolean(PERSONA_TOOL_DEFINITIONS[String(name || '')]?.sideEffect);
+  const def = PERSONA_TOOL_DEFINITIONS[String(name || '')];
+  return Boolean(def?.sideEffect || def?.readOnly === false);
 }
 
 export function shouldDisplayPersonaToolOutput(name) {

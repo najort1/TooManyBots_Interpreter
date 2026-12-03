@@ -64,6 +64,40 @@ const FAST_DEFENSE = {
   ...NO_GRACE,
 };
 
+/**
+ * Purga fail-closed (ECON-AR-08): roubo so e liberado com atividade POSITIVA,
+ * FRESCA e comprovada no mesmo grupo. Os cenarios abaixo testam transferencia,
+ * limites, defesa e anti-farm — nao o gate de atividade (esse e coberto por
+ * `setupActivityTest` e pela suite de auditoria s1/s3). Para preservar o
+ * oraculo de cada cenario o alvo "fala" UMA vez por (grupo, jid) imediatamente
+ * antes do assalto, como no fluxo real; re-assaltos continuam exigindo nova
+ * mensagem da vitima (escudo pos-roubo).
+ */
+function createChaosPresenceSeeded(deps = {}) {
+  const service = createChaosEventService(deps);
+  const seeded = new Set();
+  return {
+    ...service,
+    doCrimeAssault(args = {}) {
+      const scopeKey = String(args.scopeKey || '');
+      const targetJid = String(args.targetJid || '');
+      const attackerJid = String(args.attackerJid || '');
+      if (scopeKey && targetJid && targetJid !== attackerJid) {
+        const key = `${scopeKey}\0${targetJid}`;
+        if (!seeded.has(key)) {
+          seeded.add(key);
+          const clock =
+            Number.isFinite(Number(args.now)) && Number(args.now) > 0
+              ? Number(args.now)
+              : Date.now();
+          service.registerActivity(scopeKey, targetJid, clock - 1);
+        }
+      }
+      return service.doCrimeAssault(args);
+    },
+  };
+}
+
 /** Garante que horário de fim de semana bate com o configurado, para testes rodarem qualquer dia. */
 function chaosConfig(extra = {}) {
   const h = extra.chaosEventHour ?? TEST_HOUR;
@@ -85,7 +119,7 @@ test('ativação única por dia na hora configurada', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
   const scope = uniqueGroup();
   const cfg = chaosConfig({ chaosEventEnabled: true, chaosEventHour: TEST_HOUR, chaosEventDurationMs: 10 * 60_000 });
   const now = atHour(TEST_HOUR);
@@ -113,7 +147,7 @@ test('ativação em dias consecutivos com horário que cruza meia-noite UTC', ()
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
   const scope = uniqueGroup();
   const cfg = chaosConfig({
     chaosEventEnabled: true,
@@ -160,7 +194,7 @@ test('não ativa fora da hora configurada', () => {
   repo.ensureFunSchema();
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: createFunMarketRepository({ getDatabase: getDb }), random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
   const scope = uniqueGroup();
   const cfg = chaosConfig({ chaosEventEnabled: true, chaosEventHour: TEST_HOUR });
   assert.equal(chaosEvent.tryStartEvent(scope, cfg, atHour(19)).ok, false);
@@ -176,7 +210,7 @@ test('assalto sem arma com 50% de sucesso', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5591');
   const vic = uniqueJid('5592');
@@ -190,7 +224,7 @@ test('assalto sem arma com 50% de sucesso', () => {
   assert.equal(win.success, true);
   assert.equal(win.weapon, null);
   assert.equal(win.stolen, 50);
-  const chaosEventFail = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.99 });
+  const chaosEventFail = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.99 });
   const fail = chaosEventFail.doCrimeAssault({ attackerJid: vic, targetJid: atk, scopeKey: scope, amount: 30, funConfig: cfg, now: now + 2000 });
   assert.equal(fail.ok, true);
   assert.equal(fail.success, false);
@@ -206,7 +240,7 @@ test('assalto com arma usa chance base maior', () => {
   const effects = createFunEffectsRepository({ getDatabase: getDb });
   const casinoRepo = createFunCasinoRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, effectsRepository: effects, casinoRepository: casinoRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5593');
   const vic = uniqueJid('5594');
@@ -240,7 +274,7 @@ test('purga: pistola sem munição cai nos punhos (não bloqueia assalto)', () =
     casinoRepository: casinoRepo,
     random: () => 0.5,
   });
-  const chaosEvent = createChaosEventService({
+  const chaosEvent = createChaosPresenceSeeded({
     repository: repo,
     eventRepository: eventRepo,
     getMarketService: () => market,
@@ -305,7 +339,7 @@ test('purga: pistola sem munição mas com faca usa a faca', () => {
     casinoRepository: casinoRepo,
     random: () => 0.5,
   });
-  const chaosEvent = createChaosEventService({
+  const chaosEvent = createChaosPresenceSeeded({
     repository: repo,
     eventRepository: eventRepo,
     getMarketService: () => market,
@@ -366,7 +400,7 @@ test('purga: vítima roubada e silenciosa não pode ser roubada de novo', () => 
     marketRepository: marketRepo,
     random: () => 0.5,
   });
-  const chaosEvent = createChaosEventService({
+  const chaosEvent = createChaosPresenceSeeded({
     repository: repo,
     eventRepository: eventRepo,
     getMarketService: () => market,
@@ -435,7 +469,7 @@ test('saldo negativo limitado pelo maxDebt', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5595');
   const vic = uniqueJid('5596');
@@ -461,7 +495,7 @@ test('valor de assalto limitado pelo maxStealAmount', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5597');
   const vic = uniqueJid('5598');
@@ -486,7 +520,7 @@ test('heat desativado durante o evento', () => {
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const effects = createFunEffectsRepository({ getDatabase: getDb });
   const casinoRepo = createFunCasinoRepository({ getDatabase: getDb });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => null, random: () => 0.5 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => null, random: () => 0.5 });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, effectsRepository: effects, casinoRepository: casinoRepo, chaosEventService: chaosEvent, random: () => 0.5 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5599');
@@ -510,7 +544,7 @@ test('duração correta de 10 minutos e transição', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
   const scope = uniqueGroup();
   const cfg = chaosConfig({ chaosEventEnabled: true, chaosEventHour: TEST_HOUR, chaosEventDurationMs: 10 * 60_000 });
   const now = atHour(TEST_HOUR);
@@ -529,7 +563,7 @@ test('assalto bloqueado fora do evento', () => {
   repo.ensureFunSchema();
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: createFunMarketRepository({ getDatabase: getDb }) });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market });
   const scope = uniqueGroup();
   const result = chaosEvent.doCrimeAssault({ attackerJid: uniqueJid('5598'), targetJid: uniqueJid('5599'), scopeKey: scope, amount: 50, funConfig: chaosConfig({}) });
   assert.equal(result.ok, false);
@@ -544,7 +578,7 @@ test('leaderboard registra maiores criminosos e vítimas', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const a1 = uniqueJid('5501');
   const a2 = uniqueJid('5502');
@@ -578,7 +612,7 @@ test('anúncios: início e warning com tempo restante', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.5 });
   const scope = uniqueGroup();
   const cfg = chaosConfig({ chaosEventEnabled: true, chaosEventHour: TEST_HOUR, chaosEventDurationMs: 10 * 60_000 });
   const now = atHour(TEST_HOUR);
@@ -620,7 +654,7 @@ test('defesa: assalto retorna pending com desafio matemático', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5520');
   const vic = uniqueJid('5521');
@@ -649,7 +683,7 @@ test('defesa: acertar a conta bloqueia o assalto', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5522');
   const vic = uniqueJid('5523');
@@ -686,7 +720,7 @@ test('defesa: errar a conta executa o assalto', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5524');
   const vic = uniqueJid('5525');
@@ -719,7 +753,7 @@ test('defesa: timeout executa o assalto automaticamente', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5526');
   const vic = uniqueJid('5527');
@@ -758,7 +792,7 @@ test('defesa: resposta inválida (NaN) executa assalto', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5528');
   const vic = uniqueJid('5529');
@@ -786,7 +820,7 @@ test('defesa: responder vazio ou null executa assalto', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5530');
   const vic = uniqueJid('5531');
@@ -825,7 +859,7 @@ test('defesa: múltiplos assaltos no mesmo alvo — segundo recebe target-busy',
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const a1 = uniqueJid('5532');
   const a2 = uniqueJid('5533');
@@ -867,7 +901,7 @@ test('defesa: assaltos em alvos diferentes no mesmo escopo não interferem', () 
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5535');
   const vic1 = uniqueJid('5536');
@@ -911,7 +945,7 @@ test('defesa: escopos diferentes têm desafios isolados', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scopeA = uniqueGroup();
   const scopeB = uniqueGroup();
   const atk = uniqueJid('5538');
@@ -950,7 +984,7 @@ test('defesa: getPendingChallenge retorna null sem desafio', () => {
   const repo = createFunStatsRepository({ getDatabase: getDb });
   repo.ensureFunSchema();
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
   assert.equal(chaosEvent.getPendingChallenge(uniqueGroup(), uniqueJid('5540'), Date.now()), null);
   delete process.env.FUN_DISABLE_LIVE_LLM;
 });
@@ -962,7 +996,7 @@ test('defesa: responder o mesmo desafio duas vezes (segunda falha)', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5541');
   const vic = uniqueJid('5542');
@@ -993,7 +1027,7 @@ test('defesa: generateMathChallenge nunca produz total negativo', () => {
   // testa internamente: gera 500 expressões e verifica que nenhuma tem total < 0
   const repo = createFunStatsRepository({ getDatabase: getDb });
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => null, random: () => 0.49 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => null, random: () => 0.49 });
   const scope = uniqueGroup();
   const cfg = chaosConfig({ chaosEventEnabled: true, chaosEventHour: TEST_HOUR, chaosEventNoWeaponSuccess: 0.50, chaosEventDefenseTimeoutMs: 60000 });
   const now = atHour(TEST_HOUR);
@@ -1016,7 +1050,7 @@ test('defesa: resolveChallenge com tempo exato no limiar funciona', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5543');
   const vic = uniqueJid('5544');
@@ -1044,7 +1078,7 @@ test('defesa: assalto sem arma com defesa ativa retorna pending e não coins', (
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5545');
   const vic = uniqueJid('5546');
@@ -1070,7 +1104,7 @@ test('defesa: checkMessageForChallenge acerta sem comando especial', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5547');
   const vic = uniqueJid('5548');
@@ -1099,7 +1133,7 @@ test('defesa: checkMessageForChallenge com resposta errada ignora', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5549');
   const vic = uniqueJid('5550');
@@ -1131,7 +1165,7 @@ test('defesa: checkMessageForChallenge com texto não numérico ignora', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const atk = uniqueJid('5551');
   const vic = uniqueJid('5552');
@@ -1162,7 +1196,7 @@ test('estresse: múltiplos crimes e defesas simultâneas durante Purga', () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01 });
   const scope = uniqueGroup();
   const cfg = chaosConfig({ chaosEventEnabled: true, chaosEventHour: TEST_HOUR, chaosEventNoWeaponSuccess: 1.0, chaosEventDefenseTimeoutMs: 60000 });
   const now = atHour(TEST_HOUR);
@@ -1242,7 +1276,7 @@ function insertConversationEvent(jid, flowPath, occurredAt) {
   `).run(Number(occurredAt), String(jid), String(flowPath || ''));
 }
 
-test('getLastPlayerActivity — retorna o evento mais recente do JID alvo', () => {
+test('atividade do alvo — retorna o evento mais recente do JID alvo', () => {
   const { chaosEvent, scope, atk, vic, cfg, now } = setupActivityTest();
   insertConversationEvent(vic, scope, now - 60_000);
   insertConversationEvent(vic, scope, now - 30_000);
@@ -1251,7 +1285,7 @@ test('getLastPlayerActivity — retorna o evento mais recente do JID alvo', () =
   delete process.env.FUN_DISABLE_LIVE_LLM;
 });
 
-test('getLastPlayerActivity — não mistura jogadores', () => {
+test('atividade do alvo — não mistura jogadores', () => {
   const { chaosEvent, scope, atk, vic, cfg, now } = setupActivityTest();
   const outro = uniqueJid('5563');
   insertConversationEvent(outro, scope, now - 5_000);
@@ -1262,14 +1296,19 @@ test('getLastPlayerActivity — não mistura jogadores', () => {
   delete process.env.FUN_DISABLE_LIVE_LLM;
 });
 
-test('getLastPlayerActivity — sem eventos retorna 0 (fail-open)', () => {
+test('atividade do alvo — sem dados de ninguém bloqueia o roubo (fail-closed)', () => {
   const { chaosEvent, scope, atk, vic, cfg, now } = setupActivityTest();
   const result = chaosEvent.doCrimeAssault({ attackerJid: atk, targetJid: vic, scopeKey: scope, amount: 50, funConfig: cfg, now });
-  assert.equal(result.ok, true, 'sem dados não deve bloquear');
+  assert.equal(result.ok, false, 'ausência de dados NUNCA libera assalto');
+  assert.equal(result.reason, 'inactive-target');
+  // Estado explícito: ausência não vira timestamp (nem 0 otimista, nem 1 "recente")
+  assert.equal(result.activityState, 'unknown');
+  assert.equal(result.activitySource, 'no-activity-data');
+  assert.equal(result.lastActivityAt, null);
   delete process.env.FUN_DISABLE_LIVE_LLM;
 });
 
-test('getLastPlayerActivity — leitura não altera dados', () => {
+test('atividade do alvo — leitura não altera dados', () => {
   const { chaosEvent, scope, atk, vic, cfg, now } = setupActivityTest();
   insertConversationEvent(vic, scope, now - 30_000);
   const db = getDb();
@@ -1329,7 +1368,7 @@ test('precedência — event-inactive antes de inactive-target', () => {
   repo.ensureFunSchema();
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: createFunMarketRepository({ getDatabase: getDb }) });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => market });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => market });
   const scope = uniqueGroup();
   const cfg = chaosConfig({});
   // Sem evento ativo — must retornar event-inactive independente de atividade do alvo
@@ -1576,7 +1615,7 @@ function setupPurga({
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({
+  const chaosEvent = createChaosPresenceSeeded({
     repository: repo,
     eventRepository: eventRepo,
     getMarketService: () => market,
@@ -1607,7 +1646,7 @@ test('edge: force ignora disabled, wrong-hour e already-today', () => {
   const repo = createFunStatsRepository({ getDatabase: getDb });
   repo.ensureFunSchema();
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
   const scope = uniqueGroup();
   const disabled = chaosConfig({ chaosEventEnabled: false, chaosEventHour: TEST_HOUR });
   const now = atHour(TEST_HOUR);
@@ -1634,7 +1673,7 @@ test('edge: janela de ativação m..m+4 ok, m+5 rejeita', () => {
   const repo = createFunStatsRepository({ getDatabase: getDb });
   repo.ensureFunSchema();
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
   const cfg = chaosConfig({ chaosEventEnabled: true, chaosEventHour: TEST_HOUR, chaosEventMinute: 30 });
 
   const at30 = chaosEvent.tryStartEvent(uniqueGroup(), cfg, atHour(TEST_HOUR, 30));
@@ -1834,7 +1873,7 @@ test('edge: shouldSendEnd só uma vez e ignora evento antigo', () => {
   const repo = createFunStatsRepository({ getDatabase: getDb });
   repo.ensureFunSchema();
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
   const scope = uniqueGroup();
   const cfg = chaosConfig({ chaosEventEnabled: true, chaosEventHour: TEST_HOUR, chaosEventDurationMs: 60_000 });
   const now = atHour(TEST_HOUR);
@@ -1879,7 +1918,7 @@ test('edge: newsService quebrado não derruba start/end', () => {
   const boom = () => {
     throw new Error('news down');
   };
-  const chaosEvent = createChaosEventService({
+  const chaosEvent = createChaosPresenceSeeded({
     repository: repo,
     eventRepository: eventRepo,
     getMarketService: () => null,
@@ -2058,7 +2097,7 @@ test('handler: crime pendente e sucesso/falha durante PURGA', async () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({
+  const chaosEvent = createChaosPresenceSeeded({
     repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01,
   });
   const scope = uniqueGroup();
@@ -2107,7 +2146,7 @@ test('handler: crime sucesso sem defesa na PURGA', async () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({
+  const chaosEvent = createChaosPresenceSeeded({
     repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01,
   });
   const scope = uniqueGroup();
@@ -2196,7 +2235,7 @@ test('edge: opts clamp — duration mínima 60s, chances e caps', () => {
   const repo = createFunStatsRepository({ getDatabase: getDb });
   repo.ensureFunSchema();
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
   const scope = uniqueGroup();
   const cfg = chaosConfig({
     chaosEventEnabled: true,
@@ -2220,7 +2259,7 @@ test('edge: already-today bloqueia segundo spawn no mesmo dia civil do fuso', ()
   const repo = createFunStatsRepository({ getDatabase: getDb });
   repo.ensureFunSchema();
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
-  const chaosEvent = createChaosEventService({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
+  const chaosEvent = createChaosPresenceSeeded({ repository: repo, eventRepository: eventRepo, getMarketService: () => null });
   const scope = uniqueGroup();
   const cfg = chaosConfig({
     chaosEventEnabled: true,
@@ -2507,7 +2546,7 @@ test('handler: cooldown exibe segundos amigáveis', async () => {
   const eventRepo = createFunEventRepository({ getDatabase: getDb });
   const marketRepo = createFunMarketRepository({ getDatabase: getDb });
   const market = createMarketService({ repository: repo, marketRepository: marketRepo, random: () => 0.5 });
-  const chaosEvent = createChaosEventService({
+  const chaosEvent = createChaosPresenceSeeded({
     repository: repo, eventRepository: eventRepo, getMarketService: () => market, random: () => 0.01,
   });
   const scope = uniqueGroup();

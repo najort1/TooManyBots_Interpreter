@@ -352,6 +352,7 @@ export function createRoundBasedGameEngine(room, {
       roundResult = resolveGolpe(votesArray, attackingTeamId, {
         teamsCount,
         teamIds,
+        bonus: GOLPE_CONSTANTS.SMALLER_TEAM_BONUS,
         smallerTeamId: teamsCount[teamIds[0]] < teamsCount[teamIds[1]]
           ? teamIds[0]
           : teamsCount[teamIds[1]] < teamsCount[teamIds[0]]

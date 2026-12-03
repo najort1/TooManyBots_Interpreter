@@ -108,8 +108,20 @@ test('HTTP GET /api/fun/logs contract and event emission', async () => {
   const api = `http://127.0.0.1:${port}`;
 
   try {
-    // 1) Testar GET /api/fun/logs inicial
-    const res1 = await fetch(`${api}/api/fun/logs`);
+    // 0) SEC-AR-12: logs operacionais exigem credencial de admin (sem bypass loopback)
+    const noKey = await fetch(`${api}/api/fun/logs`);
+    assert.equal(noKey.status, 401);
+    const noKeyJson = await noKey.json();
+    assert.equal(noKeyJson.error, 'unauthorized');
+    assert.equal(noKeyJson.reason, 'invalid-api-key');
+
+    const wrongKey = await fetch(`${api}/api/fun/logs`, {
+      headers: { 'x-api-key': 'chave-errada' },
+    });
+    assert.equal(wrongKey.status, 401);
+
+    // 1) Testar GET /api/fun/logs inicial (admin autenticado)
+    const res1 = await fetch(`${api}/api/fun/logs`, { headers: { 'x-api-key': 'secret-admin-key' } });
     assert.equal(res1.status, 200);
     const json1 = await res1.json();
 
@@ -162,31 +174,31 @@ test('HTTP GET /api/fun/logs contract and event emission', async () => {
     assert.equal(changelogRes.status, 200);
 
     // 5) Consultar logs filtrados por domain=games
-    const logsGames = await fetch(`${api}/api/fun/logs?domain=games`);
+    const logsGames = await fetch(`${api}/api/fun/logs?domain=games`, { headers: { 'x-api-key': 'secret-admin-key' } });
     assert.equal(logsGames.status, 200);
     const jsonGames = await logsGames.json();
     assert.ok(jsonGames.logs.length >= 1);
     assert.ok(jsonGames.logs.some((l) => l.message.includes('quiz_royale')));
 
     // 6) Consultar logs filtrados por domain=casino
-    const logsCasino = await fetch(`${api}/api/fun/logs?domain=casino`);
+    const logsCasino = await fetch(`${api}/api/fun/logs?domain=casino`, { headers: { 'x-api-key': 'secret-admin-key' } });
     const jsonCasino = await logsCasino.json();
     assert.ok(jsonCasino.logs.some((l) => l.message.includes('PURGA') || l.message.includes('Caos')));
 
     // 7) Consultar logs filtrados por domain=whatsapp
-    const logsWa = await fetch(`${api}/api/fun/logs?domain=whatsapp`);
+    const logsWa = await fetch(`${api}/api/fun/logs?domain=whatsapp`, { headers: { 'x-api-key': 'secret-admin-key' } });
     const jsonWa = await logsWa.json();
     assert.ok(jsonWa.logs.some((l) => l.message.includes('changelog')));
 
     // 8) Testar parâmetro search
-    const logsSearch = await fetch(`${api}/api/fun/logs?search=quiz_royale`);
+    const logsSearch = await fetch(`${api}/api/fun/logs?search=quiz_royale`, { headers: { 'x-api-key': 'secret-admin-key' } });
     const jsonSearch = await logsSearch.json();
     assert.ok(jsonSearch.logs.length >= 1);
     assert.ok(jsonSearch.logs[0].message.includes('quiz_royale'));
 
     // 9) Testar polling com since
     const lastTs = json1.lastTimestamp;
-    const logsSince = await fetch(`${api}/api/fun/logs?since=${lastTs}`);
+    const logsSince = await fetch(`${api}/api/fun/logs?since=${lastTs}`, { headers: { 'x-api-key': 'secret-admin-key' } });
     const jsonSince = await logsSince.json();
     assert.ok(jsonSince.logs.length >= 3);
   } finally {

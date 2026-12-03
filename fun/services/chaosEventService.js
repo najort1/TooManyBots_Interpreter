@@ -21,6 +21,7 @@
  */
 
 import { getDb } from '../../db/context.js';
+import { runInTransaction } from '../db/transaction.js';
 
 function numOr(v, fb) {
   const n = Number(v);
@@ -217,13 +218,15 @@ export function createChaosEventService({
 
   /**
    * True se a vítima já foi roubada e ainda não mandou mensagem depois do roubo.
+   * Fail-closed: sem atividade comprovada posterior ao roubo, o escudo continua.
    */
   function isVictimSilentAfterRob(scopeKey, victimJid, clock = Date.now()) {
     const robbedAt = lastRobbedAt.get(robKey(scopeKey, victimJid)) || 0;
     if (robbedAt <= 0) return false;
-    const lastAct = getLastPlayerActivity(victimJid, scopeKey, clock);
+    const activity = resolveTargetActivity(victimJid, scopeKey);
+    if (activity.state !== TARGET_ACTIVITY.ACTIVE) return true;
     // precisa de interação *depois* do roubo
-    return !(lastAct > robbedAt);
+    return !(Number(activity.lastActivityAt) > robbedAt);
   }
 
   /**
@@ -499,52 +502,76 @@ export function createChaosEventService({
         };
       }
 
-      let tCoins = Number(tCoinsSnapshot);
-      try {
-        const live = repository.getUserStats(targetJid, scopeKey);
-        if (live && Number.isFinite(Number(live.coins))) {
-          tCoins = Number(live.coins);
+      const txResult = runInTransaction([repository], () => {
+        let tCoins = Number(tCoinsSnapshot);
+        try {
+          const live = repository.getUserStats(targetJid, scopeKey);
+          if (live && Number.isFinite(Number(live.coins))) {
+            tCoins = Number(live.coins);
+          }
+        } catch {
+          if (!Number.isFinite(tCoins)) tCoins = 0;
         }
-      } catch {
         if (!Number.isFinite(tCoins)) tCoins = 0;
-      }
-      if (!Number.isFinite(tCoins)) tCoins = 0;
 
-      const finalTaken = Math.min(want, Math.max(0, tCoins));
-      let finalDebt = want - finalTaken;
+        const finalTaken = Math.min(want, Math.max(0, tCoins));
+        let finalDebt = want - finalTaken;
 
-      if (finalDebt > 0) {
-        const currentNegative = Math.abs(Math.min(0, tCoins - finalTaken));
-        const maxAdditionalDebt = Math.max(0, debtCap - currentNegative);
-        finalDebt = Math.min(finalDebt, maxAdditionalDebt);
-      }
+        if (finalDebt > 0) {
+          const currentNegative = Math.abs(Math.min(0, tCoins - finalTaken));
+          const maxAdditionalDebt = Math.max(0, debtCap - currentNegative);
+          finalDebt = Math.min(finalDebt, maxAdditionalDebt);
+        }
 
-      if (finalTaken > 0) {
-        repository.addCoins({
-          userJid: targetJid, scopeKey, amount: -finalTaken, now, reason: 'crime-victim',
-        });
-      }
+        // Ledger F04: a Purga é TRANSFERÊNCIA (vítima → atacante), não
+        // emission+sink. Cada débito da vítima carrega o par from/to; o crédito
+        // do atacante é só mutação de wallet (a linha de transferência já
+        // atribui o valor a ele via to_jid) — evita volume/delta duplicado.
+        if (finalTaken > 0) {
+          repository.addCoins({
+            userJid: targetJid,
+            scopeKey,
+            amount: -finalTaken,
+            now,
+            reason: 'crime-victim',
+            counterpartyJid: attackerJid,
+          });
+        }
 
-      if (finalDebt > 0) {
-        repository.addCoinsAllowNegative({
-          userJid: targetJid, scopeKey, amount: -finalDebt, now, reason: 'crime-debt',
-        });
-      }
+        if (finalDebt > 0) {
+          repository.addCoinsAllowNegative({
+            userJid: targetJid,
+            scopeKey,
+            amount: -finalDebt,
+            now,
+            reason: 'crime-debt',
+            counterpartyJid: attackerJid,
+          });
+        }
 
-      const totalStolen = finalTaken + finalDebt;
-      if (totalStolen > 0) {
-        repository.addCoins({
-          userJid: attackerJid, scopeKey, amount: totalStolen, now, reason: 'crime-win',
-        });
-      }
+        const totalStolen = finalTaken + finalDebt;
+        if (totalStolen > 0) {
+          repository.addCoins({
+            userJid: attackerJid,
+            scopeKey,
+            amount: totalStolen,
+            now,
+            reason: 'crime-win',
+            skipLedger: true,
+          });
+        }
+
+        const attackerCoins = Number(repository.getUserStats(attackerJid, scopeKey)?.coins) || 0;
+        return { finalTaken, finalDebt, totalStolen, attackerCoins };
+      });
+
+      const { finalTaken, finalDebt, totalStolen, attackerCoins } = txResult;
 
       if (totalStolen > 0) {
         recordLeaderboard(scopeKey, attackerJid, targetJid, totalStolen);
         // vítima roubada: só pode ser alvo de novo após mandar mensagem
         markVictimRobbed(scopeKey, targetJid, now);
       }
-
-      const attackerCoins = Number(repository.getUserStats(attackerJid, scopeKey)?.coins) || 0;
 
       // Conquistas da Purga só contam quando há transferência efetiva (stolen > 0).
       // Se achievementService não foi injetado neste serviço (testes legados),
@@ -614,26 +641,110 @@ export function createChaosEventService({
     }
   }
 
-  function getLastPlayerActivity(jid, scopeKey, now = Date.now()) {
-    // Fonte primária: tracker interno do fun (escopado por grupo).
-    const internal = activityByScopeJid.get(activityKey(scopeKey, jid)) || 0;
-    if (internal > 0) return internal;
-    // Fallback retroativo: conversation_events do core. Só usado se o tracker
-    // interno ainda não registrou atividade (ex.: bot reiniciado há poucos ms).
+  /**
+   * Estado explícito de atividade comprovada de um alvo NO MESMO GRUPO.
+   *
+   * Regra da Purga (fail-closed): só é elegível para roubo quem tem atividade
+   * POSITIVA, FRESCA e comprovada dentro do escopo. Ausência de dados ou erro
+   * de telemetria NUNCA vira timestamp — é `unknown` e bloqueia o roubo.
+   */
+  const TARGET_ACTIVITY = Object.freeze({
+    ACTIVE: 'active',
+    INACTIVE: 'inactive',
+    UNKNOWN: 'unknown',
+  });
+
+  /**
+   * Resolve a última atividade comprovada do alvo no grupo.
+   * @returns {{ state: 'active'|'inactive'|'unknown', lastActivityAt: number|null, source: string }}
+   */
+  function resolveTargetActivity(jid, scopeKey) {
+    const u = String(jid || '').trim();
+    const s = String(scopeKey || '').trim();
+    if (!u) return { state: TARGET_ACTIVITY.UNKNOWN, lastActivityAt: null, source: 'invalid-jid' };
+    if (!s) return { state: TARGET_ACTIVITY.UNKNOWN, lastActivityAt: null, source: 'invalid-scope' };
+
+    const internal = Number(activityByScopeJid.get(activityKey(s, u))) || 0;
+
+    // Fallback retroativo: conversation_events do core, estritamente filtrado
+    // pelo escopo do grupo (atividade de outro grupo não comprova nada aqui).
+    // O tracker interno e o histórico são combinados pelo MAIOR timestamp:
+    // o cache é a fonte viva, o histórico cobre o período anterior ao boot.
+    let dbLatest = 0;
+    let hasOtherScope = false;
+    let dbError = null;
     try {
       const db = getDb();
-      const row = db.prepare(`
-        SELECT occurred_at
-        FROM analytics.conversation_events
-        WHERE jid = ?
-        ORDER BY occurred_at DESC
-        LIMIT 1
-      `).get(String(jid || ''));
-      return row ? Number(row.occurred_at) || 0 : 0;
-    } catch {
-      return 0;
+      const row = db
+        .prepare(
+          `SELECT occurred_at
+           FROM analytics.conversation_events
+           WHERE jid = ?
+             AND (
+               flow_path = ?
+               OR json_extract(metadata, '$.scopeKey') = ?
+               OR json_extract(metadata, '$.groupJid') = ?
+             )
+           ORDER BY occurred_at DESC
+           LIMIT 1`
+        )
+        .get(u, s, s, s);
+      dbLatest = Number(row?.occurred_at) || 0;
+      if (dbLatest <= 0) {
+        hasOtherScope = Boolean(
+          db.prepare(`SELECT 1 AS found FROM analytics.conversation_events WHERE jid = ? LIMIT 1`).get(u)
+        );
+      }
+    } catch (err) {
+      dbError = err;
     }
+
+    if (internal > 0 || dbLatest > 0) {
+      return {
+        state: TARGET_ACTIVITY.ACTIVE,
+        lastActivityAt: Math.max(internal, dbLatest),
+        source: dbLatest >= internal ? 'conversation-events' : 'activity-tracker',
+      };
+    }
+
+    if (dbError) {
+      return {
+        state: TARGET_ACTIVITY.UNKNOWN,
+        lastActivityAt: null,
+        source: 'telemetry-error',
+        error: dbError?.message || 'telemetry-error',
+      };
+    }
+
+    if (hasOtherScope) {
+      return {
+        state: TARGET_ACTIVITY.INACTIVE,
+        lastActivityAt: null,
+        source: 'other-scope-activity',
+      };
+    }
+
+    // Zero dados de atividade no grupo E fora dele: não há como provar
+    // presença/ausência — estado explícito `unknown` (bloqueia o roubo).
+    return { state: TARGET_ACTIVITY.UNKNOWN, lastActivityAt: null, source: 'no-activity-data' };
   }
+
+  /**
+   * Elegibilidade de alvo para roubo na Purga: fail-closed.
+   * Exige `active` + timestamp finito + idade dentro da janela de atividade.
+   */
+  function evaluateTargetEligibility(jid, scopeKey, clock, windowMs) {
+    const activity = resolveTargetActivity(jid, scopeKey);
+    const win = Math.max(0, Number(windowMs) || 0);
+    if (activity.state !== TARGET_ACTIVITY.ACTIVE || !Number.isFinite(Number(activity.lastActivityAt))) {
+      return { eligible: false, reason: 'inactive-target', activity };
+    }
+    const age = Number(clock) - Number(activity.lastActivityAt);
+    // Timestamp futuro (skew de teste/cliente) conta como atividade fresca.
+    if (age > win) return { eligible: false, reason: 'inactive-target', activity };
+    return { eligible: true, reason: 'active-target', activity };
+  }
+
 
   function doCrimeAssault({
     attackerJid,
@@ -670,9 +781,17 @@ export function createChaosEventService({
         };
       }
 
-      const lastActivity = getLastPlayerActivity(t, scopeKey, clock);
-      if (lastActivity > 0 && clock - lastActivity > o.activityWindowMs) {
-        return { ok: false, reason: 'inactive-target' };
+      // Fail-closed: exige atividade positiva, fresca e comprovada NO GRUPO.
+      // Sem dados (unknown), de outro grupo (inactive) ou antiga → bloqueado.
+      const activityGate = evaluateTargetEligibility(t, scopeKey, clock, o.activityWindowMs);
+      if (!activityGate.eligible) {
+        return {
+          ok: false,
+          reason: 'inactive-target',
+          activityState: activityGate.activity.state,
+          activitySource: activityGate.activity.source,
+          lastActivityAt: activityGate.activity.lastActivityAt,
+        };
       }
 
       // Roubado e ainda mudo no chat → não pode ser farmado de novo
@@ -702,6 +821,18 @@ export function createChaosEventService({
           eventTime: hard + 1,
           funConfig,
         });
+        // Liquidação do desafio expirado falhou (rollback SQLite): o desafio
+        // continua pendente e será liquidado no próximo tick. Não sobrescreve a
+        // entrada pendente com um novo assalto.
+        if (expiredResolution?.error) {
+          return {
+            ok: false,
+            error: true,
+            retryable: true,
+            reason: 'transfer-error',
+            expiredResolution,
+          };
+        }
         // O resolve acima pode ter roubado a vítima (atacante antigo) e aplicado
         // escudo via markVictimRobbed. Re-checa antes de prosseguir — evita duplo
         // roubo na mesma vítima no mesmo instante.
@@ -879,10 +1010,10 @@ export function createChaosEventService({
     if (clock > c.expiresAt && clock <= hard) {
       return { expired: true, softExpired: true, ...c };
     }
-    // Hard-expired: remove da map (caller liquida via processExpired/resolve)
+    // Hard-expired: devolve o desafio SEM remover — a liquidação (e o delete)
+    // é responsabilidade de processExpiredChallenges/resolveChallenge, que só
+    // descartam a entrada depois do commit da transferência.
     if (clock > hard) {
-      scopeChallenges.delete(String(targetJid || ''));
-      if (scopeChallenges.size === 0) challenges.delete(String(scopeKey || ''));
       return { expired: true, hardExpired: true, ...c };
     }
     return { ...c };
@@ -915,20 +1046,53 @@ export function createChaosEventService({
 
       const c = scopeChallenges.get(t);
       if (!c) return { ok: false, reason: 'no-challenge' };
-      // Delete-first: atômico no event-loop — evita double-resolve sob race
-      scopeChallenges.delete(t);
-      if (scopeChallenges.size === 0) challenges.delete(s);
+
+      // O desafio pendente SÓ sai da map depois que a liquidação confirma
+      // (commit do SQLite). Sem await entre a checagem e a transferência, o
+      // event-loop continua atômico — e um rollback preserva a entrada para o
+      // próximo tick liquidar exatamente uma vez após a recuperação.
+      const dropChallenge = () => {
+        scopeChallenges.delete(t);
+        if (scopeChallenges.size === 0) challenges.delete(s);
+      };
 
       const debtCap = Number.isFinite(Number(c.maxDebt)) ? Number(c.maxDebt) : 100;
       const cfg = funConfig || c.funConfig || null;
       const timedOut = fairTime > Number(c.expiresAt);
 
-      if (timedOut) {
-        const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap, cfg);
+      // Transferência falhou (rollback SQLite): mantém desafio pendente, NÃO
+      // anuncia sucesso e sinaliza erro para o caller/tick.
+      const settleTransfer = (transfer, extra = {}) => {
+        if (transfer.error) {
+          return {
+            ok: false,
+            error: true,
+            retryable: true,
+            reason: 'transfer-error',
+            attackerJid: c.attackerJid,
+            targetJid: t,
+            scopeKey: s,
+            expression: c.expression,
+            correctAnswer: c.answer,
+            stolen: 0,
+            stolenFromWallet: 0,
+            stolenFromDebt: 0,
+            targetIsTop1Coins: transfer.targetIsTop1Coins,
+            scopeUsersCount: transfer.scopeUsersCount,
+            attackerCoins: transfer.attackerCoins,
+            unlockedAchievements: [],
+            ...extra,
+          };
+        }
+        dropChallenge();
         return {
-          ok: true, defended: false, timedOut: true,
-          attackerJid: c.attackerJid, targetJid: t, scopeKey: s,
-          expression: c.expression, correctAnswer: c.answer,
+          ok: true,
+          defended: false,
+          attackerJid: c.attackerJid,
+          targetJid: t,
+          scopeKey: s,
+          expression: c.expression,
+          correctAnswer: c.answer,
           stolen: transfer.stolen,
           stolenFromWallet: transfer.stolenFromWallet,
           stolenFromDebt: transfer.stolenFromDebt,
@@ -936,29 +1100,25 @@ export function createChaosEventService({
           scopeUsersCount: transfer.scopeUsersCount,
           attackerCoins: transfer.attackerCoins,
           unlockedAchievements: transfer.unlockedAchievements,
-          error: transfer.error,
+          error: transfer.error === true,
+          ...extra,
         };
+      };
+
+      if (timedOut) {
+        const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap, cfg);
+        return settleTransfer(transfer, { timedOut: true });
       }
 
       const parsed = Math.floor(Number(answer));
       if (!Number.isFinite(parsed)) {
         const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap, cfg);
-        return {
-          ok: true, defended: false, invalid: true,
-          attackerJid: c.attackerJid, targetJid: t, scopeKey: s,
-          expression: c.expression, correctAnswer: c.answer,
-          stolen: transfer.stolen,
-          stolenFromWallet: transfer.stolenFromWallet,
-          stolenFromDebt: transfer.stolenFromDebt,
-          targetIsTop1Coins: transfer.targetIsTop1Coins,
-          scopeUsersCount: transfer.scopeUsersCount,
-          attackerCoins: transfer.attackerCoins,
-          unlockedAchievements: transfer.unlockedAchievements,
-          error: transfer.error,
-        };
+        return settleTransfer(transfer, { invalid: true });
       }
 
       if (parsed === c.answer) {
+        // Defesa válida: nenhuma transferência, nada a confirmar no banco.
+        dropChallenge();
         return {
           ok: true, defended: true,
           attackerJid: c.attackerJid, targetJid: t, scopeKey: s,
@@ -968,20 +1128,7 @@ export function createChaosEventService({
       }
 
       const transfer = executeAssaultTransfer(s, c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap, cfg);
-      return {
-        ok: true, defended: false,
-        attackerJid: c.attackerJid, targetJid: t, scopeKey: s,
-        expression: c.expression, correctAnswer: c.answer,
-        givenAnswer: parsed,
-        stolen: transfer.stolen,
-        stolenFromWallet: transfer.stolenFromWallet,
-        stolenFromDebt: transfer.stolenFromDebt,
-        targetIsTop1Coins: transfer.targetIsTop1Coins,
-        scopeUsersCount: transfer.scopeUsersCount,
-        attackerCoins: transfer.attackerCoins,
-        unlockedAchievements: transfer.unlockedAchievements,
-        error: transfer.error,
-      };
+      return settleTransfer(transfer, { givenAnswer: parsed });
     } catch (err) {
       return { ok: false, reason: 'internal-error', message: err?.message || 'resolve-error' };
     }
@@ -1001,13 +1148,36 @@ export function createChaosEventService({
         const hard = Number(c.hardExpiresAt) || Number(c.expiresAt) || 0;
         if (wallNow > hard) {
           const t = String(targetJid);
-          // Re-check + delete atômico (pode ter sido resolvido entre o for e agora)
+          // Re-check (pode ter sido resolvido entre o snapshot do for e agora)
           if (!scopeChallenges.has(targetJid)) continue;
-          scopeChallenges.delete(targetJid);
           const debtCap = Number.isFinite(Number(c.maxDebt)) ? Number(c.maxDebt) : 100;
           const transfer = executeAssaultTransfer(
             String(scopeKey), c.attackerJid, t, c.amount, c.tCoins, wallNow, debtCap, funConfig || c.funConfig || null
           );
+          if (transfer.error) {
+            // Rollback SQLite: preserva o desafio pendente para o próximo tick
+            // (após a recuperação) liquidar exatamente uma vez. Nada é anunciado.
+            results.push({
+              targetJid: t,
+              attackerJid: c.attackerJid,
+              scopeKey: String(scopeKey || ''),
+              expression: c.expression,
+              correctAnswer: c.answer,
+              stolen: 0,
+              targetIsTop1Coins: transfer.targetIsTop1Coins,
+              scopeUsersCount: transfer.scopeUsersCount,
+              attackerCoins: transfer.attackerCoins,
+              unlockedAchievements: [],
+              ok: false,
+              error: true,
+              retryable: true,
+              reason: 'transfer-error',
+              timedOut: true,
+            });
+            continue;
+          }
+          // Commit confirmado → só agora descarta a entrada pendente.
+          scopeChallenges.delete(targetJid);
           results.push({
             targetJid: t,
             attackerJid: c.attackerJid,
@@ -1019,7 +1189,7 @@ export function createChaosEventService({
             scopeUsersCount: transfer.scopeUsersCount,
             attackerCoins: transfer.attackerCoins,
             unlockedAchievements: transfer.unlockedAchievements,
-            error: transfer.error,
+            error: transfer.error === true,
             timedOut: true,
           });
         }

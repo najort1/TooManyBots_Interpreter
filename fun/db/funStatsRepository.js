@@ -2,8 +2,102 @@ import { getDb } from '../../db/context.js';
 import { ensureFunSchema as applyFunSchema } from '../schema.js';
 import { levelFromTotalXp } from '../services/levelCurve.js';
 import { DAY_MS } from '../constants.js';
+import { runIdempotent } from './transaction.js';
 
 const ANALYTICS_SCHEMA = 'analytics';
+
+export const LEDGER_FLOW_TYPES = Object.freeze({
+  EMISSION: 'emission',
+  SINK: 'sink',
+  TRANSFER: 'transfer',
+  ESCROW_LOCK: 'escrow_lock',
+  ESCROW_PAYOUT: 'escrow_payout',
+  ESCROW_REFUND: 'escrow_refund',
+});
+
+const VALID_LEDGER_FLOW_TYPES = new Set(Object.values(LEDGER_FLOW_TYPES));
+
+/**
+ * Reasons de custódia (torneio/bingo): o dinheiro sai da carteira para um pote
+ * e volta como prêmio/reembolso. Usado para classificar linhas históricas
+ * (`flow_type === ''`) gravadas antes do ledger semântico.
+ */
+const ESCROW_LOCK_REASONS = new Set([
+  'bet-lock',
+  'tournament-entry',
+  'bingo-entry',
+  'bounty-collateral',
+]);
+const ESCROW_PAYOUT_REASONS = new Set([
+  'bet-win',
+  'tournament-win',
+  'bingo-win',
+  'bounty-reward',
+]);
+const ESCROW_REFUND_REASONS = new Set([
+  'bet-refund',
+  'dice-tie',
+  'tournament-refund',
+  'bingo-refund',
+  'bingo-leave-refund',
+  'bounty-refund',
+]);
+
+/**
+ * Reasons de receita da casa (ECON-AR-03): a custódia libera o valor retido e
+ * ele sai da economia — sem carteira de destino, é sink puro.
+ * Ficam ANTES do teste de `from === 'escrow'` para que linhas legadas
+ * (`flow_type === ''`) não sejam lidas como payout de custódia.
+ */
+const HOUSE_CUT_REASONS = new Set(['bingo-house-cut']);
+/** Reasons de prêmio pago acima do pote travado — moeda nova, não custódia. */
+const POT_BONUS_REASONS = new Set(['bingo-happy-bonus']);
+
+export function classifyLedgerRow({ from_jid, to_jid, amount, reason, flow_type } = {}) {
+  const explicit = String(flow_type || '').trim();
+  if (VALID_LEDGER_FLOW_TYPES.has(explicit)) {
+    return explicit;
+  }
+  const from = String(from_jid || '').trim();
+  const to = String(to_jid || '').trim();
+  const r = String(reason || '').trim();
+  if (HOUSE_CUT_REASONS.has(r)) {
+    return LEDGER_FLOW_TYPES.SINK;
+  }
+  if (POT_BONUS_REASONS.has(r)) {
+    return LEDGER_FLOW_TYPES.EMISSION;
+  }
+  if (to === 'escrow' || ESCROW_LOCK_REASONS.has(r)) {
+    return LEDGER_FLOW_TYPES.ESCROW_LOCK;
+  }
+  if (from === 'escrow' && ESCROW_REFUND_REASONS.has(r)) {
+    return LEDGER_FLOW_TYPES.ESCROW_REFUND;
+  }
+  if (ESCROW_REFUND_REASONS.has(r) && !(from && to)) {
+    return LEDGER_FLOW_TYPES.ESCROW_REFUND;
+  }
+  if (from === 'escrow' || ESCROW_PAYOUT_REASONS.has(r)) {
+    return LEDGER_FLOW_TYPES.ESCROW_PAYOUT;
+  }
+  if (from && to && from !== 'escrow' && to !== 'escrow') {
+    return LEDGER_FLOW_TYPES.TRANSFER;
+  }
+  return Number(amount) >= 0 ? LEDGER_FLOW_TYPES.EMISSION : LEDGER_FLOW_TYPES.SINK;
+}
+
+export function walletDeltaForUser(row, userJid) {
+  const u = String(userJid || '').trim();
+  const from = String(row?.from_jid || '').trim();
+  const to = String(row?.to_jid || '').trim();
+  const amt = Number(row?.amount) || 0;
+  if (from && from === u && to !== u) {
+    return -Math.abs(amt);
+  }
+  if (to && to === u && from && from !== u) {
+    return Math.abs(amt);
+  }
+  return amt;
+}
 
 let schemaReady = false;
 
@@ -292,6 +386,14 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
          WHERE user_jid = ? AND scope_key = ?`
       ).run(nextXp, nextLevel, nextCoins, ts, nextStreak, ts, u, s);
 
+      if (coinsReward > 0) {
+        db.prepare(
+          `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
+           (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+           VALUES (?, NULL, ?, ?, 'daily', ?, ?)`
+        ).run(s, u, coinsReward, LEDGER_FLOW_TYPES.EMISSION, ts);
+      }
+
       return {
         claimed: true,
         reason: 'ok',
@@ -529,6 +631,7 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     cooldownMs = 0,
     now = Date.now(),
     reason = 'game',
+    flowType = null,
   }) {
     ensureFunSchema();
     const db = getDatabase();
@@ -584,11 +687,26 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
          WHERE user_jid = ? AND scope_key = ?`
       ).run(coinsAfter, ts, ts, u, s);
 
-      db.prepare(
-        `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
-         (scope_key, from_jid, to_jid, amount, reason, created_at)
-         VALUES (?, NULL, ?, ?, ?, ?)`
-      ).run(s, u, value, String(reason || game || 'game'), ts);
+      const resolvedFlowType = VALID_LEDGER_FLOW_TYPES.has(flowType)
+        ? flowType
+        : value >= 0
+          ? LEDGER_FLOW_TYPES.EMISSION
+          : LEDGER_FLOW_TYPES.SINK;
+      if (resolvedFlowType === LEDGER_FLOW_TYPES.ESCROW_LOCK) {
+        // Custódia: a wallet sai do usuário para o pseudo-usuário 'escrow'
+        // (espelha escrowBet) — mantém o delta por usuário e o volume coerentes.
+        db.prepare(
+          `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
+           (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+           VALUES (?, ?, 'escrow', ?, ?, ?, ?)`
+        ).run(s, u, Math.abs(value), String(reason || game || 'game'), resolvedFlowType, ts);
+      } else {
+        db.prepare(
+          `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
+           (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+           VALUES (?, NULL, ?, ?, ?, ?, ?)`
+        ).run(s, u, value, String(reason || game || 'game'), resolvedFlowType, ts);
+      }
 
       return {
         ok: true,
@@ -637,14 +755,14 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
 
       db.prepare(
         `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
-         (scope_key, from_jid, to_jid, amount, reason, created_at)
-         VALUES (?, ?, 'escrow', ?, 'bet-lock', ?)`
-      ).run(s, a, value, ts);
+         (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+         VALUES (?, ?, 'escrow', ?, 'bet-lock', ?, ?)`
+      ).run(s, a, value, LEDGER_FLOW_TYPES.ESCROW_LOCK, ts);
       db.prepare(
         `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
-         (scope_key, from_jid, to_jid, amount, reason, created_at)
-         VALUES (?, ?, 'escrow', ?, 'bet-lock', ?)`
-      ).run(s, b, value, ts);
+         (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+         VALUES (?, ?, 'escrow', ?, 'bet-lock', ?, ?)`
+      ).run(s, b, value, LEDGER_FLOW_TYPES.ESCROW_LOCK, ts);
 
       return {
         ok: true,
@@ -656,7 +774,13 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     return run();
   }
 
-  function payoutBetWinner({ scopeKey, winnerJid, pot, now = Date.now() }) {
+  function payoutBetWinner({
+    scopeKey,
+    winnerJid,
+    pot,
+    now = Date.now(),
+    idempotencyKey = '',
+  }) {
     ensureFunSchema();
     const db = getDatabase();
     const s = String(scopeKey || '').trim();
@@ -665,26 +789,32 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     const ts = Number(now) || Date.now();
     if (!s || !w || value <= 0) return { ok: false };
 
-    ensureUserRow(w, s, ts);
-    db.prepare(
-      `UPDATE ${ANALYTICS_SCHEMA}.fun_user_stats
-       SET coins = coins + ?, updated_at = ?
-       WHERE user_jid = ? AND scope_key = ?`
-    ).run(value, ts, w, s);
-    db.prepare(
-      `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
-       (scope_key, from_jid, to_jid, amount, reason, created_at)
-       VALUES (?, 'escrow', ?, ?, 'bet-win', ?)`
-    ).run(s, w, value, ts);
+    return runIdempotent(
+      { sources: db, scopeKey: s, operation: 'payoutBetWinner', idempotencyKey, now: ts },
+      () => {
+        ensureUserRow(w, s, ts);
+        db.prepare(
+          `UPDATE ${ANALYTICS_SCHEMA}.fun_user_stats
+           SET coins = coins + ?, updated_at = ?
+           WHERE user_jid = ? AND scope_key = ?`
+        ).run(value, ts, w, s);
+        db.prepare(
+          `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
+           (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+           VALUES (?, 'escrow', ?, ?, 'bet-win', ?, ?)`
+        ).run(s, w, value, LEDGER_FLOW_TYPES.ESCROW_PAYOUT, ts);
 
-    const coins = Number(
-      db
-        .prepare(
-          `SELECT coins FROM ${ANALYTICS_SCHEMA}.fun_user_stats WHERE user_jid = ? AND scope_key = ?`
-        )
-        .get(w, s)?.coins
-    ) || 0;
-    return { ok: true, coins };
+        const coins =
+          Number(
+            db
+              .prepare(
+                `SELECT coins FROM ${ANALYTICS_SCHEMA}.fun_user_stats WHERE user_jid = ? AND scope_key = ?`
+              )
+              .get(w, s)?.coins
+          ) || 0;
+        return { ok: true, coins };
+      }
+    );
   }
 
   function setTitle({ userJid, scopeKey, title = '', now = Date.now() }) {
@@ -704,7 +834,15 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     return { ok: true, title: t };
   }
 
-  function refundEscrow({ scopeKey, aJid, bJid, amount, now = Date.now() }) {
+  function refundEscrow({
+    scopeKey,
+    aJid,
+    bJid,
+    amount,
+    now = Date.now(),
+    reason = 'bet-refund',
+    idempotencyKey = '',
+  }) {
     ensureFunSchema();
     const db = getDatabase();
     const s = String(scopeKey || '').trim();
@@ -712,22 +850,35 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     const b = String(bJid || '').trim();
     const value = Math.floor(Number(amount) || 0);
     const ts = Number(now) || Date.now();
+    const r = String(reason || 'bet-refund');
     if (!s || !a || !b || value <= 0) return { ok: false };
 
-    const run = db.transaction(() => {
-      ensureUserRow(a, s, ts);
-      ensureUserRow(b, s, ts);
-      db.prepare(
-        `UPDATE ${ANALYTICS_SCHEMA}.fun_user_stats SET coins = coins + ?, updated_at = ?
-         WHERE user_jid = ? AND scope_key = ?`
-      ).run(value, ts, a, s);
-      db.prepare(
-        `UPDATE ${ANALYTICS_SCHEMA}.fun_user_stats SET coins = coins + ?, updated_at = ?
-         WHERE user_jid = ? AND scope_key = ?`
-      ).run(value, ts, b, s);
-      return { ok: true };
-    });
-    return run();
+    return runIdempotent(
+      { sources: db, scopeKey: s, operation: 'refundEscrow', idempotencyKey, now: ts },
+      () => {
+        ensureUserRow(a, s, ts);
+        ensureUserRow(b, s, ts);
+        db.prepare(
+          `UPDATE ${ANALYTICS_SCHEMA}.fun_user_stats SET coins = coins + ?, updated_at = ?
+           WHERE user_jid = ? AND scope_key = ?`
+        ).run(value, ts, a, s);
+        db.prepare(
+          `UPDATE ${ANALYTICS_SCHEMA}.fun_user_stats SET coins = coins + ?, updated_at = ?
+           WHERE user_jid = ? AND scope_key = ?`
+        ).run(value, ts, b, s);
+        db.prepare(
+          `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
+           (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+           VALUES (?, 'escrow', ?, ?, ?, ?, ?)`
+        ).run(s, a, value, r, LEDGER_FLOW_TYPES.ESCROW_REFUND, ts);
+        db.prepare(
+          `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
+           (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+           VALUES (?, 'escrow', ?, ?, ?, ?, ?)`
+        ).run(s, b, value, r, LEDGER_FLOW_TYPES.ESCROW_REFUND, ts);
+        return { ok: true };
+      }
+    );
   }
 
   function getUserRankPosition(userJid, scopeKey) {
@@ -860,9 +1011,9 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
 
       db.prepare(
         `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
-         (scope_key, from_jid, to_jid, amount, reason, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(s, from, to, value, String(reason || 'pay'), ts);
+         (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(s, from, to, value, String(reason || 'pay'), LEDGER_FLOW_TYPES.TRANSFER, ts);
 
       const remainingFromCoins = fromCoins - value;
       const finalToCoins = Number(select.get(to, s)?.coins) || 0;
@@ -891,12 +1042,24 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
   /**
    * Igual addCoins, mas permite saldo negativo (sem floor a 0).
    * Usado exclusivamente pelo evento "10 Minutos de Crime".
+   * Aceita `counterpartyJid`/`skipLedger` com a mesma semântica de addCoins
+   * (dívida da vítima é a perna de transferência que fecha o valor do atacante).
    */
-  function addCoinsAllowNegative({ userJid, scopeKey, amount, now = Date.now(), reason = 'system' }) {
+  function addCoinsAllowNegative({
+    userJid,
+    scopeKey,
+    amount,
+    now = Date.now(),
+    reason = 'system',
+    flowType = null,
+    counterpartyJid = null,
+    skipLedger = false,
+  }) {
     ensureFunSchema();
     const db = getDatabase();
     const u = String(userJid || '').trim();
     const s = String(scopeKey || '').trim();
+    const cp = String(counterpartyJid || '').trim();
     const value = Math.floor(Number(amount) || 0);
     const ts = Number(now) || Date.now();
     if (!u || !s || value === 0) {
@@ -911,11 +1074,23 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
          WHERE user_jid = ? AND scope_key = ?`
       ).run(value, ts, u, s);
 
-      db.prepare(
-        `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
-         (scope_key, from_jid, to_jid, amount, reason, created_at)
-         VALUES (?, NULL, ?, ?, ?, ?)`
-      ).run(s, u, value, String(reason || 'system'), ts);
+      if (!skipLedger) {
+        const ledgerFrom = cp && value < 0 ? u : cp || null;
+        const ledgerTo = cp ? (value < 0 ? cp : u) : u;
+        const ledgerAmount = cp ? Math.abs(value) : value;
+        const resolvedFlowType = VALID_LEDGER_FLOW_TYPES.has(flowType)
+          ? flowType
+          : cp
+            ? LEDGER_FLOW_TYPES.TRANSFER
+            : value >= 0
+              ? LEDGER_FLOW_TYPES.EMISSION
+              : LEDGER_FLOW_TYPES.SINK;
+        db.prepare(
+          `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
+           (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(s, ledgerFrom, ledgerTo, ledgerAmount, String(reason || 'system'), resolvedFlowType, ts);
+      }
 
       const row = db
         .prepare(
@@ -929,11 +1104,35 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     return run();
   }
 
-  function addCoins({ userJid, scopeKey, amount, now = Date.now(), reason = 'system' }) {
+  /**
+   * Ajusta coins e grava a linha correspondente no fun_coin_ledger.
+   *
+   * @param {object} opts
+   * @param {string|null} [opts.fromJid] — contraparte explícita de ORIGEM
+   * @param {string|null} [opts.counterpartyJid] — par de uma transferência: o
+   *   débito é gravado como `from=usuário → to=contraparte` e o crédito como
+   *   `from=contraparte → to=usuário`, ambos flow_type `transfer` (sem
+   *   contraparte, o par fica incompleto e a linha não pode ser transferência).
+   * @param {boolean} [opts.skipLedger] — muta a wallet sem gravar linha (usado
+   *   quando a linha de transferência já foi gravada pelo outro lado).
+   */
+  function addCoins({
+    userJid,
+    scopeKey,
+    amount,
+    now = Date.now(),
+    reason = 'system',
+    flowType = null,
+    fromJid = null,
+    counterpartyJid = null,
+    skipLedger = false,
+  }) {
     ensureFunSchema();
     const db = getDatabase();
     const u = String(userJid || '').trim();
     const s = String(scopeKey || '').trim();
+    const f = String(fromJid || '').trim();
+    const cp = String(counterpartyJid || '').trim();
     const value = Math.floor(Number(amount) || 0);
     const ts = Number(now) || Date.now();
     if (!u || !s || value === 0) {
@@ -949,11 +1148,23 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
          WHERE user_jid = ? AND scope_key = ?`
       ).run(value, value, ts, u, s);
 
-      db.prepare(
-        `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
-         (scope_key, from_jid, to_jid, amount, reason, created_at)
-         VALUES (?, NULL, ?, ?, ?, ?)`
-      ).run(s, u, value, String(reason || 'system'), ts);
+      if (!skipLedger) {
+        const ledgerFrom = cp && value < 0 ? u : cp || f || null;
+        const ledgerTo = cp ? (value < 0 ? cp : u) : u;
+        const ledgerAmount = cp ? Math.abs(value) : value;
+        const resolvedFlowType = VALID_LEDGER_FLOW_TYPES.has(flowType)
+          ? flowType
+          : cp
+            ? LEDGER_FLOW_TYPES.TRANSFER
+            : value >= 0
+              ? LEDGER_FLOW_TYPES.EMISSION
+              : LEDGER_FLOW_TYPES.SINK;
+        db.prepare(
+          `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
+           (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(s, ledgerFrom, ledgerTo, ledgerAmount, String(reason || 'system'), resolvedFlowType, ts);
+      }
 
       const row = db
         .prepare(
@@ -965,6 +1176,42 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     });
 
     return run();
+  }
+
+  /**
+   * Baixa contábil na custódia SEM mutar carteira (ECON-AR-03).
+   *
+   * Usado quando a moeda já saiu das carteiras no lock (custódia) e o valor
+   * retido não volta para ninguém: a casa fica com ele. A linha registra as
+   * duas pernas de uma vez — `from_jid = 'escrow'` com amount negativo, então
+   * `summarizeLedgerByFlow` conta o volume como liberação de custódia E como
+   * sink. Sem essa baixa o ciclo fecharia com `escrowDelta > 0` e o lucro da
+   * casa ficaria invisível no ledger.
+   *
+   * @param {object} opts
+   * @param {string} opts.scopeKey
+   * @param {number} opts.amount — valor retido (> 0); gravado como negativo
+   * @param {string} [opts.reason] — reason já classificado como sink
+   */
+  function recordEscrowSink({
+    scopeKey,
+    amount,
+    reason = 'house-cut',
+    now = Date.now(),
+  }) {
+    ensureFunSchema();
+    const s = String(scopeKey || '').trim();
+    const value = Math.floor(Number(amount) || 0);
+    const ts = Number(now) || Date.now();
+    if (!s || value <= 0) return { ok: false, reason: 'invalid' };
+    getDatabase()
+      .prepare(
+        `INSERT INTO ${ANALYTICS_SCHEMA}.fun_coin_ledger
+         (scope_key, from_jid, to_jid, amount, reason, flow_type, created_at)
+         VALUES (?, 'escrow', 'escrow', ?, ?, ?, ?)`
+      )
+      .run(s, -value, String(reason || 'house-cut'), LEDGER_FLOW_TYPES.SINK, ts);
+    return { ok: true, amount: value };
   }
 
   function countUsersInScope(scopeKey) {
@@ -1004,12 +1251,12 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     reasons = null,
   } = {}) {
     ensureFunSchema();
-    const u = String(userJid || '');
-    const s = String(scopeKey || '');
+    const u = String(userJid || '').trim();
+    const s = String(scopeKey || '').trim();
     if (!u || !s) return { gained: 0, lost: 0, rows: [] };
     const sinceTs = Number(since) || 0;
     let sql = `
-      SELECT reason, amount, created_at FROM ${ANALYTICS_SCHEMA}.fun_coin_ledger
+      SELECT from_jid, to_jid, reason, amount, flow_type, created_at FROM ${ANALYTICS_SCHEMA}.fun_coin_ledger
       WHERE scope_key = ? AND created_at >= ?
         AND (to_jid = ? OR from_jid = ?)
     `;
@@ -1025,17 +1272,23 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     const rows = getDatabase()
       .prepare(sql)
       .all(...params)
-      .map((r) => ({
-        reason: String(r.reason || ''),
-        amount: Number(r.amount) || 0,
-        createdAt: Number(r.created_at) || 0,
-      }));
+      .map((r) => {
+        const rawAmount = Number(r.amount) || 0;
+        const walletDelta = walletDeltaForUser(r, u);
+        const flowType = classifyLedgerRow(r);
+        return {
+          reason: String(r.reason || ''),
+          amount: walletDelta,
+          rawAmount,
+          flowType,
+          createdAt: Number(r.created_at) || 0,
+        };
+      });
     let gained = 0;
     let lost = 0;
     for (const r of rows) {
-      // mint/sink: to_jid = user, amount +gain / -loss
       if (r.amount > 0) gained += r.amount;
-      else lost += Math.abs(r.amount);
+      else if (r.amount < 0) lost += Math.abs(r.amount);
     }
     return { gained, lost, rows };
   }
@@ -1054,62 +1307,76 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
   }
 
   /**
-   * Agrega o ledger por reason (normalizado — prefix antes do ":") para um escopo/janela.
+   * Agrega o ledger por reason (normalizado — prefix antes do ":") e flowType para um escopo/janela.
+   * Para transfer e escrow_*, gained/lost/net permanecem 0 e volume acumula |amount|.
+   * `escrowFromVolume` acumula o |amount| de sinks lançados a partir da custódia
+   * (`from_jid = 'escrow'`), que contam simultaneamente como liberação de escrow.
    *
-   * amount positivo no ledger = moeda creditada ao user (mint / ganho);
-   * amount negativo = moeda debitada (sink / perda).
-   *
-   * @returns {Array<{ reason, gained, lost, net, count }>}
-   *   gained = soma de amount>0 (moeda que entrou em circulação p/ esse reason)
-   *   lost   = soma de |amount<0| (moeda retirada de circulação p/ esse reason)
-   *   net    = gained - lost
-   *   count  = nº de entradas
+   * @returns {Array<{ reason, flowType, gained, lost, net, volume, count, escrowFromVolume }>}
    */
   function sumLedgerByReason({ scopeKey, since = 0, until = Date.now() } = {}) {
     ensureFunSchema();
-    const s = String(scopeKey || '');
+    const s = String(scopeKey || '').trim();
     if (!s) return [];
     const sinceTs = Number(since) || 0;
     const untilTs = Number(until) || Date.now();
     const rows = getDatabase()
       .prepare(
-        `SELECT reason, amount FROM ${ANALYTICS_SCHEMA}.fun_coin_ledger
+        `SELECT from_jid, to_jid, reason, amount, flow_type FROM ${ANALYTICS_SCHEMA}.fun_coin_ledger
          WHERE scope_key = ? AND created_at >= ? AND created_at <= ?`
       )
       .all(s, sinceTs, untilTs);
     const byReason = new Map();
     for (const r of rows) {
-      // normaliza prefix dinâmico: "property-buy:padaria" → "property-buy"
       const raw = String(r.reason || '');
       const reason = raw.includes(':') ? raw.slice(0, raw.indexOf(':')) : raw;
+      const flowType = classifyLedgerRow(r);
       const amount = Number(r.amount) || 0;
-      const entry = byReason.get(reason) || { reason, gained: 0, lost: 0, net: 0, count: 0 };
-      if (amount >= 0) entry.gained += amount;
-      else entry.lost += Math.abs(amount);
-      entry.net += amount;
+      const abs = Math.abs(amount);
+      const key = `${reason}::${flowType}`;
+      const entry = byReason.get(key) || {
+        reason,
+        flowType,
+        gained: 0,
+        lost: 0,
+        net: 0,
+        volume: 0,
+        count: 0,
+        escrowFromVolume: 0,
+      };
+      if (flowType === LEDGER_FLOW_TYPES.EMISSION || flowType === LEDGER_FLOW_TYPES.SINK) {
+        if (amount >= 0) entry.gained += amount;
+        else entry.lost += abs;
+        entry.net += amount;
+        // Sink que sai da custódia (ex.: `bingo-house-cut`): a custódia libera
+        // o valor retido e ele é destruído. Conta nas duas pontas do resumo.
+        if (flowType === LEDGER_FLOW_TYPES.SINK && String(r.from_jid || '').trim() === 'escrow') {
+          entry.escrowFromVolume += abs;
+        }
+      }
+      entry.volume += abs;
       entry.count += 1;
-      byReason.set(reason, entry);
+      byReason.set(key, entry);
     }
-    return [...byReason.values()].sort((a, b) => b.gained + b.lost - (a.gained + a.lost));
+    return [...byReason.values()].sort((a, b) => b.volume - a.volume);
   }
 
   /**
-   * Agrega o ledger por usuário (to_jid para créditos, from_jid para débitos) num escopo/janela.
-   * Útil para "quem mais ganhou/perdeu hoje" — alimentar rankings de crims/azarados.
+   * Agrega o ledger por usuário real (ignora pseudo-usuário 'escrow') num escopo/janela.
    *
    * @param {object} opts
-   * @param {string[]} [opts.reasons] — filtra por reasons normalizados (prefix antes de ":")
-   * @param {string} [opts.direction] — 'credit' soma só amount>0, 'debit' só |amount<0|, default ambos
+   * @param {string[]} [opts.reasons]
+   * @param {string} [opts.direction] — 'credit' soma só ganhos, 'debit' soma só perdas, default ambos
    * @returns {Array<{ jid, gained, lost, net, count }>}
    */
   function sumLedgerByUser({ scopeKey, since = 0, until = Date.now(), reasons = null, direction = null } = {}) {
     ensureFunSchema();
-    const s = String(scopeKey || '');
+    const s = String(scopeKey || '').trim();
     if (!s) return [];
     const sinceTs = Number(since) || 0;
     const untilTs = Number(until) || Date.now();
     let sql = `
-      SELECT to_jid, from_jid, reason, amount FROM ${ANALYTICS_SCHEMA}.fun_coin_ledger
+      SELECT to_jid, from_jid, reason, amount, flow_type FROM ${ANALYTICS_SCHEMA}.fun_coin_ledger
       WHERE scope_key = ? AND created_at >= ? AND created_at <= ?
     `;
     const params = [s, sinceTs, untilTs];
@@ -1119,26 +1386,105 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     }
     const rows = getDatabase().prepare(sql).all(...params);
     const byUser = new Map();
-    const bump = (jid, amount, reason) => {
-      const j = String(jid || '');
-      if (!j) return;
+    const bump = (jid, delta) => {
+      const j = String(jid || '').trim();
+      if (!j || j === 'escrow') return;
       const entry = byUser.get(j) || { jid: j, gained: 0, lost: 0, net: 0, count: 0 };
-      if (amount >= 0) entry.gained += amount;
-      else entry.lost += Math.abs(amount);
-      entry.net += amount;
+      if (delta >= 0) entry.gained += delta;
+      else entry.lost += Math.abs(delta);
+      entry.net += delta;
       entry.count += 1;
       byUser.set(j, entry);
     };
     for (const r of rows) {
       const amount = Number(r.amount) || 0;
-      // to_jid recebe (ganho/mint); from_jid paga (perda/sink). Em débitos sem from_jid, só to_jid como perdedor.
-      if (amount >= 0) {
-        if (direction !== 'debit') bump(r.to_jid, amount, r.reason);
+      const abs = Math.abs(amount);
+      const flowType = classifyLedgerRow(r);
+      if (flowType === LEDGER_FLOW_TYPES.TRANSFER) {
+        if (direction !== 'credit') bump(r.from_jid, -abs);
+        if (direction !== 'debit') bump(r.to_jid, abs);
+      } else if (flowType === LEDGER_FLOW_TYPES.ESCROW_LOCK) {
+        if (direction !== 'credit') bump(r.from_jid, -abs);
+      } else if (
+        flowType === LEDGER_FLOW_TYPES.ESCROW_PAYOUT ||
+        flowType === LEDGER_FLOW_TYPES.ESCROW_REFUND
+      ) {
+        if (direction !== 'debit') bump(r.to_jid, abs);
       } else {
-        if (direction !== 'credit') bump(r.from_jid || r.to_jid, amount, r.reason);
+        const target = r.to_jid || r.from_jid;
+        if (amount >= 0) {
+          if (direction !== 'debit') bump(target, amount);
+        } else {
+          if (direction !== 'credit') bump(target, amount);
+        }
       }
     }
     return [...byUser.values()];
+  }
+
+  function summarizeLedgerByFlow({ scopeKey, since = 0, until = Date.now() } = {}) {
+    ensureFunSchema();
+    const s = String(scopeKey || '').trim();
+    if (!s) {
+      return {
+        minted: 0,
+        sunk: 0,
+        net: 0,
+        transfers: 0,
+        escrowLocked: 0,
+        escrowReleased: 0,
+        escrowDelta: 0,
+        dailyLedgerSince: null,
+        byReason: [],
+      };
+    }
+    const byReason = sumLedgerByReason({ scopeKey: s, since, until });
+    // Primeira linha 'daily' do ledger do escopo (fora da janela): permite
+    // distinguir "sem daily no período" de "ledger de daily nem existe ainda".
+    const dailyRow = getDatabase()
+      .prepare(
+        `SELECT MIN(created_at) AS first_daily_at FROM ${ANALYTICS_SCHEMA}.fun_coin_ledger
+         WHERE scope_key = ? AND reason = 'daily'`
+      )
+      .get(s);
+    const dailyLedgerSince = Number(dailyRow?.first_daily_at) > 0
+      ? Number(dailyRow.first_daily_at)
+      : null;
+    let minted = 0;
+    let sunk = 0;
+    let transfers = 0;
+    let escrowLocked = 0;
+    let escrowReleased = 0;
+    for (const entry of byReason) {
+      if (entry.flowType === LEDGER_FLOW_TYPES.EMISSION) {
+        minted += entry.gained;
+      } else if (entry.flowType === LEDGER_FLOW_TYPES.SINK) {
+        sunk += entry.lost;
+        // Receita da casa lançada a partir da custódia: o valor retido saiu do
+        // escrow (fecha o ciclo lock → release) e foi destruído (sink).
+        escrowReleased += Number(entry.escrowFromVolume) || 0;
+      } else if (entry.flowType === LEDGER_FLOW_TYPES.TRANSFER) {
+        transfers += entry.volume;
+      } else if (entry.flowType === LEDGER_FLOW_TYPES.ESCROW_LOCK) {
+        escrowLocked += entry.volume;
+      } else if (
+        entry.flowType === LEDGER_FLOW_TYPES.ESCROW_PAYOUT ||
+        entry.flowType === LEDGER_FLOW_TYPES.ESCROW_REFUND
+      ) {
+        escrowReleased += entry.volume;
+      }
+    }
+    return {
+      minted,
+      sunk,
+      net: minted - sunk,
+      transfers,
+      escrowLocked,
+      escrowReleased,
+      escrowDelta: escrowLocked - escrowReleased,
+      dailyLedgerSince,
+      byReason,
+    };
   }
 
   function listBalanceInvariants(scopeKey, limit = 100) {
@@ -1182,6 +1528,7 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     transferCoins,
     addCoins,
     addCoinsAllowNegative,
+    recordEscrowSink,
     applyGameCoinDelta,
     escrowBet,
     payoutBetWinner,
@@ -1194,6 +1541,10 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     biggestLossSince,
     sumLedgerByReason,
     sumLedgerByUser,
+    summarizeLedgerByFlow,
+    LEDGER_FLOW_TYPES,
+    classifyLedgerRow,
+    walletDeltaForUser,
     _resetSchemaFlag,
   };
 }

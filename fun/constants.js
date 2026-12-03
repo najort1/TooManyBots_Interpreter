@@ -1447,6 +1447,8 @@ export const DEFAULT_FUN_CONFIG = Object.freeze({
     promptContext: { enabled: false },
     metricsRecorder: { enabled: false, sink: 'stdout' },
   },
+  // Jogos multiplayer de panelinhas
+  gameMaxPrize: 5000,
 });
 
 export {

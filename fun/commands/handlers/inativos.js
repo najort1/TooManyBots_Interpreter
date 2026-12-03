@@ -42,8 +42,7 @@ export async function handleInativosCommand({
     return (
       botJidsSet.has(raw) ||
       (norm && botJidsSet.has(norm)) ||
-      botLocalParts.has(local) ||
-      raw.startsWith('5511999')
+      botLocalParts.has(local)
     );
   };
 

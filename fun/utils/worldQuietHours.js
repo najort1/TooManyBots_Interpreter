@@ -24,6 +24,12 @@ export function getLocalHour(nowMs = Date.now(), timeZone = 'America/Sao_Paulo')
   return new Date(nowMs).getHours();
 }
 
+function resolveHour(val, fallback) {
+  if (val === null || val === undefined || val === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 /**
  * @param {object} [funConfig]
  * @param {number} [nowMs]
@@ -33,11 +39,11 @@ export function isWorldQuietHours(funConfig = {}, nowMs = Date.now()) {
   if (funConfig.worldQuietHoursEnabled === false) return false;
   const start = Math.min(
     23,
-    Math.max(0, Math.floor(Number(funConfig.worldQuietHourStart) || 1))
+    Math.max(0, Math.floor(resolveHour(funConfig.worldQuietHourStart, 1)))
   );
   const end = Math.min(
     24,
-    Math.max(0, Math.floor(Number(funConfig.worldQuietHourEnd) || 6))
+    Math.max(0, Math.floor(resolveHour(funConfig.worldQuietHourEnd, 6)))
   );
   if (start === end) return false;
 

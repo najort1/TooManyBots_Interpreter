@@ -295,22 +295,89 @@ export function resolveAllMediaFromRawMessage(rawMsg) {
  * 1º tenta Baileys downloadMediaMessage (que suporta reuploadRequest)
  * 2º fallback para Baileys downloadContentFromMessage usando os dados brutos da mídia
  */
-async function fetchMediaBuffer(msgForDownload, mediaItem, sock, logger) {
-  // Tentativa 1: downloadMediaMessage
+function extractDeclaredFileLength(mediaData) {
+  const rawLen = mediaData?.fileLength;
+  if (rawLen == null) return 0;
+  if (typeof rawLen === 'number') return Number.isFinite(rawLen) && rawLen > 0 ? rawLen : 0;
+  if (typeof rawLen === 'string') {
+    const n = Number(rawLen);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  if (typeof rawLen === 'object' && typeof rawLen.toNumber === 'function') {
+    const n = rawLen.toNumber();
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  if (typeof rawLen === 'object' && Number.isFinite(Number(rawLen.low))) {
+    const n = Number(rawLen.low) + (Number(rawLen.high) || 0) * 0x100000000;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  return 0;
+}
+
+function makeMediaTooLargeError(size) {
+  const err = new Error('media-too-large');
+  err.code = 'MEDIA_TOO_LARGE';
+  err.size = size;
+  return err;
+}
+
+function isMediaTooLargeError(err) {
+  return err?.code === 'MEDIA_TOO_LARGE' || err?.message === 'media-too-large';
+}
+
+async function readStreamWithLimit(streamOrBuffer, maxBytes) {
+  if (Buffer.isBuffer(streamOrBuffer)) {
+    if (maxBytes > 0 && streamOrBuffer.length > maxBytes) {
+      throw makeMediaTooLargeError(streamOrBuffer.length);
+    }
+    return streamOrBuffer;
+  }
+  if (!streamOrBuffer || typeof streamOrBuffer[Symbol.asyncIterator] !== 'function') {
+    return null;
+  }
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of streamOrBuffer) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (maxBytes > 0 && totalBytes > maxBytes) {
+      try { streamOrBuffer.destroy?.(); } catch {}
+      try { await streamOrBuffer.return?.(); } catch {}
+      throw makeMediaTooLargeError(totalBytes);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
+async function fetchMediaBuffer(msgForDownload, mediaItem, sock, logger, {
+  maxBytes = 12 * 1024 * 1024,
+  downloadMediaMessageImpl = downloadMediaMessage,
+  downloadContentFromMessageImpl = downloadContentFromMessage,
+} = {}) {
+  const mediaData = mediaItem.media?.mediaData || Object.values(mediaItem.media?.node || {})[0];
+  const declaredBytes = extractDeclaredFileLength(mediaData);
+  if (maxBytes > 0 && declaredBytes > maxBytes) {
+    throw makeMediaTooLargeError(declaredBytes);
+  }
+
+  // Tentativa 1: downloadMediaMessage em modo stream (aborta antes de alocar tudo)
   try {
-    const buffer = await downloadMediaMessage(
+    const streamOrBuffer = await downloadMediaMessageImpl(
       msgForDownload,
-      'buffer',
+      'stream',
       {},
       {
         logger: logger || undefined,
         reuploadRequest: sock?.updateMediaMessage?.bind?.(sock) || sock?.updateMediaMessage,
       }
     );
+    const buffer = await readStreamWithLimit(streamOrBuffer, maxBytes);
     if (buffer && Buffer.isBuffer(buffer) && buffer.length > 0) {
       return buffer;
     }
   } catch (err1) {
+    if (isMediaTooLargeError(err1)) throw err1;
     logger?.debug?.({ err: err1?.message || String(err1) }, 'downloadMediaMessage failed, trying downloadContentFromMessage fallback');
   }
 
@@ -322,17 +389,14 @@ async function fetchMediaBuffer(msgForDownload, mediaItem, sock, logger) {
       if (mediaItem.media?.messageType === 'document-image' || mediaItem.media?.messageType === 'document-video') {
         mediaType = 'document';
       }
-      const stream = await downloadContentFromMessage(mediaData, mediaType);
-      const chunks = [];
-      for await (const chunk of stream) {
-        chunks.push(chunk);
-      }
-      const buffer = Buffer.concat(chunks);
+      const stream = await downloadContentFromMessageImpl(mediaData, mediaType);
+      const buffer = await readStreamWithLimit(stream, maxBytes);
       if (buffer && buffer.length > 0) {
         return buffer;
       }
     }
   } catch (err2) {
+    if (isMediaTooLargeError(err2)) throw err2;
     logger?.debug?.({ err: err2?.message || String(err2) }, 'downloadContentFromMessage fallback failed');
   }
 
@@ -347,6 +411,8 @@ export async function downloadResolvedMedia({
   sock,
   logger = null,
   maxBytes = 12 * 1024 * 1024,
+  downloadMediaMessageImpl,
+  downloadContentFromMessageImpl,
 }) {
   const resolved = resolveMediaFromRawMessage(rawMsg);
   if (!resolved) return { ok: false, reason: 'no-media' };
@@ -360,12 +426,16 @@ export async function downloadResolvedMedia({
   }
 
   try {
-    const buffer = await fetchMediaBuffer(msgForDownload, resolved, sock, logger);
+    const buffer = await fetchMediaBuffer(msgForDownload, resolved, sock, logger, {
+      maxBytes,
+      downloadMediaMessageImpl,
+      downloadContentFromMessageImpl,
+    });
 
     if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
       return { ok: false, reason: 'empty-download' };
     }
-    if (buffer.length > maxBytes) {
+    if (maxBytes > 0 && buffer.length > maxBytes) {
       return { ok: false, reason: 'media-too-large', size: buffer.length };
     }
 
@@ -377,6 +447,9 @@ export async function downloadResolvedMedia({
       source: resolved.source,
     };
   } catch (err) {
+    if (isMediaTooLargeError(err)) {
+      return { ok: false, reason: 'media-too-large', size: err?.size };
+    }
     return {
       ok: false,
       reason: 'download-failed',
@@ -405,6 +478,8 @@ export async function downloadResolvedMediaItem({
   sock,
   logger = null,
   maxBytes = 12 * 1024 * 1024,
+  downloadMediaMessageImpl,
+  downloadContentFromMessageImpl,
 } = {}) {
   if (!mediaItem?.media) return { ok: false, reason: 'no-media' };
 
@@ -417,12 +492,16 @@ export async function downloadResolvedMediaItem({
   }
 
   try {
-    const buffer = await fetchMediaBuffer(msgForDownload, mediaItem, sock, logger);
+    const buffer = await fetchMediaBuffer(msgForDownload, mediaItem, sock, logger, {
+      maxBytes,
+      downloadMediaMessageImpl,
+      downloadContentFromMessageImpl,
+    });
 
     if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
       return { ok: false, reason: 'empty-download' };
     }
-    if (buffer.length > maxBytes) {
+    if (maxBytes > 0 && buffer.length > maxBytes) {
       return { ok: false, reason: 'media-too-large', size: buffer.length };
     }
 
@@ -434,6 +513,9 @@ export async function downloadResolvedMediaItem({
       source: mediaItem.source,
     };
   } catch (err) {
+    if (isMediaTooLargeError(err)) {
+      return { ok: false, reason: 'media-too-large', size: err?.size };
+    }
     return {
       ok: false,
       reason: 'download-failed',
@@ -451,12 +533,40 @@ export async function downloadAllResolvedMedia({
   sock,
   logger = null,
   maxBytes = 12 * 1024 * 1024,
+  maxItems = Infinity,
+  maxTotalBytes = Infinity,
+  downloadMediaMessageImpl,
+  downloadContentFromMessageImpl,
 }) {
   const allMedia = resolveAllMediaFromRawMessage(rawMsg);
   if (allMedia.length === 0) return [{ ok: false, reason: 'no-media' }];
 
+  const itemLimit = Number.isFinite(Number(maxItems)) && Number(maxItems) > 0 ? Math.floor(Number(maxItems)) : Infinity;
+  if (allMedia.length > itemLimit) {
+    return [{ ok: false, reason: 'album-too-many-items', count: allMedia.length, maxItems: itemLimit }];
+  }
+
+  const totalByteLimit = Number.isFinite(Number(maxTotalBytes)) && Number(maxTotalBytes) > 0 ? Math.floor(Number(maxTotalBytes)) : Infinity;
+  let accumulatedBytes = 0;
+
   const results = [];
   for (const mediaItem of allMedia) {
+    const remainingTotal = totalByteLimit - accumulatedBytes;
+    if (remainingTotal <= 0) {
+      results.push({
+        ok: false,
+        reason: 'album-too-large',
+        totalBytes: accumulatedBytes,
+        maxTotalBytes: totalByteLimit,
+        mediaItem,
+      });
+      break;
+    }
+
+    const effectiveMaxBytes = maxBytes > 0
+      ? Math.min(maxBytes, remainingTotal)
+      : remainingTotal;
+
     let msgForDownload = rawMsg;
     if (mediaItem.source === 'quoted' || mediaItem.source === 'album') {
       msgForDownload = {
@@ -468,17 +578,32 @@ export async function downloadAllResolvedMedia({
     }
 
     try {
-      const buffer = await fetchMediaBuffer(msgForDownload, mediaItem, sock, logger);
+      const buffer = await fetchMediaBuffer(msgForDownload, mediaItem, sock, logger, {
+        maxBytes: effectiveMaxBytes,
+        downloadMediaMessageImpl,
+        downloadContentFromMessageImpl,
+      });
 
       if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
         results.push({ ok: false, reason: 'empty-download', mediaItem });
         continue;
       }
-      if (buffer.length > maxBytes) {
+      if (maxBytes > 0 && buffer.length > maxBytes) {
         results.push({ ok: false, reason: 'media-too-large', size: buffer.length, mediaItem });
         continue;
       }
+      if (accumulatedBytes + buffer.length > totalByteLimit) {
+        results.push({
+          ok: false,
+          reason: 'album-too-large',
+          totalBytes: accumulatedBytes + buffer.length,
+          maxTotalBytes: totalByteLimit,
+          mediaItem,
+        });
+        break;
+      }
 
+      accumulatedBytes += buffer.length;
       results.push({
         ok: true,
         buffer,
@@ -488,6 +613,19 @@ export async function downloadAllResolvedMedia({
         albumIndex: mediaItem.albumIndex,
       });
     } catch (err) {
+      if (isMediaTooLargeError(err)) {
+        const hitAlbumTotal = Number.isFinite(totalByteLimit) && accumulatedBytes > 0 && remainingTotal < maxBytes;
+        results.push({
+          ok: false,
+          reason: hitAlbumTotal ? 'album-too-large' : 'media-too-large',
+          size: err?.size,
+          totalBytes: accumulatedBytes + (err?.size || 0),
+          maxTotalBytes: totalByteLimit,
+          mediaItem,
+        });
+        if (hitAlbumTotal) break;
+        continue;
+      }
       results.push({
         ok: false,
         reason: 'download-failed',

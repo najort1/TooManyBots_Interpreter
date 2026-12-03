@@ -78,9 +78,28 @@ export function createFunUserPrefsRepository({ getDatabase = getDb } = {}) {
     return get(u);
   }
 
+  function clearPreferredScope(userJid, groupJid, now = Date.now()) {
+    ensureSchema();
+    const u = String(userJid || '').trim();
+    const g = String(groupJid || '').trim();
+    const ts = Number(now) || Date.now();
+    if (!u || !g) return get(u);
+    getDatabase()
+      .prepare(
+        `UPDATE ${ANALYTICS_SCHEMA}.fun_user_prefs
+         SET preferred_scope_key = CASE WHEN preferred_scope_key = ? THEN '' ELSE preferred_scope_key END,
+             last_group_jid = CASE WHEN last_group_jid = ? THEN '' ELSE last_group_jid END,
+             updated_at = ?
+         WHERE user_jid = ? AND (preferred_scope_key = ? OR last_group_jid = ?)`
+      )
+      .run(g, g, ts, u, g, g);
+    return get(u);
+  }
+
   return {
     get,
     setPreferredScope,
     touchLastGroup,
+    clearPreferredScope,
   };
 }

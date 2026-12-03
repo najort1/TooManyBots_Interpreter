@@ -4,6 +4,7 @@ import { nameOf } from '../../utils/userLabel.js';
 import { flavorWithLore } from '../../utils/flavorLore.js';
 import { fmt } from '../../messages/index.js';
 import { checkAndAnnounce } from '../helpers/announceAchievements.js';
+import { runInTransaction, txRollback } from '../../db/transaction.js';
 
 export async function handleMarryCommand({
   userJid,
@@ -144,15 +145,6 @@ export async function handleDivorceCommand({
   newsService = null,
 }) {
   const cost = Math.max(0, Math.floor(Number(funConfig?.divorceCost) || 40));
-  if (cost > 0 && repository) {
-    const bal = coinsService?.getBalance?.(userJid, scopeKey)
-      ?? repository.getUserStats(userJid, scopeKey)?.coins
-      ?? 0;
-    if (bal < cost) {
-      await reply(fmt.insufficientBalance({ required: cost, current: bal }));
-      return { handled: true };
-    }
-  }
 
   // Verifica infidelidade antes de desfazer o casamento
   const existingMarriage = relationshipService.getMarriage?.(userJid, scopeKey);
@@ -167,34 +159,46 @@ export async function handleDivorceCommand({
     }
   }
 
-  const result = relationshipService.divorce({ userJid, scopeKey });
-  if (!result.ok) {
-    await reply('Você não está casado(a) neste grupo.');
-    return { handled: true };
+  const preCheckVictimLitigation = Boolean(
+    infidelityClaim && existingMarriage?.partnerJid && infidelityClaim.adultererJid === existingMarriage.partnerJid
+  );
+
+  if (!preCheckVictimLitigation && cost > 0 && repository) {
+    const bal = coinsService?.getBalance?.(userJid, scopeKey)
+      ?? repository.getUserStats(userJid, scopeKey)?.coins
+      ?? 0;
+    if (bal < cost) {
+      await reply(fmt.insufficientBalance({ required: cost, current: bal }));
+      return { handled: true };
+    }
   }
 
-  const partnerJid = result.partnerJid;
-  const partner = nameOf(getContactDisplayName, partnerJid);
-  const me = nameOf(getContactDisplayName, userJid);
+  const txResult = runInTransaction([repository], () => {
+    const divorceResult = relationshipService.divorce({ userJid, scopeKey });
+    if (!divorceResult.ok) {
+      return { ok: false, reason: 'not-married' };
+    }
 
-  let litigationBonus = 0;
-  if (infidelityClaim && repository) {
-    // Se o solicitante foi a vítima da traição
-    if (infidelityClaim.adultererJid === partnerJid) {
-      const adultererStats = repository.getUserStats(partnerJid, scopeKey);
+    const pJid = divorceResult.partnerJid;
+    const isVictimLitigation = Boolean(infidelityClaim && infidelityClaim.adultererJid === pJid);
+
+    let bonus = 0;
+    let actualFeeCharged = 0;
+    if (isVictimLitigation && repository) {
+      const adultererStats = repository.getUserStats(pJid, scopeKey);
       const adultererBal = Math.max(0, Number(adultererStats?.coins) || 0);
       const rawBonus = Math.floor(adultererBal * 0.20); // 20% de pensão/indenização
       // Proteção de estabilidade econômica: mínimo 30, máximo 5000 coins, limitado ao saldo real
-      litigationBonus = adultererBal > 0 ? Math.min(adultererBal, Math.min(5000, Math.max(30, rawBonus))) : 0;
+      bonus = adultererBal > 0 ? Math.min(adultererBal, Math.min(5000, Math.max(30, rawBonus))) : 0;
 
-      if (litigationBonus > 0) {
+      if (bonus > 0) {
         // Taxa cartorária de 10% (custas judiciais que queimam moedas como sink deflacionário)
-        const courtFee = Math.max(1, Math.floor(litigationBonus * 0.10));
-        const netAlimony = litigationBonus - courtFee;
+        const courtFee = Math.max(1, Math.floor(bonus * 0.10));
+        const netAlimony = bonus - courtFee;
 
         if (typeof repository.transferCoins === 'function') {
           const xfer = repository.transferCoins({
-            fromJid: partnerJid,
+            fromJid: pJid,
             toJid: userJid,
             scopeKey,
             amount: netAlimony,
@@ -202,19 +206,19 @@ export async function handleDivorceCommand({
           });
           if (xfer.ok) {
             repository.addCoins({
-              userJid: partnerJid,
+              userJid: pJid,
               scopeKey,
               amount: -courtFee,
               reason: 'divorce-court-fee-sink',
             });
           } else {
-            litigationBonus = 0;
+            bonus = 0;
           }
         } else {
           repository.addCoins({
-            userJid: partnerJid,
+            userJid: pJid,
             scopeKey,
-            amount: -litigationBonus,
+            amount: -bonus,
             reason: 'divorce-adultery-fine',
           });
           repository.addCoins({
@@ -225,15 +229,45 @@ export async function handleDivorceCommand({
           });
         }
       }
+    } else if (!isVictimLitigation && cost > 0 && repository) {
+      const bal = coinsService?.getBalance?.(userJid, scopeKey)
+        ?? repository.getUserStats(userJid, scopeKey)?.coins
+        ?? 0;
+      if (bal < cost) {
+        return txRollback({ ok: false, reason: 'insufficient-balance', required: cost, current: bal });
+      }
+      repository.addCoins({
+        userJid,
+        scopeKey,
+        amount: -cost,
+        reason: 'divorce-fee',
+      });
+      // Valor efetivamente debitado desta conta (não o preço configurado):
+      // usado na mensagem para não anunciar taxa que não foi cobrada.
+      actualFeeCharged = cost;
     }
-  } else if (cost > 0 && repository) {
-    repository.addCoins({
-      userJid,
-      scopeKey,
-      amount: -cost,
-      reason: 'divorce-fee',
-    });
+
+    return {
+      ok: true,
+      result: divorceResult,
+      partnerJid: pJid,
+      litigationBonus: bonus,
+      actualFeeCharged,
+    };
+  });
+
+  if (!txResult.ok) {
+    if (txResult.reason === 'insufficient-balance') {
+      await reply(fmt.insufficientBalance({ required: txResult.required, current: txResult.current }));
+      return { handled: true };
+    }
+    await reply('Você não está casado(a) neste grupo.');
+    return { handled: true };
   }
+
+  const { result, partnerJid, litigationBonus, actualFeeCharged } = txResult;
+  const partner = nameOf(getContactDisplayName, partnerJid);
+  const me = nameOf(getContactDisplayName, userJid);
 
   const balAfter = repository?.getUserStats?.(userJid, scopeKey)?.coins;
 
@@ -252,10 +286,17 @@ export async function handleDivorceCommand({
         .join('\n')
     );
   } else {
+    // Só anuncia a taxa quando ela realmente saiu da conta do solicitante.
+    const feeLine =
+      actualFeeCharged > 0
+        ? `Taxa: *−${actualFeeCharged}* coins${balAfter != null ? ` · saldo *${balAfter}*` : ''}`
+        : cost > 0
+          ? `Taxa: *isento* (custas do litígio)${balAfter != null ? ` · saldo *${balAfter}*` : ''}`
+          : null;
     await reply(
       [
         `💔 Divórcio registrado. Adeus, *${partner}*.`,
-        cost > 0 ? `Taxa: *−${cost}* coins${balAfter != null ? ` · saldo *${balAfter}*` : ''}` : null,
+        feeLine,
       ]
         .filter(Boolean)
         .join('\n')

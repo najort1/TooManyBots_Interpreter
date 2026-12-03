@@ -522,12 +522,10 @@ export function createPersonaService({
     const loopModel = resolveLlmModel(funConfig, 'persona') || endpoint?.model;
     const isUnlimited = funConfig?.personaAgentUnlimitedTools !== false;
     const maxCalls = isUnlimited
-      ? Infinity
-      : Math.max(1, Math.min(5, Number(funConfig?.personaAgentMaxToolCalls) || 3));
-    const hasExplicitShortDeadline = Number(funConfig?.personaAgentDeadlineMs) > 0 && Number(funConfig.personaAgentDeadlineMs) < 60_000;
-    const deadlineAt = (!isUnlimited || hasExplicitShortDeadline)
-      ? clock() + Math.max(5_000, Number(funConfig?.personaAgentDeadlineMs) || timeoutMs)
-      : Infinity;
+      ? Math.max(1, Math.min(50, Math.floor(Number(funConfig?.personaAgentMaxToolCallsUnlimited) || 12)))
+      : Math.max(1, Math.min(5, Math.floor(Number(funConfig?.personaAgentMaxToolCalls) || 3)));
+    const deadlineMs = Math.max(5_000, Math.floor(Number(funConfig?.personaAgentDeadlineMs) || timeoutMs || 60_000));
+    const deadlineAt = clock() + deadlineMs;
     const executed = new Set();
     const trace = [];
     const dispatchActions = [];

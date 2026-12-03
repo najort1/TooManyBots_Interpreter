@@ -332,6 +332,7 @@ export function formatXpProfile({
       if (key === 'xp_boost') return '⚡ boost XP';
       if (key === 'weapons_license') return '🔑 chave armas';
       if (key === 'daily_double') return '🎁 daily 2x';
+      if (key === 'daily_bonus') return '🎁 Bônus Daily';
       if (key === 'flip_lucky') return '🔮 amuleto flip';
       if (key === 'bet_shield') return '🛡️ escudo aposta';
       if (key === 'police_immunity') return '🕶️ imunidade policial';

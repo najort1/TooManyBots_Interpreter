@@ -265,13 +265,19 @@ function sanitizeQuestions(rawQuestions) {
     if (!item || typeof item !== 'object') continue;
     const questionText = String(item.question || '').trim();
     const options = Array.isArray(item.options) ? item.options.map(o => String(o || '').trim()) : [];
-    const correctIndex = Number(item.correctIndex);
+    const rawIdx = item.correctIndex;
+    let correctIndex = NaN;
+    if (typeof rawIdx === 'number') {
+      correctIndex = rawIdx;
+    } else if (typeof rawIdx === 'string' && rawIdx.trim() !== '' && /^\d+$/.test(rawIdx.trim())) {
+      correctIndex = Number(rawIdx.trim());
+    }
     const category = String(item.category || 'Conhecimentos Gerais').trim();
     const explanation = String(item.explanation || '').trim();
 
     if (questionText.length < 6) continue;
     if (options.length !== 4 || options.some(o => o.length === 0)) continue;
-    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3) continue;
+    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex >= options.length) continue;
 
     valid.push({
       question: questionText,
@@ -622,6 +628,16 @@ export function createQuizRoyaleEngine(room, {
     const currentQ = questions[currentRoundIndex];
     const answersList = Array.from(currentAnswers.values());
 
+    // Aplica pontuação individual dos jogadores apenas na revelação (evita vazamento durante a fase de pergunta)
+    for (const ans of answersList) {
+      if (ans.pointsEarned > 0) {
+        const player = room.players.get(ans.userJid);
+        if (player) {
+          player.score = (Number(player.score) || 0) + ans.pointsEarned;
+        }
+      }
+    }
+
     const correctAnswers = answersList.filter(a => a.isCorrect);
     const wrongAnswers = answersList.filter(a => !a.isCorrect);
 
@@ -843,10 +859,9 @@ export function createQuizRoyaleEngine(room, {
     }
 
     const player = room.players.get(userJid);
-    player.score = (Number(player.score) || 0) + pointsEarned;
 
-    // A pontuação coletiva da panelinha é computada apenas no fim da pergunta (revelação)
-    // pela média dos membros elegíveis, evitando vazamento em tempo real da resposta correta.
+    // A pontuação individual e coletiva é aplicada apenas no fim da pergunta (revelação),
+    // evitando vazamento em tempo real de acerto/erro antes da fase de revelação.
     const factionId = playerSession?.faction?.id || player.faction?.id;
 
     const answerRecord = {
@@ -876,10 +891,11 @@ export function createQuizRoyaleEngine(room, {
 
     return {
       ok: true,
+      accepted: true,
+      received: true,
       answered: true,
-      pointsEarned,
-      isCorrect,
-      message: isCorrect ? 'Resposta correta registrada!' : 'Resposta incorreta registrada!',
+      round: currentRoundIndex + 1,
+      message: 'Resposta registrada! Aguarde a revelação da rodada.',
     };
   }
 

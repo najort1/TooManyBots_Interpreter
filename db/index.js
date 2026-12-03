@@ -1888,6 +1888,21 @@ function listDbSizeDaily(days = 7) {
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
+/**
+ * Diretório de dados efetivo deste processo, fixado no LOAD do módulo.
+ *
+ * `DATA_DIR` é uma constante de módulo (preparada antes de qualquer prepared
+ * statement), então quem chama `initDb()` precisa ter definido `TMB_DATA_DIR`
+ * antes do import. Expor o valor congelado permite que o runtime PROVE que o
+ * lock e o SQLite estão no mesmo diretório, em vez de descobrir a divergência
+ * depois (dois processos com locks em pastas diferentes escrevendo o mesmo banco).
+ *
+ * @returns {string} caminho absoluto
+ */
+export function getDbDataDir() {
+  return DATA_DIR;
+}
+
 export function getDatabaseInfo() {
   ensureEventBufferFlushedForRead();
   recordDbSizeSnapshot();

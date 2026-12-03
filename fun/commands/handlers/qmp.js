@@ -308,12 +308,18 @@ export async function handleQmpCommand({
       (sub.kind === 'custom' && sub.rest.length <= 2 && isCanonicalUserJid(voteTarget)));
 
   if (looksLikeVote && voteTarget) {
-    const vote = qmpService.castVote({
-      scopeKey,
-      voterJid: userJid,
-      targetJid: voteTarget,
-      funConfig,
-    });
+    let vote;
+    try {
+      vote = qmpService.castVote({
+        scopeKey,
+        voterJid: userJid,
+        targetJid: voteTarget,
+        funConfig,
+      });
+    } catch {
+      await reply('Não deu pra registrar o voto agora. Tenta de novo.');
+      return { handled: true, sub: 'vote', error: true };
+    }
 
     if (vote.ok) {
       await reply(

@@ -3,6 +3,7 @@
  */
 
 import { ACTION_TYPE, BET_TTL_MS } from '../constants.js';
+import { runInTransaction, txRollback } from '../db/transaction.js';
 
 function rollBool(random = Math.random) {
   return random() < 0.5;
@@ -271,89 +272,94 @@ export function createGameService({
   function acceptBet({ userJid, scopeKey, now = Date.now() }) {
     const u = String(userJid || '').trim();
     const s = String(scopeKey || '').trim();
-    const pending = actionRepository.getLatestIncoming({
-      scopeKey: s,
-      toJid: u,
-      actionType: ACTION_TYPE.BET_COINFLIP,
-      now,
-    });
-    if (!pending) return { ok: false, reason: 'no-bet' };
+    return runInTransaction([repository, actionRepository, effectsRepository], () => {
+      const pending = actionRepository.getLatestIncoming({
+        scopeKey: s,
+        toJid: u,
+        actionType: ACTION_TYPE.BET_COINFLIP,
+        now,
+      });
+      if (!pending) return { ok: false, reason: 'no-bet' };
 
-    const stake = Math.floor(Number(pending.payload?.amount) || 0);
-    if (stake <= 0) {
-      actionRepository.deleteAction(pending.id);
-      return { ok: false, reason: 'invalid-bet' };
-    }
+      const stake = Math.floor(Number(pending.payload?.amount) || 0);
+      if (stake <= 0) {
+        actionRepository.deleteAction(pending.id);
+        return { ok: false, reason: 'invalid-bet' };
+      }
 
-    const lock = repository.escrowBet({
-      scopeKey: s,
-      aJid: pending.fromJid,
-      bJid: u,
-      amount: stake,
-      now,
-    });
+      if (!actionRepository.deleteAction(pending.id)) {
+        return { ok: false, reason: 'no-bet' };
+      }
 
-    if (!lock.ok) {
-      // não deleta se falta saldo — deixa tentar de novo ou expirar
-      return {
-        ok: false,
-        reason: lock.reason,
-        aCoins: lock.aCoins,
-        bCoins: lock.bCoins,
-      };
-    }
+      const lock = repository.escrowBet({
+        scopeKey: s,
+        aJid: pending.fromJid,
+        bJid: u,
+        amount: stake,
+        now,
+      });
 
-    actionRepository.deleteAction(pending.id);
+      if (!lock.ok) {
+        // rollback deleteAction se falta saldo — deixa tentar de novo ou expirar
+        return txRollback({
+          ok: false,
+          reason: lock.reason,
+          aCoins: lock.aCoins,
+          bCoins: lock.bCoins,
+        });
+      }
 
-    // Desafiante escolheu um lado; oponente fica com o outro
-    const challengerPick = parseCoinSide(pending.payload?.choice) || 'cara';
-    const resultSide = rollBool(random) ? 'cara' : 'coroa';
-    const fromWins = resultSide === challengerPick;
-    const winnerJid = fromWins ? pending.fromJid : u;
-    const loserJid = fromWins ? u : pending.fromJid;
-    const side = resultSide;
-    const pot = lock.pot;
+      // Desafiante escolheu um lado; oponente fica com o outro
+      const challengerPick = parseCoinSide(pending.payload?.choice) || 'cara';
+      const resultSide = rollBool(random) ? 'cara' : 'coroa';
+      const fromWins = resultSide === challengerPick;
+      const winnerJid = fromWins ? pending.fromJid : u;
+      const loserJid = fromWins ? u : pending.fromJid;
+      const side = resultSide;
+      const pot = lock.pot;
 
-    repository.payoutBetWinner({
-      scopeKey: s,
-      winnerJid,
-      pot,
-      now,
-    });
+      repository.payoutBetWinner({
+        scopeKey: s,
+        winnerJid,
+        pot,
+        now,
+        idempotencyKey: `bet:${pending.id}:win`,
+      });
 
-    // escudo de aposta: perdedor recupera metade da stake
-    let shieldRefund = 0;
-    if (effectsRepository) {
-      const shield = effectsRepository.consumeCharge(loserJid, s, 'bet_shield', now);
-      if (shield) {
-        const ratio = Number(shield.payload?.refundRatio) || 0.5;
-        shieldRefund = Math.floor(stake * ratio);
-        if (shieldRefund > 0) {
-          repository.addCoins({
-            userJid: loserJid,
-            scopeKey: s,
-            amount: shieldRefund,
-            now,
-            reason: 'bet-shield',
-          });
+      // escudo de aposta: perdedor recupera metade da stake
+      let shieldRefund = 0;
+      if (effectsRepository) {
+        const shield = effectsRepository.consumeCharge(loserJid, s, 'bet_shield', now);
+        if (shield) {
+          const ratio = Number(shield.payload?.refundRatio) || 0.5;
+          shieldRefund = Math.floor(stake * ratio);
+          if (shieldRefund > 0) {
+            repository.addCoins({
+              userJid: loserJid,
+              scopeKey: s,
+              amount: shieldRefund,
+              now,
+              reason: 'bet-shield',
+            });
+          }
         }
       }
-    }
 
-    return {
-      ok: true,
-      reason: 'ok',
-      fromJid: pending.fromJid,
-      toJid: u,
-      winnerJid,
-      loserJid,
-      side,
-      stake,
-      pot,
-      shieldRefund,
-      winnerCoins: repository.getUserStats(winnerJid, s)?.coins || 0,
-      loserCoins: repository.getUserStats(loserJid, s)?.coins || 0,
-    };
+      return {
+        ok: true,
+        reason: 'ok',
+        fromJid: pending.fromJid,
+        toJid: u,
+        winnerJid,
+        loserJid,
+        side,
+        stake,
+        pot,
+        shieldRefund,
+        winnerCoins: repository.getUserStats(winnerJid, s)?.coins || 0,
+        loserCoins: repository.getUserStats(loserJid, s)?.coins || 0,
+      };
+    });
   }
 
   function declineBet({ userJid, scopeKey, now = Date.now() }) {

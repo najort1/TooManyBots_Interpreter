@@ -146,7 +146,7 @@ function runFfmpeg(args, { timeoutMs = 60_000, ffmpegPath = '' } = {}) {
 /**
  * Converte animado via ffmpeg. Requer um binário resolvido.
  */
-async function convertAnimatedWithFfmpeg(inputBuffer, { mimeType = '', ffmpegPath = '' } = {}) {
+async function convertAnimatedWithFfmpeg(inputBuffer, { mimeType = '', ffmpegPath = '', runFfmpegImpl = runFfmpeg } = {}) {
   const tmpDir = path.join(os.tmpdir(), 'fun-stickers');
   fs.mkdirSync(tmpDir, { recursive: true });
   const id = randomUUID();
@@ -169,7 +169,7 @@ async function convertAnimatedWithFfmpeg(inputBuffer, { mimeType = '', ffmpegPat
       'format=yuva420p',
     ].join(',');
 
-    await runFfmpeg(
+    await runFfmpegImpl(
       [
         '-y',
         '-i',
@@ -199,7 +199,7 @@ async function convertAnimatedWithFfmpeg(inputBuffer, { mimeType = '', ffmpegPat
     // WhatsApp costuma recusar stickers animados muito grandes
     if (out.length > MAX_STICKER_BYTES) {
       // segunda passada mais agressiva
-      await runFfmpeg(
+      await runFfmpegImpl(
         [
           '-y',
           '-i',
@@ -228,6 +228,9 @@ async function convertAnimatedWithFfmpeg(inputBuffer, { mimeType = '', ffmpegPat
       );
       const out2 = fs.readFileSync(outPath);
       if (!out2?.length) throw new Error('convert-failed');
+      if (out2.length > MAX_STICKER_BYTES) {
+        throw new Error('sticker-too-large');
+      }
       return out2;
     }
     return out;
@@ -294,6 +297,9 @@ async function convertAnimatedWithSharp(inputBuffer) {
     out = await render(Math.min(pages, Math.max(1, Math.round(pages * 0.4))), 30);
     if (!out?.length) throw new Error('convert-failed');
   }
+  if (out.length > MAX_STICKER_BYTES) {
+    throw new Error('sticker-too-large');
+  }
 
   return out;
 }
@@ -306,7 +312,7 @@ async function convertAnimatedWithSharp(inputBuffer) {
  */
 export async function videoBufferToAnimatedSticker(
   inputBuffer,
-  { mimeType = '', ffmpegPath = '' } = {}
+  { mimeType = '', ffmpegPath = '', runFfmpegImpl = runFfmpeg } = {}
 ) {
   if (!Buffer.isBuffer(inputBuffer) || inputBuffer.length === 0) {
     throw new Error('empty-buffer');
@@ -317,8 +323,11 @@ export async function videoBufferToAnimatedSticker(
 
   let ffmpegError = null;
   try {
-    return await convertAnimatedWithFfmpeg(inputBuffer, { mimeType, ffmpegPath });
+    return await convertAnimatedWithFfmpeg(inputBuffer, { mimeType, ffmpegPath, runFfmpegImpl });
   } catch (err) {
+    if (String(err?.message || '').includes('sticker-too-large')) {
+      throw err;
+    }
     ffmpegError = err;
   }
 
@@ -347,6 +356,7 @@ export async function convertToSticker(buffer, meta = {}) {
       buffer: await videoBufferToAnimatedSticker(buffer, {
         mimeType: meta.mimeType,
         ffmpegPath: meta.ffmpegPath,
+        runFfmpegImpl: meta.runFfmpegImpl,
       }),
       animated: true,
     };

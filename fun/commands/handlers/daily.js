@@ -1,5 +1,6 @@
 import { formatDailyResult } from '../../formatters/rankCard.js';
 import { announceAchievements, checkAndAnnounce } from '../helpers/announceAchievements.js';
+import { runInTransaction } from '../../db/transaction.js';
 
 export async function handleDailyCommand({
   userJid,
@@ -22,6 +23,8 @@ export async function handleDailyCommand({
   let rewardCoins = effectiveRates?.dailyCoins ?? funConfig.dailyCoins;
   let rewardXp = effectiveRates?.dailyXp ?? funConfig.dailyXp;
   let doubled = false;
+  let dailyBonusApplied = false;
+  let dailyBonusMult = 0;
   let yachtBonus = false;
   let panelinha = false;
   let marriageBonus = false;
@@ -40,9 +43,14 @@ export async function handleDailyCommand({
   if (effectsRepository) {
     const boost = effectsRepository.getEffect(userJid, scopeKey, 'daily_double', now);
     if (boost && boost.charges > 0) {
-      rewardCoins = Math.floor(Number(rewardCoins) || 0) * 2;
+      rewardCoins = Math.floor((Number(rewardCoins) || 0) * 2);
       doubled = true;
-      effectsRepository.consumeCharge(userJid, scopeKey, 'daily_double', now);
+    }
+    const dailyBonusEffect = effectsRepository.getEffect(userJid, scopeKey, 'daily_bonus', now);
+    if (dailyBonusEffect) {
+      dailyBonusMult = Math.max(1.1, Number(dailyBonusEffect.payload?.multiplier) || 1.25);
+      rewardCoins = Math.floor((Number(rewardCoins) || 0) * dailyBonusMult);
+      dailyBonusApplied = true;
     }
     const yacht = effectsRepository.getEffect(userJid, scopeKey, 'golden_yacht', now);
     if (yacht) {
@@ -69,17 +77,33 @@ export async function handleDailyCommand({
     }
   }
 
-  const result = dailyService.claimDaily({
-    userJid,
-    scopeKey,
-    now,
-    rewardXp,
-    rewardCoins,
+  const result = runInTransaction([repository, effectsRepository], () => {
+    const claimResult = dailyService.claimDaily({
+      userJid,
+      scopeKey,
+      now,
+      rewardXp,
+      rewardCoins,
+    });
+
+    if (claimResult?.claimed === true) {
+      if (doubled && effectsRepository?.consumeCharge) {
+        effectsRepository.consumeCharge(userJid, scopeKey, 'daily_double', now);
+      }
+      if (dailyBonusApplied && effectsRepository?.clearEffect) {
+        effectsRepository.clearEffect(userJid, scopeKey, 'daily_bonus');
+      }
+    }
+
+    return claimResult;
   });
 
   let text = formatDailyResult(result);
   if (result.claimed && doubled) {
     text += '\n⚡ *Daily turbinado* da loja aplicado!';
+  }
+  if (result.claimed && dailyBonusApplied) {
+    text += `\n🎯 *Bônus do Desafio Diário:* x${dailyBonusMult.toFixed(2)} de coins no daily!`;
   }
   if (result.claimed && yachtBonus) {
     text += '\n🛥️ *Iate Dourado:* +10% de bônus de magnata no daily!';

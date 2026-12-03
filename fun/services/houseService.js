@@ -1,4 +1,5 @@
 import { getFootprintCells, getHouseDefinition, getHouseItem, getHouseStyleSlot, isHousePositionValid, isHouseStyle, listHouseItems } from '../shop/houses.js';
+import { runInTransaction, txRollback } from '../db/transaction.js';
 
 function dayKey(now) { return new Date(Number(now) || Date.now()).toISOString().slice(0, 10); }
 function dayStart(now) { const date = new Date(Number(now) || Date.now()); return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()); }
@@ -71,19 +72,25 @@ export function createHouseService({ repository, houseRepository } = {}) {
     if (!item) return { ok: false, reason: 'unknown-item' };
     if (isHouseStyle(item)) return { ok: false, reason: 'style-use-apply' };
     const normRot = normalizeRotation(rotation);
-    const current = provision({ scopeKey, userJid, now });
-    const placedItems = current.items.filter((entry) => entry.placed);
-    const furnitureCount = placedItems.filter((entry) => !isHouseStyle(getHouseItem(entry.itemId))).length;
-    if (furnitureCount >= maxItems(funConfig)) return { ok: false, reason: 'item-cap', max: maxItems(funConfig) };
 
-    const overlapCheck = checkFootprintOverlap(placedItems, item, x, y, normRot);
-    if (!overlapCheck.valid) return { ok: false, reason: overlapCheck.reason };
+    return runInTransaction([repository, houseRepository], () => {
+      const current = provision({ scopeKey, userJid, now });
+      const placedItems = current.items.filter((entry) => entry.placed);
+      const furnitureCount = placedItems.filter((entry) => !isHouseStyle(getHouseItem(entry.itemId))).length;
+      if (furnitureCount >= maxItems(funConfig)) return { ok: false, reason: 'item-cap', max: maxItems(funConfig) };
 
-    const stats = repository.getUserStats(userJid, scopeKey) || repository.ensureUserRow(userJid, scopeKey, now);
-    if ((Number(stats.coins) || 0) < item.cost) return { ok: false, reason: 'no-coins', need: item.cost, coins: Number(stats.coins) || 0 };
-    if (item.cost > 0) repository.addCoins({ userJid, scopeKey, amount: -item.cost, now, reason: 'house-buy:' + item.id });
-    const placed = houseRepository.insertItem({ scopeKey, ownerJid: userJid, itemId: item.id, x, y, rotation: normRot, now });
-    return { ok: true, item: placed, definition: item, coins: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+      const overlapCheck = checkFootprintOverlap(placedItems, item, x, y, normRot);
+      if (!overlapCheck.valid) return { ok: false, reason: overlapCheck.reason };
+
+      const stats = repository.getUserStats(userJid, scopeKey) || repository.ensureUserRow(userJid, scopeKey, now);
+      if ((Number(stats.coins) || 0) < item.cost) return { ok: false, reason: 'no-coins', need: item.cost, coins: Number(stats.coins) || 0 };
+      if (item.cost > 0) {
+        const debited = repository.addCoins({ userJid, scopeKey, amount: -item.cost, now, reason: 'house-buy:' + item.id });
+        if (!debited.ok) return txRollback({ ok: false, reason: 'spend-failed' });
+      }
+      const placed = houseRepository.insertItem({ scopeKey, ownerJid: userJid, itemId: item.id, x, y, rotation: normRot, now });
+      return { ok: true, item: placed, definition: item, coins: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+    });
   }
   function move({ scopeKey, userJid, itemInstanceId, x, y, rotation, rotated, now = Date.now() }) {
     const item = houseRepository.getItem(itemInstanceId);
@@ -103,22 +110,25 @@ export function createHouseService({ repository, houseRepository } = {}) {
     const definition = getHouseItem(itemId);
     const slot = getHouseStyleSlot(definition);
     if (!definition || !slot) return { ok: false, reason: 'unknown-style' };
-    const current = provision({ scopeKey, userJid, now });
-    const owned = definition.cost <= 0 || current.items.some((item) => item.itemId === definition.id);
-    if (!owned) {
-      const stats = repository.getUserStats(userJid, scopeKey) || repository.ensureUserRow(userJid, scopeKey, now);
-      const coins = Number(stats.coins) || 0;
-      if (coins < definition.cost) return { ok: false, reason: 'no-coins', need: definition.cost, coins };
-      repository.addCoins({ userJid, scopeKey, amount: -definition.cost, now, reason: 'house-style-buy:' + definition.id });
-      try {
-        houseRepository.insertItem({ scopeKey, ownerJid: userJid, itemId: definition.id, placed: false, now });
-      } catch {
-        repository.addCoins({ userJid, scopeKey, amount: definition.cost, now, reason: 'house-style-refund:' + definition.id });
-        return { ok: false, reason: 'storage-error' };
+
+    return runInTransaction([repository, houseRepository], () => {
+      const current = provision({ scopeKey, userJid, now });
+      const owned = definition.cost <= 0 || current.items.some((item) => item.itemId === definition.id);
+      if (!owned) {
+        const stats = repository.getUserStats(userJid, scopeKey) || repository.ensureUserRow(userJid, scopeKey, now);
+        const coins = Number(stats.coins) || 0;
+        if (coins < definition.cost) return { ok: false, reason: 'no-coins', need: definition.cost, coins };
+        const debited = repository.addCoins({ userJid, scopeKey, amount: -definition.cost, now, reason: 'house-style-buy:' + definition.id });
+        if (!debited.ok) return txRollback({ ok: false, reason: 'spend-failed' });
+        try {
+          houseRepository.insertItem({ scopeKey, ownerJid: userJid, itemId: definition.id, placed: false, now });
+        } catch {
+          return txRollback({ ok: false, reason: 'storage-error' });
+        }
       }
-    }
-    const house = houseRepository.updateHouse(scopeKey, userJid, { [slot]: definition.id }, now);
-    return { ok: true, house, definition, purchased: !owned, coins: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+      const house = houseRepository.updateHouse(scopeKey, userJid, { [slot]: definition.id }, now);
+      return { ok: true, house, definition, purchased: !owned, coins: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+    });
   }
   function remove({ scopeKey, userJid, itemInstanceId, now = Date.now() }) {
     const item = houseRepository.getItem(itemInstanceId);
@@ -126,15 +136,19 @@ export function createHouseService({ repository, houseRepository } = {}) {
     return { ok: true, item: houseRepository.updateItem(item.id, { placed: false }, now) };
   }
   function sell({ scopeKey, userJid, itemInstanceId, now = Date.now() }) {
-    const item = houseRepository.getItem(itemInstanceId);
-    if (!item || item.scopeKey !== String(scopeKey) || item.ownerJid !== String(userJid)) return { ok: false, reason: 'not-owned' };
-    const definition = getHouseItem(item.itemId);
-    if (!definition || definition.cost <= 0) return { ok: false, reason: 'not-sellable' };
-    if (isHouseStyle(definition)) return { ok: false, reason: 'style-not-sellable' };
-    const coins = Math.max(1, Math.floor(definition.cost * 0.5));
-    houseRepository.deleteItem(item.id);
-    repository.addCoins({ userJid, scopeKey, amount: coins, now, reason: 'house-sell:' + definition.id });
-    return { ok: true, coins, item: { ...item, definition }, balance: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+    return runInTransaction([repository, houseRepository], () => {
+      const item = houseRepository.getItem(itemInstanceId);
+      if (!item || item.scopeKey !== String(scopeKey) || item.ownerJid !== String(userJid)) return { ok: false, reason: 'not-owned' };
+      const definition = getHouseItem(item.itemId);
+      if (!definition || definition.cost <= 0) return { ok: false, reason: 'not-sellable' };
+      if (isHouseStyle(definition)) return { ok: false, reason: 'style-not-sellable' };
+      const coins = Math.max(1, Math.floor(definition.cost * 0.5));
+      const deleted = houseRepository.deleteItem(item.id);
+      if (!deleted) return txRollback({ ok: false, reason: 'not-owned' });
+      const credited = repository.addCoins({ userJid, scopeKey, amount: coins, now, reason: 'house-sell:' + definition.id });
+      if (!credited.ok) return txRollback({ ok: false, reason: 'credit-failed' });
+      return { ok: true, coins, item: { ...item, definition }, balance: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+    });
   }
   function clean({ scopeKey, userJid, funConfig = {}, now = Date.now() }) {
     if (!enabled(funConfig)) return { ok: false, reason: 'disabled' };
@@ -146,23 +160,29 @@ export function createHouseService({ repository, houseRepository } = {}) {
   }
   function collect({ scopeKey, userJid, funConfig = {}, now = Date.now() }) {
     if (!enabled(funConfig)) return { ok: false, reason: 'disabled' };
-    const house = provision({ scopeKey, userJid, now }).house;
-    const today = dayKey(now);
-    if (house.lastCollectDay === today) return { ok: false, reason: 'cooldown', nextAt: dayStart(now) + 24 * 60 * 60_000 };
-    const coins = dailyReward(house);
-    repository.addCoins({ userJid, scopeKey, amount: coins, now, reason: 'house-collect' });
-    const next = houseRepository.updateHouse(scopeKey, userJid, { cleanliness: Math.max(0, house.cleanliness - 8), lastCollectDay: today }, now);
-    return { ok: true, coins, reason: 'house-collect', house: next, balance: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+    return runInTransaction([repository, houseRepository], () => {
+      const house = provision({ scopeKey, userJid, now }).house;
+      const today = dayKey(now);
+      if (house.lastCollectDay === today) return { ok: false, reason: 'cooldown', nextAt: dayStart(now) + 24 * 60 * 60_000 };
+      const coins = dailyReward(house);
+      const credited = repository.addCoins({ userJid, scopeKey, amount: coins, now, reason: 'house-collect' });
+      if (!credited.ok) return txRollback({ ok: false, reason: 'credit-failed' });
+      const next = houseRepository.updateHouse(scopeKey, userJid, { cleanliness: Math.max(0, house.cleanliness - 8), lastCollectDay: today }, now);
+      return { ok: true, coins, reason: 'house-collect', house: next, balance: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+    });
   }
   function upgradeSecurity({ scopeKey, userJid, funConfig = {}, now = Date.now() }) {
-    const house = provision({ scopeKey, userJid, now }).house;
-    const max = Math.max(0, Number(funConfig.houseSecurityMaxLevel) || 3);
-    if (house.securityLevel >= max) return { ok: false, reason: 'security-max' };
-    const cost = 200 * (house.securityLevel + 1);
-    const stats = repository.getUserStats(userJid, scopeKey) || repository.ensureUserRow(userJid, scopeKey, now);
-    if ((Number(stats.coins) || 0) < cost) return { ok: false, reason: 'no-coins', need: cost, coins: Number(stats.coins) || 0 };
-    repository.addCoins({ userJid, scopeKey, amount: -cost, now, reason: 'house-security-upgrade' });
-    return { ok: true, cost, house: houseRepository.updateHouse(scopeKey, userJid, { securityLevel: house.securityLevel + 1 }, now), coins: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+    return runInTransaction([repository, houseRepository], () => {
+      const house = provision({ scopeKey, userJid, now }).house;
+      const max = Math.max(0, Number(funConfig.houseSecurityMaxLevel) || 3);
+      if (house.securityLevel >= max) return { ok: false, reason: 'security-max' };
+      const cost = 200 * (house.securityLevel + 1);
+      const stats = repository.getUserStats(userJid, scopeKey) || repository.ensureUserRow(userJid, scopeKey, now);
+      if ((Number(stats.coins) || 0) < cost) return { ok: false, reason: 'no-coins', need: cost, coins: Number(stats.coins) || 0 };
+      const debited = repository.addCoins({ userJid, scopeKey, amount: -cost, now, reason: 'house-security-upgrade' });
+      if (!debited.ok) return txRollback({ ok: false, reason: 'spend-failed' });
+      return { ok: true, cost, house: houseRepository.updateHouse(scopeKey, userJid, { securityLevel: house.securityLevel + 1 }, now), coins: repository.getUserStats(userJid, scopeKey)?.coins || 0 };
+    });
   }
   function toggleState({ scopeKey, userJid, itemInstanceId, now = Date.now() }) {
     const item = houseRepository.getItem(itemInstanceId);

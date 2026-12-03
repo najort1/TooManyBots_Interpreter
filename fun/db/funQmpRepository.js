@@ -220,8 +220,18 @@ export function createFunQmpRepository({ getDatabase = getDb } = {}) {
         wk,
         Number(now) || Date.now()
       );
-    } catch {
-      return { ok: false, reason: 'already-voted' };
+    } catch (err) {
+      const code = String(err?.code || '');
+      const msg = String(err?.message || '');
+      const isDuplicateVoteConstraint =
+        code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+        code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ||
+        (code === 'SQLITE_CONSTRAINT' && /UNIQUE constraint failed/i.test(msg)) ||
+        /UNIQUE constraint failed.*fun_qmp_votes/i.test(msg);
+      if (isDuplicateVoteConstraint) {
+        return { ok: false, reason: 'already-voted' };
+      }
+      throw err;
     }
 
     return {

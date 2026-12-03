@@ -4,12 +4,18 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const CONFIG_PATHS = [
-  path.resolve(__dirname, '..', 'config.user.json'),
-  path.resolve(__dirname, '..', '..', 'config.user.json'),
-  path.resolve(process.cwd(), 'fun', 'config.user.json'),
-  path.resolve(process.cwd(), 'config.user.json'),
-];
+function getConfigPaths() {
+  const override = String(process.env.FUN_USER_CONFIG_PATH || '').trim();
+  if (override) {
+    return [path.resolve(override)];
+  }
+  return [
+    path.resolve(__dirname, '..', 'config.user.json'),
+    path.resolve(__dirname, '..', '..', 'config.user.json'),
+    path.resolve(process.cwd(), 'fun', 'config.user.json'),
+    path.resolve(process.cwd(), 'config.user.json'),
+  ];
+}
 
 const configCache = new Map();
 
@@ -73,7 +79,7 @@ export function isLlmDebugActive(options = {}) {
     return true;
   }
 
-  for (const p of CONFIG_PATHS) {
+  for (const p of getConfigPaths()) {
     if (isFileDebugEnabled(p)) {
       return true;
     }

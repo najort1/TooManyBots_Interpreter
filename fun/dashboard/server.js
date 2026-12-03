@@ -3,6 +3,7 @@
  * UI: Next.js em `fun_dashboard/` (não embute HTML monolítico).
  */
 
+import crypto from 'node:crypto';
 import http from 'http';
 import { URL } from 'url';
 import { getDefaultOutboundGuard } from '../../engine/outboundGuard.js';
@@ -13,8 +14,8 @@ import { listProviders, detectProviderFromUrl } from '../llm/providers.js';
 import { createHouseRealtimeHub } from '../services/houseRealtimeService.js';
 import { getPublicBaseUrl } from '../utils/publicUrl.js';
 import { syncGroupSubjects } from '../utils/groupNameSync.js';
-import { createGameRoutes, DEFAULT_GAME_TEST_KEY } from '../games/routes.js';
-import { GAME_TYPES } from '../games/gameManager.js';
+import { createGameRoutes } from '../games/routes.js';
+import { GAME_TYPES, GAME_PRIZE_LIMITS } from '../games/gameManager.js';
 import {
   COMMAND_CATEGORIES,
   COMMAND_CATALOG,
@@ -31,12 +32,55 @@ import {
   computeAvgAbsDelta,
 } from '../economy/regulator.js';
 
+const PROXY_HEADERS = Object.freeze([
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'forwarded',
+  'via',
+  'cf-connecting-ip',
+  'cf-ray',
+]);
+
+function isLoopbackHost(host) {
+  const normalized = String(host || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '::ffff:127.0.0.1'
+  );
+}
+
+function isLoopbackAddress(req) {
+  const addr = String(req.socket?.remoteAddress || '').trim();
+  return (
+    addr === '' ||
+    addr === '127.0.0.1' ||
+    addr === '::1' ||
+    addr === '::ffff:127.0.0.1'
+  );
+}
+
+function safeEqualSecret(a, b) {
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  if (!sa || !sb) return false;
+  const ba = Buffer.from(sa, 'utf8');
+  const bb = Buffer.from(sb, 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Length', Buffer.byteLength(payload));
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-House-Token, X-Car-Token, X-Idempotency-Key');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Api-Key, X-House-Token, X-Car-Token, X-Idempotency-Key');
   res.writeHead(status);
   res.end(payload);
 }
@@ -276,17 +320,69 @@ export function startFunDashboardServer(deps = {}) {
 
   const effectiveLlmRepo = llmRepository || createFunLlmRepository();
 
+  const dashboardApiKey =
+    deps.apiKey !== undefined && deps.apiKey !== null
+      ? String(deps.apiKey).trim()
+      : String(process.env.FUN_DASHBOARD_API_KEY || '').trim();
+
+  function getGroupWhitelistJids() {
+    const cfg = getConfig();
+    return Array.isArray(cfg?.groupWhitelistJids)
+      ? cfg.groupWhitelistJids.map((s) => String(s || '').trim()).filter(Boolean)
+      : [];
+  }
+
+  function hasAdminAccess(req) {
+    if (!dashboardApiKey) return false;
+    const headerKey = String(req.headers['x-api-key'] || '').trim();
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const bearerKey = bearerMatch ? bearerMatch[1].trim() : '';
+    const encodedCookieKey = String(req.headers.cookie || '').match(/(?:^|;\s*)fun_dash_key=([^;]+)/)?.[1] || '';
+    let cookieKey = '';
+    try {
+      cookieKey = decodeURIComponent(encodedCookieKey).trim();
+    } catch {
+      cookieKey = '';
+    }
+    return (
+      safeEqualSecret(headerKey, dashboardApiKey) ||
+      safeEqualSecret(bearerKey, dashboardApiKey) ||
+      safeEqualSecret(cookieKey, dashboardApiKey)
+    );
+  }
+
+  function requireAdmin(req, res) {
+    if (hasAdminAccess(req)) return true;
+    sendJson(res, 401, {
+      error: 'unauthorized',
+      reason: dashboardApiKey ? 'invalid-api-key' : 'api-key-not-configured',
+    });
+    return false;
+  }
+
   const resolvedGameRoutes = funModule._services?.gameRoutes || (
     gameManager && gameAuthService
       ? createGameRoutes({
           gameManager,
           authService: gameAuthService,
+          getProductionScopes: () => getGroupWhitelistJids(),
           authorizeCreateRoom: (req) => {
-            const remoteAddress = String(req.socket?.remoteAddress || '');
-            const isLocalRequest = remoteAddress === '127.0.0.1' || remoteAddress === '::1' || remoteAddress === '::ffff:127.0.0.1';
-            const expectedKey = String(process.env.FUN_GAME_TEST_KEY || DEFAULT_GAME_TEST_KEY).trim();
-            const providedKey = String(req.headers['x-game-test-key'] || '').trim();
-            return isLocalRequest && Boolean(expectedKey) && providedKey === expectedKey;
+            const remoteAddress = String(req.socket?.remoteAddress || '').trim();
+            const isDirectLoopback =
+              remoteAddress === '127.0.0.1' ||
+              remoteAddress === '::1' ||
+              remoteAddress === '::ffff:127.0.0.1';
+            if (!isDirectLoopback) return false;
+            const hasProxyHeaders = PROXY_HEADERS.some(
+              (h) => req.headers?.[h] !== undefined
+            );
+            if (hasProxyHeaders) return false;
+            const expectedTestKey = String(process.env.FUN_GAME_TEST_KEY || '').trim();
+            const providedTestKey = String(req.headers?.['x-game-test-key'] || '').trim();
+            const hasValidTestKey =
+              Boolean(expectedTestKey) && safeEqualSecret(providedTestKey, expectedTestKey);
+            return hasValidTestKey || hasAdminAccess(req);
           },
         })
       : null
@@ -376,13 +472,12 @@ export function startFunDashboardServer(deps = {}) {
 
 
   const config = getConfig();
-  const host = String(config.dashboardHost || '127.0.0.1');
+  const host = String(deps.host ?? config.dashboardHost ?? '127.0.0.1').trim() || '127.0.0.1';
   const configuredPort = deps.port ?? config.dashboardPort;
   const port = Number.isInteger(Number(configuredPort)) && Number(configuredPort) >= 0
     ? Number(configuredPort)
     : 8790;
   const uiPort = Number(process.env.FUN_DASHBOARD_UI_PORT || 3001);
-  const dashboardApiKey = String(process.env.FUN_DASHBOARD_API_KEY || '').trim();
   const configuredOrigins = Array.isArray(config.dashboardAllowedOrigins)
     ? config.dashboardAllowedOrigins
     : String(process.env.FUN_DASHBOARD_ALLOWED_ORIGINS || '').split(',');
@@ -429,25 +524,6 @@ export function startFunDashboardServer(deps = {}) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     return true;
-  }
-
-  function hasAdminAccess(req) {
-    if (!dashboardApiKey) return true;
-    const headerKey = String(req.headers['x-api-key'] || '').trim();
-    const encodedCookieKey = String(req.headers.cookie || '').match(/(?:^|;\s*)fun_dash_key=([^;]+)/)?.[1] || '';
-    let cookieKey = '';
-    try {
-      cookieKey = decodeURIComponent(encodedCookieKey);
-    } catch {
-      cookieKey = '';
-    }
-    return headerKey === dashboardApiKey || cookieKey === dashboardApiKey;
-  }
-
-  function requireAdmin(req, res) {
-    if (hasAdminAccess(req)) return true;
-    sendJson(res, 401, { error: 'unauthorized' });
-    return false;
   }
 
   function maskUserJid(jid) {
@@ -499,6 +575,36 @@ export function startFunDashboardServer(deps = {}) {
     return maskUserJid(raw);
   }
 
+  /** Remove JIDs pessoais de textos livres (mensagens de log). */
+  function redactPersonalJidsInText(text) {
+    return String(text || '')
+      .replace(/\d{8,}@s\.whatsapp\.net/gi, (m) => maskUserJid(m))
+      .replace(/\d{8,}@lid/gi, (m) => maskUserJid(m))
+      .replace(/\d{8,}@c\.us/gi, (m) => maskUserJid(m));
+  }
+
+  /**
+   * SEC-AR-12: defesa em profundidade para QUALQUER resposta de log. As rotas
+   * `/api/fun/logs` já exigem admin, mas se um dia uma rota nova devolver logs
+   * para não-admin, o payload sai mascarado por padrão.
+   */
+  function publicLogEntry(entry) {
+    if (!entry || typeof entry !== 'object') return entry;
+    const out = { ...entry };
+    if (out.scope) out.scope = publicGroupJid(out.scope);
+    if (typeof out.message === 'string') out.message = redactPersonalJidsInText(out.message);
+    if (out.details && typeof out.details === 'object') {
+      const redacted = {};
+      for (const [key, value] of Object.entries(out.details)) {
+        redacted[key] =
+          typeof value === 'string' ? redactPersonalJidsInText(value) : value;
+      }
+      out.details = redacted;
+    }
+    out.redacted = true;
+    return out;
+  }
+
   function selfHealConfig(cfg = getConfig()) {
     return {
       enabled: Boolean(cfg.selfHealEnabled),
@@ -516,7 +622,7 @@ export function startFunDashboardServer(deps = {}) {
       if (!allowRequestOrigin(req, res)) return;
       if (req.method === 'OPTIONS') {
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-House-Token');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Api-Key, X-House-Token, X-Car-Token, X-Idempotency-Key');
         res.writeHead(204);
         res.end();
         return;
@@ -552,7 +658,8 @@ export function startFunDashboardServer(deps = {}) {
           return;
         }
 
-        if (!isScopeAllowed(scope)) {
+        const whitelist = getGroupWhitelistJids();
+        if (!whitelist.length || !whitelist.includes(scope)) {
           sendJson(res, 403, { ok: false, error: 'scope-not-allowed', message: 'Grupo não permitido pela whitelist.' });
           return;
         }
@@ -569,7 +676,34 @@ export function startFunDashboardServer(deps = {}) {
           return;
         }
 
-        const prize = Number.isFinite(Number(body.prize)) ? Math.max(100, Math.floor(Number(body.prize))) : 1000;
+        const activeCfg = getConfig() || {};
+        const configuredMax = Number(activeCfg.gameMaxPrize);
+        const maxPrize = Math.min(
+          GAME_PRIZE_LIMITS.HARD_MAX,
+          Math.max(
+            GAME_PRIZE_LIMITS.MIN,
+            Number.isFinite(configuredMax) && configuredMax > 0 ? Math.floor(configuredMax) : GAME_PRIZE_LIMITS.MAX
+          )
+        );
+        let prize = Math.min(maxPrize, GAME_PRIZE_LIMITS.DEFAULT);
+        if (body.prize !== undefined && body.prize !== null && body.prize !== '') {
+          const numericPrize = Number(body.prize);
+          const flooredPrize = Number.isFinite(numericPrize) ? Math.floor(numericPrize) : NaN;
+          if (
+            !Number.isFinite(flooredPrize) ||
+            flooredPrize < GAME_PRIZE_LIMITS.MIN ||
+            flooredPrize > maxPrize
+          ) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'prize-out-of-range',
+              min: GAME_PRIZE_LIMITS.MIN,
+              max: maxPrize,
+            });
+            return;
+          }
+          prize = flooredPrize;
+        }
         const startInMinutes = Number.isInteger(Number(body.startInMinutes))
           ? Math.max(1, Math.min(15, Number(body.startInMinutes)))
           : 3;
@@ -818,17 +952,72 @@ export function startFunDashboardServer(deps = {}) {
           if (!actor) { sendJson(res, 401, { error: 'house-token-required' }); return; }
           if (actor.scopeKey !== target.scopeKey) { sendJson(res, 403, { error: 'fora-do-bairro' }); return; }
           const body = await readBody(req);
-          const scene = body.scene === 'street' ? 'street' : 'house';
-          const sceneId = scene === 'street' ? target.scopeKey : (body.sceneId || targetToken);
+
+          const rawScene = body?.scene === undefined ? 'house' : body.scene;
+          if (typeof rawScene !== 'string' || (rawScene.trim() !== 'house' && rawScene.trim() !== 'street')) {
+            sendJson(res, 400, { ok: false, error: 'invalid-scene' });
+            return;
+          }
+          const scene = rawScene.trim();
+
+          let sceneId;
+          if (scene === 'street') {
+            if (body?.sceneId !== undefined && body?.sceneId !== null && body?.sceneId !== '') {
+              if (typeof body.sceneId !== 'string') {
+                sendJson(res, 400, { ok: false, error: 'invalid-scene' });
+                return;
+              }
+              const reqSceneId = body.sceneId.trim();
+              if (reqSceneId !== 'street' && reqSceneId !== 'main' && reqSceneId !== target.scopeKey) {
+                sendJson(res, 400, { ok: false, error: 'invalid-scene' });
+                return;
+              }
+            }
+            sceneId = target.scopeKey;
+          } else if (body?.sceneId !== undefined && body?.sceneId !== null && body?.sceneId !== '') {
+            if (typeof body.sceneId !== 'string') {
+              sendJson(res, 400, { ok: false, error: 'invalid-scene' });
+              return;
+            }
+            const reqSceneId = body.sceneId.trim();
+            if (!reqSceneId || reqSceneId.length > 128 || /[\x00-\x1f\x7f]/.test(reqSceneId)) {
+              sendJson(res, 400, { ok: false, error: 'invalid-scene' });
+              return;
+            }
+            const isOwnHouse = reqSceneId === targetToken || reqSceneId === 'home';
+            const isKnownNeighbor = Boolean(
+              houseRepository?.getHouseByPublicId?.(target.scopeKey, reqSceneId) ||
+              (Array.isArray(houseRepository?.listHouses?.(target.scopeKey)) &&
+                houseRepository.listHouses(target.scopeKey).some((h) => h?.publicId === reqSceneId))
+            );
+            if (!isOwnHouse && !isKnownNeighbor) {
+              sendJson(res, 400, { ok: false, error: 'invalid-scene' });
+              return;
+            }
+            sceneId = reqSceneId;
+          } else {
+            sceneId = targetToken;
+          }
+
           const actorAvatar = publicAvatar(avatarService?.get?.({ scopeKey: actor.scopeKey, userJid: actor.userJid }));
-          const { session } = realtimeHub.open({
-            actor,
-            scopeKey: actor.scopeKey,
-            scene,
-            sceneId,
-            nickname: getContactDisplayName(actor.userJid) || 'VIZINHO',
-            avatar: actorAvatar,
-          });
+          let opened;
+          try {
+            opened = realtimeHub.open({
+              actor,
+              scopeKey: actor.scopeKey,
+              scene,
+              sceneId,
+              nickname: getContactDisplayName(actor.userJid) || 'VIZINHO',
+              avatar: actorAvatar,
+            });
+          } catch (err) {
+            if (err?.code === 'invalid-scene' || err?.status === 400) {
+              sendJson(res, 400, { ok: false, error: 'invalid-scene' });
+              return;
+            }
+            throw err;
+          }
+          const { session } = opened;
           const streamTicket = realtimeHub.issueStreamTicket(session);
           sendJson(res, 201, { sessionId: session.id, streamTicket, roomId: session.roomId, self: { id: session.participantId }, nextClientSeq: session.clientSeq + 1 });
           return;
@@ -1278,6 +1467,9 @@ export function startFunDashboardServer(deps = {}) {
       }
 
       if (req.method === 'GET' && path === '/api/fun/llm/analytics') {
+        // SEC-AR-12: resposta operacional com prompts, JIDs e nomes reais —
+        // exige credencial de admin em TODAS as origens (nada de bypass loopback).
+        if (!requireAdmin(req, res)) return;
         const urlObj = new URL(req.url, 'http://localhost');
         const daysParam = urlObj.searchParams.get('days');
         const scopeParam = urlObj.searchParams.get('scope') || '';
@@ -1292,7 +1484,7 @@ export function startFunDashboardServer(deps = {}) {
           limitRecent: 100,
         });
 
-        // Enriquecer nomes legíveis de grupos e usuários
+        // Enriquecer nomes legíveis de grupos e usuários (admin autenticado)
         const groups = groupRepository?.listAllGroups ? groupRepository.listAllGroups() : [];
         const groupMap = new Map();
         for (const g of groups) {
@@ -1301,21 +1493,24 @@ export function startFunDashboardServer(deps = {}) {
 
         const byGroupEnriched = stats.byGroup.map((g) => ({
           ...g,
-          groupName: groupMap.get(g.scopeKey) || g.scopeKey,
+          scopeKey: String(g.scopeKey || ''),
+          groupName: String(groupMap.get(g.scopeKey) || g.scopeKey || ''),
         }));
 
         const topUsersEnriched = stats.topUsers.map((u) => ({
           ...u,
-          userName: getContactDisplayName(u.userJid) || u.userJid,
+          userJid: String(u.userJid || ''),
+          userName: String(getContactDisplayName(u.userJid) || u.userJid || ''),
         }));
 
-        const isAdmin = hasAdminAccess(req);
         const recentCallsEnriched = stats.recentCalls.map((c) => ({
           ...c,
-          groupName: c.scopeKey ? (groupMap.get(c.scopeKey) || c.scopeKey) : '',
-          userName: c.userJid ? (getContactDisplayName(c.userJid) || c.userJid) : '',
-          promptPreview: isAdmin ? c.promptPreview : (c.promptPreview ? '(visível para admin)' : ''),
-          responsePreview: isAdmin ? c.responsePreview : (c.responsePreview ? '(visível para admin)' : ''),
+          scopeKey: String(c.scopeKey || ''),
+          userJid: String(c.userJid || ''),
+          groupName: c.scopeKey ? String(groupMap.get(c.scopeKey) || c.scopeKey) : '',
+          userName: c.userJid ? String(getContactDisplayName(c.userJid) || c.userJid) : '',
+          promptPreview: c.promptPreview,
+          responsePreview: c.responsePreview,
         }));
 
         const cfg = getConfig();
@@ -2125,24 +2320,68 @@ export function startFunDashboardServer(deps = {}) {
           eventsLast24h = recent.filter((e) => (e.createdAt || 0) >= dayAgo).length;
         } catch {}
 
+        const since24h = Date.now() - 24 * 60 * 60 * 1000;
         let minted = 0;
         let sunk = 0;
-        const PEER_TRANSFER_REASONS = new Set(['pay', 'transfer', 'gift', 'escrow', 'marriage', 'divorce', 'trade']);
+        let transfers = 0;
+        let escrowLocked = 0;
+        let escrowReleased = 0;
+        let escrowDelta = 0;
+        // ECON-AR-10: primeiro registro `daily` no ledger do escopo (cobertura real).
+        let dailyLedgerSince = null;
         try {
-          if (typeof repository?.sumLedgerByReason === 'function') {
+          if (typeof repository?.summarizeLedgerByFlow === 'function') {
+            const summary = repository.summarizeLedgerByFlow({
+              scopeKey: scope,
+              since: since24h,
+            });
+            minted = Number(summary?.minted) || 0;
+            sunk = Number(summary?.sunk) || 0;
+            transfers = Number(summary?.transfers) || 0;
+            escrowLocked = Number(summary?.escrowLocked) || 0;
+            escrowReleased = Number(summary?.escrowReleased) || 0;
+            escrowDelta =
+              summary?.escrowDelta !== undefined
+                ? Number(summary.escrowDelta) || 0
+                : escrowLocked - escrowReleased;
+            dailyLedgerSince =
+              summary?.dailyLedgerSince !== undefined && summary?.dailyLedgerSince !== null
+                ? Number(summary.dailyLedgerSince) || 0
+                : null;
+          } else if (typeof repository?.sumLedgerByReason === 'function') {
             const ledger = repository.sumLedgerByReason({
               scopeKey: scope,
-              since: Date.now() - 24 * 60 * 60_000,
-            });
+              since: since24h,
+            }) || [];
             for (const row of ledger) {
-              const r = String(row.reason || '').toLowerCase();
-              if (!PEER_TRANSFER_REASONS.has(r)) {
+              const flowType = String(row?.flowType || '').trim();
+              if (flowType === 'emission') {
                 minted += Number(row.gained) || 0;
+              } else if (flowType === 'sink') {
                 sunk += Number(row.lost) || 0;
+              } else if (flowType === 'transfer') {
+                transfers += Number(row.volume) || 0;
+              } else if (flowType === 'escrow_lock') {
+                escrowLocked += Number(row.volume) || 0;
+              } else if (flowType === 'escrow_payout' || flowType === 'escrow_refund') {
+                escrowReleased += Number(row.volume) || 0;
               }
             }
+            escrowDelta = escrowLocked - escrowReleased;
           }
-        } catch {}
+          if (dailyLedgerSince === null && typeof repository?.getEarliestDailyLedgerAt === 'function') {
+            const earliest = Number(repository.getEarliestDailyLedgerAt({ scopeKey: scope }));
+            dailyLedgerSince = Number.isFinite(earliest) && earliest > 0 ? earliest : null;
+          }
+        } catch {
+          dailyLedgerSince = null;
+        }
+        const dailyCoverage =
+          dailyLedgerSince === null
+            ? 'unknown_historical'
+            : dailyLedgerSince <= since24h
+              ? 'full'
+              : 'partial';
         const net = minted - sunk;
 
         const M = Math.max(1, circulatingCoins);
@@ -2252,10 +2491,24 @@ export function startFunDashboardServer(deps = {}) {
           eventsLast24h,
           inflationState,
           inflationLabel,
+          // ECON-AR-10: cobertura do ledger diário no topo da resposta também,
+          // para qualquer consumidor que leia só os campos agregados.
+          dailyLedgerSince,
+          dailyCoverage,
           mintSink24h: {
             minted,
             sunk,
             net,
+            transfers,
+            escrowLocked,
+            escrowReleased,
+            escrowDelta,
+            dailyTrackedInLedger: true,
+            // ECON-AR-10: janela inicial pode ser parcial se o primeiro `daily`
+            // registrado no ledger for posterior ao início da janela de 24h.
+            dailyLedgerSince,
+            dailyCoverage,
+            windowStartAt: since24h,
           },
           jackpot,
           factionsCount,
@@ -2754,6 +3007,10 @@ export function startFunDashboardServer(deps = {}) {
 
       // --- Logs Operacionais em Tempo Real ---
       if (req.method === 'GET' && path === '/api/fun/logs') {
+        // SEC-AR-12: logs operacionais carregam JIDs, nomes e detalhes internos —
+        // exigem credencial de admin em TODAS as origens (nada de bypass loopback).
+        if (!requireAdmin(req, res)) return;
+
         const since = Number(url.searchParams.get('since') || 0);
         const limitParam = url.searchParams.get('limit');
         const limit = limitParam !== null && limitParam !== '' ? Math.max(1, parseInt(limitParam, 10) || 100) : 100;
@@ -2776,6 +3033,8 @@ export function startFunDashboardServer(deps = {}) {
         sendJson(res, 200, {
           ok: true,
           ...data,
+          logs: data.logs,
+          redacted: false,
         });
         return;
       }
@@ -2884,6 +3143,14 @@ export function startFunDashboardServer(deps = {}) {
   });
 
   return new Promise((resolve, reject) => {
+    if (!isLoopbackHost(host) && !dashboardApiKey) {
+      const err = new Error(
+        `[fun/dashboard] Recusando bind público em "${host}" sem FUN_DASHBOARD_API_KEY (ou deps.apiKey) configurado.`
+      );
+      err.code = 'DASHBOARD_PUBLIC_BIND_REQUIRES_API_KEY';
+      reject(err);
+      return;
+    }
     server.once('error', reject);
     server.listen(port, host, () => {
       console.log(`[fun] Dashboard API: http://${host}:${port}`);

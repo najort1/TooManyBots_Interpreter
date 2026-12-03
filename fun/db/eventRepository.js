@@ -5,7 +5,10 @@ import { ensureFunSchema as applyFunSchema } from '../schema.js';
 const ANALYTICS_SCHEMA = 'analytics';
 const EVENT_STATUSES = new Set(['active', 'cancelled', 'past']);
 const REMINDER_KINDS = new Set(['three_days', 'three_hours', 'custom']);
-const REMINDER_STATUSES = new Set(['pending', 'sending', 'sent', 'skipped_cancelled']);
+const REMINDER_STATUSES = new Set(['pending', 'sending', 'sent', 'skipped_cancelled', 'skipped_disabled']);
+// Status em que o lembrete ainda pode ser reagendado/reativado pela reconciliação.
+// 'sent' e 'skipped_cancelled' são terminais: nunca voltam para 'pending'.
+const REACTIVATABLE_REMINDER_STATUSES = "'pending', 'skipped_disabled'";
 
 function toText(value, fallback = '') {
   const text = String(value ?? '').trim();
@@ -328,35 +331,87 @@ export function createEventRepository({ getDatabase = getDb } = {}) {
     }
     const upsert = db.prepare(
       `INSERT INTO ${ANALYTICS_SCHEMA}.fun_group_event_reminders
-       (event_id, reminder_kind, due_at, status, created_at, updated_at)
-       VALUES (?, ?, ?, 'pending', ?, ?)
+       (event_id, reminder_kind, due_at, status, lease_token, lease_until, sent_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'pending', '', 0, 0, ?, ?)
        ON CONFLICT(event_id, reminder_kind) DO UPDATE SET
          due_at = excluded.due_at,
+         status = 'pending',
+         sent_at = 0,
+         lease_token = '',
+         lease_until = 0,
+         last_error = '',
          updated_at = excluded.updated_at
-       WHERE ${ANALYTICS_SCHEMA}.fun_group_event_reminders.status = 'pending'`
+       WHERE ${ANALYTICS_SCHEMA}.fun_group_event_reminders.status IN (${REACTIVATABLE_REMINDER_STATUSES})`
     );
+    const enabledKinds = new Set();
     for (const [kind, dueAt, enabled] of definitions) {
       if (!enabled || dueAt <= 0) continue;
+      enabledKinds.add(kind);
       upsert.run(toText(eventId), kind, dueAt, timestamp, timestamp);
+    }
+    // Tipo removido do agendamento: o pendente vira 'skipped_disabled' (e não
+    // 'skipped_cancelled', reservado ao cancelamento manual do evento), para que
+    // reativar o mesmo tipo mais tarde consiga reabrir o lembrete.
+    if (enabledKinds.size === 0) {
+      db.prepare(
+        `UPDATE ${ANALYTICS_SCHEMA}.fun_group_event_reminders
+         SET status = 'skipped_disabled', lease_token = '', lease_until = 0, updated_at = ?
+         WHERE event_id = ? AND status = 'pending'`
+      ).run(timestamp, toText(eventId));
+    } else {
+      const placeholders = [...enabledKinds].map(() => '?').join(', ');
+      db.prepare(
+        `UPDATE ${ANALYTICS_SCHEMA}.fun_group_event_reminders
+         SET status = 'skipped_disabled', lease_token = '', lease_until = 0, updated_at = ?
+         WHERE event_id = ? AND status = 'pending' AND reminder_kind NOT IN (${placeholders})`
+      ).run(timestamp, toText(eventId), ...enabledKinds);
     }
   }
 
-  function listDueReminders({ scopeKey, now = Date.now(), limit = 12 } = {}) {
+  function listDueReminders({ scopeKey, now = Date.now(), limit = 12, enabledTypes = null } = {}) {
     ensureSchema();
     const scope = toText(scopeKey);
     const timestamp = toMs(now, Date.now());
     const cap = Math.max(1, Math.min(100, Math.floor(Number(limit) || 12)));
+    // Filtro de tipos habilitados aplicado DENTRO do SQL, antes do LIMIT: um lote
+    // cheio de tipos desligados não pode consumir as vagas do tick e deixar tipos
+    // habilitados esperando indefinidamente (starvation).
+    let kindClause = '';
+    const kindParams = [];
+    if (Array.isArray(enabledTypes)) {
+      const exactKinds = new Set();
+      let includeCustom = false;
+      for (const type of enabledTypes) {
+        const kind = toText(type);
+        if (!kind) continue;
+        if (kind === 'custom' || kind.startsWith('custom::')) {
+          includeCustom = true;
+          if (kind !== 'custom') exactKinds.add(kind);
+        } else if (isReminderKind(kind)) {
+          exactKinds.add(kind);
+        }
+      }
+      if (!exactKinds.size && !includeCustom) return [];
+      const kindConditions = [];
+      if (exactKinds.size) {
+        kindConditions.push(`r.reminder_kind IN (${[...exactKinds].map(() => '?').join(', ')})`);
+        kindParams.push(...exactKinds);
+      }
+      if (includeCustom) kindConditions.push("r.reminder_kind LIKE 'custom::%'");
+      kindClause = ` AND (${kindConditions.join(' OR ')})`;
+    }
     const rows = getDatabase().prepare(
       `SELECT r.*, e.scope_key, e.author_jid, e.status AS event_status, e.title, e.event_type,
               e.starts_at, e.timezone, e.location, e.items_json, e.organizer_jid, e.organizer_name
        FROM ${ANALYTICS_SCHEMA}.fun_group_event_reminders r
        JOIN ${ANALYTICS_SCHEMA}.fun_group_events e ON e.id = r.event_id
        WHERE e.scope_key = ?
+         AND e.status = 'active'
          AND r.status IN ('pending', 'sending')
          AND r.due_at <= ?
-         AND (r.status = 'pending' OR r.lease_until <= ?)
+         AND (r.status = 'pending' OR r.lease_until <= ?)${kindClause}
        ORDER BY r.due_at ASC LIMIT ?`
-    ).all(scope, timestamp, timestamp, cap);
+    ).all(scope, timestamp, timestamp, ...kindParams, cap);
     return rows.map((row) => ({
       reminder: mapReminder(row),
       event: mapEvent({
@@ -417,6 +472,23 @@ export function createEventRepository({ getDatabase = getDb } = {}) {
     return Number(info.changes) === 1;
   }
 
+  /**
+   * Tira um lembrete pendente da fila do tick sem marcá-lo como enviado.
+   * Usado quando o tipo foi desligado depois do agendamento (defesa em
+   * profundidade para repositórios que não aplicam `enabledTypes` na query):
+   * o pendente sai da fila e pode ser reaberto por syncPendingReminders.
+   */
+  function skipReminder({ eventId, reminderKind, status = 'skipped_disabled', reason = '', now = Date.now() } = {}) {
+    ensureSchema();
+    const nextStatus = status === 'skipped_cancelled' ? 'skipped_cancelled' : 'skipped_disabled';
+    const info = getDatabase().prepare(
+      `UPDATE ${ANALYTICS_SCHEMA}.fun_group_event_reminders
+       SET status = ?, lease_token = '', lease_until = 0, last_error = ?, updated_at = ?
+       WHERE event_id = ? AND reminder_kind = ? AND status = 'pending'`
+    ).run(nextStatus, toText(reason).slice(0, 400), toMs(now, Date.now()), toText(eventId), toText(reminderKind));
+    return Number(info.changes) === 1;
+  }
+
   function markPastEvents(now = Date.now()) {
     ensureSchema();
     const timestamp = toMs(now, Date.now());
@@ -440,6 +512,7 @@ export function createEventRepository({ getDatabase = getDb } = {}) {
     claimReminder,
     markReminderSent,
     releaseReminder,
+    skipReminder,
     markPastEvents,
   };
 }

@@ -239,11 +239,12 @@ export async function smokeTestLlm(options = {}) {
       signal: controller.signal,
     });
 
-    clearTimeout(timer);
-    const latencyMs = Date.now() - startTime;
-
     if (res.ok) {
-      const data = await res.json().catch(() => null);
+      const data = await res.json().catch((err) => {
+        if (controller.signal.aborted || err?.name === 'AbortError') throw err;
+        return null;
+      });
+      const latencyMs = Date.now() - startTime;
       const reply = data?.choices?.[0]?.message?.content?.trim() || 'OK';
 
       return {
@@ -259,6 +260,7 @@ export async function smokeTestLlm(options = {}) {
 
     // Status HTTP de erro
     const responseBody = await res.text().catch(() => '');
+    const latencyMs = Date.now() - startTime;
     const classification = classifyLlmError({
       status: res.status,
       responseBody,
@@ -277,7 +279,6 @@ export async function smokeTestLlm(options = {}) {
       ...classification,
     };
   } catch (error) {
-    clearTimeout(timer);
     const latencyMs = Date.now() - startTime;
 
     const classification = classifyLlmError({
@@ -295,6 +296,8 @@ export async function smokeTestLlm(options = {}) {
       provider: providerId,
       ...classification,
     };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

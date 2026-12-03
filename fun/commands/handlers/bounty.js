@@ -44,7 +44,7 @@ export async function handleBountyCommand({
       const targetName = nameOf(getContactDisplayName, b.targetJid);
       const issuerName = nameOf(getContactDisplayName, b.issuerJid);
       const reasonStr = b.reason ? ` · "${b.reason}"` : '';
-      lines.push(`${i + 1}. 💀 *${targetName}* — Prêmio: *${b.bountyAmount}* coins (por ${issuerName}${reasonStr}) [id: \`${b.id.slice(0, 8)}\`]`);
+      lines.push(`${i + 1}. 💀 *${targetName}* — Prêmio: *${b.bountyAmount}* coins (por ${issuerName}${reasonStr}) [id: \`${b.id}\`]`);
     });
 
     lines.push('', '💡 Dica: Dê `/assaltar @alvo` para caçar o procurado.');
@@ -60,22 +60,24 @@ export async function handleBountyCommand({
       return { handled: true };
     }
 
-    const all = bountyService.listActiveBounties(scopeKey, 50);
-    const targetBounty = all.find((b) => b.id === bountyIdQuery || b.id.startsWith(bountyIdQuery));
-    if (!targetBounty) {
-      await reply('Contrato não encontrado ou já expirado/resgatado.');
-      return { handled: true };
-    }
-
     const cancelRes = bountyService.cancelBounty({
       scopeKey,
-      bountyId: targetBounty.id,
+      bountyId: bountyIdQuery,
       userJid,
     });
 
     if (!cancelRes.ok) {
+      if (cancelRes.reason === 'not-found') {
+        await reply('Contrato não encontrado ou já expirado/resgatado.');
+        return { handled: true };
+      }
       if (cancelRes.reason === 'not-owner') {
         await reply('Você só pode cancelar recompensas que você mesmo colocou.');
+        return { handled: true };
+      }
+      if (cancelRes.reason === 'ambiguous') {
+        const ids = (cancelRes.matches || []).map((m) => `\`${m.id}\``).join(', ');
+        await reply(`Mais de um contrato corresponde a esse prefixo. Informe o ID completo: ${ids}`);
         return { handled: true };
       }
       await reply('Falha ao cancelar contrato.');
@@ -175,7 +177,7 @@ export async function handleBountyCommand({
       reason ? `📜 Motivo: _"${reason}"_` : null,
       '',
       `🗡️ *Qualquer jogador que assaltar ${targetName} com sucesso receberá a recompensa!*`,
-      `ID do Contrato: \`${res.bounty.id.slice(0, 8)}\``,
+      `ID do Contrato: \`${res.bounty.id}\``,
     ]
       .filter(Boolean)
       .join('\n')

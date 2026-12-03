@@ -135,12 +135,18 @@ test('Multiplayer Games - GameManager Lifecycle & Prize Payout', async (t) => {
 
   const userJid1 = '5511999990001@s.whatsapp.net';
   const userJid2 = '5511999990002@s.whatsapp.net';
+  const userJid3 = '5511999990003@s.whatsapp.net';
+  const userJid4 = '5511999990004@s.whatsapp.net';
 
   accountRepo.createAccount({ userJid: userJid1, username: 'Jack', password: 'password123', pin: '1234' });
   accountRepo.createAccount({ userJid: userJid2, username: 'Ninja', password: 'password123', pin: '1234' });
+  accountRepo.createAccount({ userJid: userJid3, username: 'Jack2', password: 'password123', pin: '1234' });
+  accountRepo.createAccount({ userJid: userJid4, username: 'Ninja2', password: 'password123', pin: '1234' });
 
   const fac1 = factionRepo.createFaction({ scopeKey, name: 'Piratas', leaderJid: userJid1 });
   const fac2 = factionRepo.createFaction({ scopeKey, name: 'Ninjas', leaderJid: userJid2 });
+  factionRepo.joinFaction({ scopeKey, userJid: userJid3, factionId: fac1.faction.id });
+  factionRepo.joinFaction({ scopeKey, userJid: userJid4, factionId: fac2.faction.id });
 
   let sentMessages = [];
   const gameManager = createGameManager({
@@ -188,8 +194,22 @@ test('Multiplayer Games - GameManager Lifecycle & Prize Payout', async (t) => {
     });
     assert.equal(join2.ok, true);
 
+    const join3 = gameManager.joinRoom(room.id, {
+      userJid: userJid3,
+      username: 'Jack2',
+      faction: { id: fac1.faction.id, name: 'Piratas', emoji: '🏴‍☠️' },
+    });
+    assert.equal(join3.ok, true);
+
+    const join4 = gameManager.joinRoom(room.id, {
+      userJid: userJid4,
+      username: 'Ninja2',
+      faction: { id: fac2.faction.id, name: 'Ninjas', emoji: '🥷' },
+    });
+    assert.equal(join4.ok, true);
+
     const state = gameManager.publicRoomState(room);
-    assert.equal(state.players.length, 2);
+    assert.equal(state.players.length, 4);
     assert.equal(state.factions.length, 2);
   });
 
@@ -254,6 +274,16 @@ test('Multiplayer Games - GameManager Lifecycle & Prize Payout', async (t) => {
       silentGameManager.joinRoom(res.room.id, {
         userJid: userJid2,
         username: 'Ninja',
+        faction: { id: fac2.faction.id, name: 'Ninjas', emoji: '🥷' },
+      });
+      silentGameManager.joinRoom(res.room.id, {
+        userJid: userJid3,
+        username: 'Jack2',
+        faction: { id: fac1.faction.id, name: 'Piratas', emoji: '🏴‍☠️' },
+      });
+      silentGameManager.joinRoom(res.room.id, {
+        userJid: userJid4,
+        username: 'Ninja2',
         faction: { id: fac2.faction.id, name: 'Ninjas', emoji: '🥷' },
       });
 
@@ -363,6 +393,16 @@ test('Multiplayer Games - GameManager Lifecycle & Prize Payout', async (t) => {
       gm.joinRoom(res.room.id, {
         userJid: userJid2,
         username: 'Ninja',
+        faction: { id: fac2.faction.id, name: 'Ninjas', emoji: '🥷' },
+      });
+      gm.joinRoom(res.room.id, {
+        userJid: userJid3,
+        username: 'Jack2',
+        faction: { id: fac1.faction.id, name: 'Piratas', emoji: '🏴‍☠️' },
+      });
+      gm.joinRoom(res.room.id, {
+        userJid: userJid4,
+        username: 'Ninja2',
         faction: { id: fac2.faction.id, name: 'Ninjas', emoji: '🥷' },
       });
 
@@ -635,6 +675,7 @@ test('Multiplayer Games - Test Room Creation & Mock Test Key Authorization', asy
     const customRoutes = createGameRoutes({
       gameManager,
       authService,
+      allowedTestScopes: [customScopeKey],
       authorizeCreateRoom: createAuthorizeFunction(customKey),
       readBody: async () => ({
         gameType: GAME_TYPES.GRID_CTF,

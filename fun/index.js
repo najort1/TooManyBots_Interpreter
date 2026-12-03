@@ -775,6 +775,7 @@ export function createFunModule(deps = {}) {
 
   let initialized = false;
   let lastSelfHealAt = 0;
+  let selfHealCursor = 0;
 
   let lastLlmPruneAt = 0;
 
@@ -994,8 +995,13 @@ export function createFunModule(deps = {}) {
 
     if (funConfig.selfHealEnabled && funConfig.zenEnabled !== false && !quiet && now - lastSelfHealAt >= funConfig.selfHealIntervalMs) {
       lastSelfHealAt = now;
-      const maxCalls = Math.min(groups.length, funConfig.selfHealMaxCallsPerRun);
-      for (const scopeKey of groups.slice(0, maxCalls)) {
+      const { selected: selfHealTargets, nextCursor } = selectRotatedSlice(
+        groups,
+        funConfig.selfHealMaxCallsPerRun,
+        selfHealCursor
+      );
+      selfHealCursor = nextCursor;
+      for (const scopeKey of selfHealTargets) {
         try {
           results.push(await selfHealingService.runSweep({ scopeKey, now }));
         } catch (error) {
@@ -1568,6 +1574,21 @@ export function createFunModule(deps = {}) {
             const expired = chaosEventService.processExpiredChallenges(scopeKey, now, funConfig);
             const announced = granularEvents.crimeChallengeExpiryAutoEnabled !== false;
             for (const exp of expired) {
+              // Liquidação falhou (rollback SQLite): o desafio segue pendente e
+              // será liquidado no próximo tick. NÃO anuncia roubo nem conta sucesso.
+              if (exp?.error) {
+                results.push({
+                  scopeKey,
+                  kind: 'challenge-expired',
+                  ok: false,
+                  error: true,
+                  retryable: exp.retryable === true,
+                  reason: exp.reason || 'transfer-error',
+                  targetJid: exp.targetJid,
+                  attackerJid: exp.attackerJid,
+                });
+                continue;
+              }
               if (announced) {
                 try {
                   const vTag = nameOf(nameResolver, exp.targetJid);
@@ -1829,6 +1850,56 @@ export function createFunModule(deps = {}) {
     };
   }
 
+  function invalidateGroupMembership(groupJid = null) {
+    membershipService?.invalidate?.(groupJid);
+  }
+
+  function onGroupParticipantsUpdate(event = {}) {
+    const groupJid = String(event?.id || '').trim();
+    if (!groupJid.endsWith('@g.us')) {
+      return { ok: false, reason: 'not-group', clearedCount: 0 };
+    }
+    membershipService?.invalidate?.(groupJid);
+    const action = String(event?.action || '').trim().toLowerCase();
+    let clearedCount = 0;
+    if (action === 'remove' || action === 'leave') {
+      const participants = Array.isArray(event?.participants) ? event.participants : [];
+      const jidCandidates = new Set();
+      for (const p of participants) {
+        if (!p) continue;
+        if (typeof p === 'string') {
+          const v = p.trim();
+          if (v) jidCandidates.add(v);
+          continue;
+        }
+        for (const key of [
+          'id',
+          'jid',
+          'phoneNumber',
+          'participant',
+          'participantPn',
+          'participant_pn',
+          'senderPn',
+        ]) {
+          const v = String(p[key] || '').trim();
+          if (v) jidCandidates.add(v);
+        }
+      }
+      const allJids = new Set(jidCandidates);
+      for (const candidate of jidCandidates) {
+        const resolved = identityMap?.resolve?.(candidate);
+        if (resolved) allJids.add(resolved);
+        const pn = identityMap?.getPn?.(candidate);
+        if (pn) allJids.add(pn);
+      }
+      for (const userJid of allJids) {
+        prefsRepository?.clearPreferredScope?.(userJid, groupJid);
+        clearedCount += 1;
+      }
+    }
+    return { ok: true, groupJid, action, clearedCount };
+  }
+
   return {
     init,
     onIncomingMessage,
@@ -1839,6 +1910,8 @@ export function createFunModule(deps = {}) {
     launchDailyChallengeForWhitelist,
     warmupLlm,
     stopLlmKeepAlive,
+    invalidateGroupMembership,
+    onGroupParticipantsUpdate,
     identityMap,
     _services: {
       repository,
@@ -1992,4 +2065,20 @@ export {
   getLlmMetricsRepository,
 } from './llm/llmMetrics.js';
 export { createFunLlmRepository } from './db/funLlmRepository.js';
+export function selectRotatedSlice(items = [], maxCount = 0, cursor = 0) {
+  const list = Array.isArray(items) ? items : [];
+  const total = list.length;
+  const count = Math.min(total, Math.max(0, Math.floor(Number(maxCount) || 0)));
+  if (total === 0 || count === 0) {
+    return { selected: [], nextCursor: 0 };
+  }
+  const start = ((Math.floor(Number(cursor) || 0) % total) + total) % total;
+  const selected = [];
+  for (let i = 0; i < count; i += 1) {
+    selected.push(list[(start + i) % total]);
+  }
+  const nextCursor = (start + count) % total;
+  return { selected, nextCursor };
+}
+
 export * as firefighters from './firefighters/index.js';

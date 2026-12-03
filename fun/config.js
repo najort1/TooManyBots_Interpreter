@@ -10,7 +10,11 @@ export { isLlmFeatureEnabled, normalizeLlmFeatures, normalizeLlmModels, resolveL
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /** Config exclusiva do bot Fun — nunca lê `config.user.json` do TMB. */
-export const FUN_USER_CONFIG_PATH = path.resolve(__dirname, 'config.user.json');
+export function getFunUserConfigPath() {
+  const override = String(process.env.FUN_USER_CONFIG_PATH || '').trim();
+  return override ? path.resolve(override) : path.resolve(__dirname, 'config.user.json');
+}
+export const FUN_USER_CONFIG_PATH = getFunUserConfigPath();
 export const FUN_DEFAULT_DATA_DIR = path.resolve(__dirname, '..', 'data', 'fun');
 
 function toStringArray(value) {
@@ -189,16 +193,28 @@ export function normalizeFunConfig(input) {
       raw.worldQuietHoursEnabled,
       DEFAULT_FUN_CONFIG.worldQuietHoursEnabled
     ),
-    worldQuietHourStart: normalizeInt(
-      raw.worldQuietHourStart,
-      DEFAULT_FUN_CONFIG.worldQuietHourStart,
-      { min: 0, max: 23, rounding: 'floor', clamp: true }
-    ),
-    worldQuietHourEnd: normalizeInt(
-      raw.worldQuietHourEnd,
-      DEFAULT_FUN_CONFIG.worldQuietHourEnd,
-      { min: 0, max: 24, rounding: 'floor', clamp: true }
-    ),
+    worldQuietHourStart:
+      raw.worldQuietHourStart !== undefined &&
+      raw.worldQuietHourStart !== null &&
+      String(raw.worldQuietHourStart).trim() !== ''
+        ? normalizeInt(raw.worldQuietHourStart, DEFAULT_FUN_CONFIG.worldQuietHourStart, {
+            min: 0,
+            max: 23,
+            rounding: 'floor',
+            clamp: true,
+          })
+        : DEFAULT_FUN_CONFIG.worldQuietHourStart,
+    worldQuietHourEnd:
+      raw.worldQuietHourEnd !== undefined &&
+      raw.worldQuietHourEnd !== null &&
+      String(raw.worldQuietHourEnd).trim() !== ''
+        ? normalizeInt(raw.worldQuietHourEnd, DEFAULT_FUN_CONFIG.worldQuietHourEnd, {
+            min: 0,
+            max: 24,
+            rounding: 'floor',
+            clamp: true,
+          })
+        : DEFAULT_FUN_CONFIG.worldQuietHourEnd,
     worldTimezone:
       toText(raw.worldTimezone, DEFAULT_FUN_CONFIG.worldTimezone) ||
       DEFAULT_FUN_CONFIG.worldTimezone,
@@ -593,9 +609,24 @@ export function normalizeFunConfig(input) {
     casinoHouseEdge: Number.isFinite(Number(raw.casinoHouseEdge))
       ? Math.min(0.2, Math.max(0, Number(raw.casinoHouseEdge)))
       : DEFAULT_FUN_CONFIG.casinoHouseEdge,
-    jackpotRate: Number.isFinite(Number(raw.jackpotRate))
-      ? Math.min(0.05, Math.max(0, Number(raw.jackpotRate)))
-      : DEFAULT_FUN_CONFIG.jackpotRate,
+    jackpotRate:
+      raw.jackpotRate !== undefined &&
+      raw.jackpotRate !== null &&
+      String(raw.jackpotRate).trim() !== '' &&
+      Number.isFinite(Number(raw.jackpotRate))
+        ? Math.min(0.05, Math.max(0, Number(raw.jackpotRate)))
+        : DEFAULT_FUN_CONFIG.jackpotRate,
+    gameMaxPrize:
+      raw.gameMaxPrize !== undefined &&
+      raw.gameMaxPrize !== null &&
+      String(raw.gameMaxPrize).trim() !== ''
+        ? normalizeInt(raw.gameMaxPrize, DEFAULT_FUN_CONFIG.gameMaxPrize ?? 5000, {
+            min: 100,
+            max: 50_000,
+            rounding: 'floor',
+            clamp: true,
+          })
+        : (DEFAULT_FUN_CONFIG.gameMaxPrize ?? 5000),
     jackpotMinHit: normalizeInt(raw.jackpotMinHit, DEFAULT_FUN_CONFIG.jackpotMinHit, { min: 1, max: 1_000_000, rounding: 'floor', clamp: true }),
     rouletteCooldownMs: normalizeInt(raw.rouletteCooldownMs, DEFAULT_FUN_CONFIG.rouletteCooldownMs, { min: 0, max: 24 * 60 * 60_000, rounding: 'floor', clamp: true }),
     slotCooldownMs: normalizeInt(raw.slotCooldownMs, DEFAULT_FUN_CONFIG.slotCooldownMs, { min: 0, max: 24 * 60 * 60_000, rounding: 'floor', clamp: true }),
@@ -997,11 +1028,17 @@ export function normalizeFunConfig(input) {
       rounding: 'floor',
       clamp: true,
     }),
-    propertyMinHealthToEarn: normalizeInt(
-      raw.propertyMinHealthToEarn,
-      DEFAULT_FUN_CONFIG.propertyMinHealthToEarn,
-      { min: 0, max: 100, rounding: 'floor', clamp: true }
-    ),
+    propertyMinHealthToEarn:
+      raw.propertyMinHealthToEarn !== undefined &&
+      raw.propertyMinHealthToEarn !== null &&
+      String(raw.propertyMinHealthToEarn).trim() !== ''
+        ? normalizeInt(raw.propertyMinHealthToEarn, DEFAULT_FUN_CONFIG.propertyMinHealthToEarn, {
+            min: 0,
+            max: 100,
+            rounding: 'floor',
+            clamp: true,
+          })
+        : DEFAULT_FUN_CONFIG.propertyMinHealthToEarn,
     roastEnabled: normalizeBoolean(raw.roastEnabled, DEFAULT_FUN_CONFIG.roastEnabled),
     roastCooldownMs: normalizeInt(raw.roastCooldownMs, DEFAULT_FUN_CONFIG.roastCooldownMs, {
       min: 60_000,
@@ -1700,31 +1737,71 @@ export function getFunGroupWhitelistSet(funConfig) {
   return new Set(list.map(j => String(j ?? '').trim()).filter(Boolean));
 }
 
-export function peekFunDataDirFromDisk() {
-  if (process.env.TMB_DATA_DIR) {
-    return path.resolve(String(process.env.TMB_DATA_DIR).trim());
-  }
-  if (!fs.existsSync(FUN_USER_CONFIG_PATH)) {
-    return FUN_DEFAULT_DATA_DIR;
-  }
+/**
+ * Lê `dataDir` do arquivo de config do usuário, tolerando ausência/JSON inválido.
+ * Devolve `''` quando não há valor utilizável — a decisão de fallback é do
+ * resolvedor abaixo, não desta leitura.
+ *
+ * @param {string} [configPath]
+ * @returns {string}
+ */
+export function readConfiguredDataDir(configPath = getFunUserConfigPath()) {
   try {
-    const parsed = JSON.parse(fs.readFileSync(FUN_USER_CONFIG_PATH, 'utf-8'));
-    const custom = String(parsed?.dataDir ?? '').trim();
-    if (custom) return path.resolve(custom);
+    if (!fs.existsSync(configPath)) return '';
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    return String(parsed?.dataDir ?? '').trim();
   } catch {
-    // ignore
+    return '';
   }
-  return FUN_DEFAULT_DATA_DIR;
+}
+
+/**
+ * FONTE ÚNICA do diretório efetivo de dados do bot Fun.
+ *
+ * Precedência documentada (a mesma em bootstrap, lock e SQLite):
+ *   1. `TMB_DATA_DIR` (override de ambiente/CLI) vence tudo;
+ *   2. `dataDir` da config do usuário (`FUN_USER_CONFIG_PATH`);
+ *   3. `FUN_DEFAULT_DATA_DIR` (`data/fun/`).
+ *
+ * Usar uma regra diferente em cada ponto é o que fazia o bootstrap apontar para
+ * um diretório e o runtime (lock) para outro. Qualquer código novo que precise
+ * saber "onde ficam os dados" deve chamar ESTA função.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ * @param {{ config?: { dataDir?: string } | null, defaultDataDir?: string | null }} [options]
+ * @returns {{ dataDir: string, source: 'env' | 'config' | 'default' }}
+ */
+export function resolveEffectiveDataDir(env = process.env, { config = null, defaultDataDir = null } = {}) {
+  const fallback = path.resolve(String(defaultDataDir || FUN_DEFAULT_DATA_DIR));
+
+  const fromEnv = String(env?.TMB_DATA_DIR || '').trim();
+  if (fromEnv) {
+    return { dataDir: path.resolve(fromEnv), source: 'env' };
+  }
+
+  const fromConfig = String(config?.dataDir ?? '').trim();
+  if (fromConfig) {
+    return { dataDir: path.resolve(fromConfig), source: 'config' };
+  }
+
+  return { dataDir: fallback, source: 'default' };
+}
+
+export function peekFunDataDirFromDisk() {
+  return resolveEffectiveDataDir(process.env, {
+    config: { dataDir: readConfiguredDataDir() },
+  }).dataDir;
 }
 
 export function loadFunUserConfig() {
-  if (!fs.existsSync(FUN_USER_CONFIG_PATH)) {
+  const configPath = getFunUserConfigPath();
+  if (!fs.existsSync(configPath)) {
     return normalizeFunConfig({
       dataDir: FUN_DEFAULT_DATA_DIR,
     });
   }
   try {
-    const raw = JSON.parse(fs.readFileSync(FUN_USER_CONFIG_PATH, 'utf-8'));
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
     if (!raw || typeof raw !== 'object') {
       return normalizeFunConfig({ dataDir: FUN_DEFAULT_DATA_DIR });
     }
@@ -1738,10 +1815,11 @@ export function loadFunUserConfig() {
 }
 
 export function saveFunUserConfig(input, options = {}) {
+  const configPath = getFunUserConfigPath();
   let existing = {};
-  if (fs.existsSync(FUN_USER_CONFIG_PATH)) {
+  if (fs.existsSync(configPath)) {
     try {
-      existing = JSON.parse(fs.readFileSync(FUN_USER_CONFIG_PATH, 'utf-8'));
+      existing = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
       if (!existing || typeof existing !== 'object') existing = {};
     } catch {
       existing = {};
@@ -1780,6 +1858,7 @@ export function saveFunUserConfig(input, options = {}) {
   };
 
   const normalized = normalizeFunConfig(merged);
-  fs.writeFileSync(FUN_USER_CONFIG_PATH, JSON.stringify(normalized, null, 2), 'utf-8');
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  fs.writeFileSync(configPath, JSON.stringify(normalized, null, 2), 'utf-8');
   return normalized;
 }

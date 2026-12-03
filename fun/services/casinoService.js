@@ -27,10 +27,13 @@ import {
 import { parseRouletteBet as parseRoulette } from '../casino/rouletteParser.js';
 import { spinWheel, determineWin, applyLaPartage, calculatePayout } from '../casino/rouletteEngine.js';
 import { createRouletteHistory } from '../casino/rouletteHistory.js';
+import { runInTransaction, txRollback } from '../db/transaction.js';
+import { LEDGER_FLOW_TYPES } from '../db/funStatsRepository.js';
 
 const SLOT_REELS = ['🍒', '🍋', '🍋', '7️⃣', '🍒', '⭐', '🍋', '💎', '7️⃣', '🍒', '⭐'];
 
 function numOr(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
 }
@@ -98,20 +101,10 @@ export function createCasinoService({
   const rouletteHistory = createRouletteHistory({ getDatabase });
 
   function withDbTransaction(fn) {
-    let db = null;
-    try {
-      if (typeof getDatabase === 'function') db = getDatabase();
-      else if (typeof repository?.getDatabase === 'function') db = repository.getDatabase();
-      else if (typeof casinoRepository?.getDatabase === 'function') db = casinoRepository.getDatabase();
-    } catch {
-      db = null;
-    }
-
-    if (db && typeof db.transaction === 'function') {
-      const tx = db.transaction(fn);
-      return tx();
-    }
-    return fn();
+    return runInTransaction(
+      [getDatabase, repository, casinoRepository, actionRepository, effectsRepository],
+      fn
+    );
   }
 
   function stakeBounds(funConfig) {
@@ -130,7 +123,7 @@ export function createCasinoService({
   }
 
   function applyJackpotCut(scopeKey, stake, funConfig, now) {
-    const rate = Math.min(0.05, Math.max(0, Number(funConfig.jackpotRate) || 0.01));
+    const rate = Math.min(0.05, Math.max(0, numOr(funConfig.jackpotRate, 0.01)));
     // round: stake 10 @ 5% → 1 (floor daria 0 e o pot nunca enchia com apostas pequenas)
     const cut = Math.max(0, Math.round(Number(stake) * rate));
     if (cut > 0) casinoRepository.addJackpot(scopeKey, cut, now);
@@ -185,7 +178,7 @@ export function createCasinoService({
       scopeKey,
       wagered: stake,
       won: won ? payout : 0,
-      lost: won ? 0 : stake,
+      lost: payout < stake ? (stake - payout) : 0,
       games: 1,
       now,
     });
@@ -274,6 +267,9 @@ export function createCasinoService({
 
       const coins = finishSolo({ userJid, scopeKey, stake, payout, game: 'roulette', now });
       const jackpotHit = tryJackpotHit(scopeKey, userJid, funConfig, now);
+      const finalCoins = jackpotHit
+        ? (repository.getUserStats(userJid, scopeKey)?.coins ?? coins)
+        : coins;
 
       rouletteHistory.addResult(scopeKey, ball, color, now);
 
@@ -287,7 +283,7 @@ export function createCasinoService({
         payout,
         payoutMult,
         profit: payout - stake,
-        coins,
+        coins: finalCoins,
         jackpotCut,
         jackpotHit,
         happy,
@@ -352,6 +348,9 @@ export function createCasinoService({
       const payout = baseMult > 0 ? Math.floor(stake * baseMult * multBoost * happy) : 0;
       const coins = finishSolo({ userJid, scopeKey, stake, payout, game: 'slot', now });
       const jackpotHit = tryJackpotHit(scopeKey, userJid, funConfig, now);
+      const finalCoins = jackpotHit
+        ? (repository.getUserStats(userJid, scopeKey)?.coins ?? coins)
+        : coins;
 
       return {
         ok: true,
@@ -361,7 +360,7 @@ export function createCasinoService({
         mult: baseMult,
         win: payout > 0,
         profit: payout - stake,
-        coins,
+        coins: finalCoins,
         jackpotCut,
         jackpotHit,
         happy,
@@ -413,91 +412,120 @@ export function createCasinoService({
   function acceptDiceDuel({ userJid, scopeKey, now = Date.now() }) {
     const u = String(userJid || '').trim();
     const s = String(scopeKey || '').trim();
-    const pending = actionRepository.getLatestIncoming({
-      scopeKey: s,
-      toJid: u,
-      actionType: ACTION_TYPE.BET_DICE,
-      now,
-    });
-    if (!pending) return { ok: false, reason: 'no-bet' };
-    const stake = Math.floor(Number(pending.payload?.amount) || 0);
-    if (stake <= 0) {
-      actionRepository.deleteAction(pending.id);
-      return { ok: false, reason: 'invalid-bet' };
-    }
-
-    const lock = repository.escrowBet({
-      scopeKey: s,
-      aJid: pending.fromJid,
-      bJid: u,
-      amount: stake,
-      now,
-    });
-    if (!lock.ok) {
-      return { ok: false, reason: lock.reason, aCoins: lock.aCoins, bCoins: lock.bCoins };
-    }
-    actionRepository.deleteAction(pending.id);
-
-    let aRoll = rollInt(1, 20, random);
-    let bRoll = rollInt(1, 20, random);
-    let guards = 0;
-    while (aRoll === bRoll && guards < 5) {
-      aRoll = rollInt(1, 20, random);
-      bRoll = rollInt(1, 20, random);
-      guards += 1;
-    }
-
-    const pot = lock.pot;
-    let winnerJid;
-    let loserJid;
-    let tie = false;
-    if (aRoll === bRoll) {
-      tie = true;
-      // devolve stake
-      repository.addCoins({ userJid: pending.fromJid, scopeKey: s, amount: stake, now, reason: 'dice-tie' });
-      repository.addCoins({ userJid: u, scopeKey: s, amount: stake, now, reason: 'dice-tie' });
-    } else if (aRoll > bRoll) {
-      winnerJid = pending.fromJid;
-      loserJid = u;
-      repository.payoutBetWinner({ scopeKey: s, winnerJid, pot, now });
-    } else {
-      winnerJid = u;
-      loserJid = pending.fromJid;
-      repository.payoutBetWinner({ scopeKey: s, winnerJid, pot, now });
-    }
-
-    if (!tie) {
-      casinoRepository.recordStats({
-        userJid: winnerJid,
+    return withDbTransaction(() => {
+      const pending = actionRepository.getLatestIncoming({
         scopeKey: s,
-        wagered: stake,
-        won: pot,
-        games: 1,
+        toJid: u,
+        actionType: ACTION_TYPE.BET_DICE,
         now,
       });
-      casinoRepository.recordStats({
-        userJid: loserJid,
+      if (!pending) return { ok: false, reason: 'no-bet' };
+      const stake = Math.floor(Number(pending.payload?.amount) || 0);
+      if (stake <= 0) {
+        actionRepository.deleteAction(pending.id);
+        return { ok: false, reason: 'invalid-bet' };
+      }
+
+      if (!actionRepository.deleteAction(pending.id)) {
+        return { ok: false, reason: 'no-bet' };
+      }
+
+      const lock = repository.escrowBet({
         scopeKey: s,
-        wagered: stake,
-        lost: stake,
-        games: 1,
+        aJid: pending.fromJid,
+        bJid: u,
+        amount: stake,
         now,
       });
-    }
+      if (!lock.ok) {
+        return txRollback({ ok: false, reason: lock.reason, aCoins: lock.aCoins, bCoins: lock.bCoins });
+      }
 
-    return {
-      ok: true,
-      tie,
-      fromJid: pending.fromJid,
-      toJid: u,
-      aRoll,
-      bRoll,
-      winnerJid: winnerJid || '',
-      loserJid: loserJid || '',
-      stake,
-      pot,
-      winnerCoins: winnerJid ? repository.getUserStats(winnerJid, s)?.coins || 0 : 0,
-    };
+      let aRoll = rollInt(1, 20, random);
+      let bRoll = rollInt(1, 20, random);
+      let guards = 0;
+      while (aRoll === bRoll && guards < 5) {
+        aRoll = rollInt(1, 20, random);
+        bRoll = rollInt(1, 20, random);
+        guards += 1;
+      }
+
+      const pot = lock.pot;
+      let winnerJid;
+      let loserJid;
+      let tie = false;
+      if (aRoll === bRoll) {
+        tie = true;
+        // devolve stake
+        if (typeof repository.refundEscrow === 'function') {
+          repository.refundEscrow({
+            scopeKey: s,
+            aJid: pending.fromJid,
+            bJid: u,
+            amount: stake,
+            now,
+            reason: 'dice-tie',
+            idempotencyKey: `dice:${pending.id}:tie`,
+          });
+        } else {
+          repository.addCoins({ userJid: pending.fromJid, scopeKey: s, amount: stake, now, reason: 'dice-tie' });
+          repository.addCoins({ userJid: u, scopeKey: s, amount: stake, now, reason: 'dice-tie' });
+        }
+      } else if (aRoll > bRoll) {
+        winnerJid = pending.fromJid;
+        loserJid = u;
+        repository.payoutBetWinner({
+          scopeKey: s,
+          winnerJid,
+          pot,
+          now,
+          idempotencyKey: `dice:${pending.id}:win`,
+        });
+      } else {
+        winnerJid = u;
+        loserJid = pending.fromJid;
+        repository.payoutBetWinner({
+          scopeKey: s,
+          winnerJid,
+          pot,
+          now,
+          idempotencyKey: `dice:${pending.id}:win`,
+        });
+      }
+
+      if (!tie) {
+        casinoRepository.recordStats({
+          userJid: winnerJid,
+          scopeKey: s,
+          wagered: stake,
+          won: pot,
+          games: 1,
+          now,
+        });
+        casinoRepository.recordStats({
+          userJid: loserJid,
+          scopeKey: s,
+          wagered: stake,
+          lost: stake,
+          games: 1,
+          now,
+        });
+      }
+
+      return {
+        ok: true,
+        tie,
+        fromJid: pending.fromJid,
+        toJid: u,
+        aRoll,
+        bRoll,
+        winnerJid: winnerJid || '',
+        loserJid: loserJid || '',
+        stake,
+        pot,
+        winnerCoins: winnerJid ? repository.getUserStats(winnerJid, s)?.coins || 0 : 0,
+      };
+    });
   }
 
   function declineDiceDuel({ userJid, scopeKey, now = Date.now() }) {
@@ -667,6 +695,7 @@ export function createCasinoService({
             userJid,
             scopeKey,
             wagered: stake,
+            won: stake,
             games: 1,
             now,
           });
@@ -847,117 +876,123 @@ export function createCasinoService({
     const min = Math.floor(numOr(funConfig.tournamentEntryMin, 10));
     const max = Math.floor(numOr(funConfig.tournamentEntryMax, 80));
     const size = Math.max(2, Math.floor(numOr(funConfig.tournamentSize, TOURNAMENT_SIZE)));
-    let fee = Math.floor(Number(entryFee) || 0);
-    let open = casinoRepository.getOpenTournament(scopeKey);
 
-    if (open) {
-      fee = open.entryFee;
-      if (open.players.includes(userJid)) {
-        return { ok: false, reason: 'already-in', tournament: open };
-      }
-    } else {
-      if (fee <= 0) fee = min;
-      if (fee < min || fee > max) return { ok: false, reason: 'invalid-amount', min, max };
-      open = casinoRepository.createTournament({ scopeKey, entryFee: fee, now });
-    }
+    return withDbTransaction(() => {
+      let fee = Math.floor(Number(entryFee) || 0);
+      let open = casinoRepository.getOpenTournament(scopeKey);
 
-    const bal = repository.getUserStats(userJid, scopeKey)?.coins
-      ?? repository.ensureUserRow(userJid, scopeKey, now).coins;
-    if (bal < fee) return { ok: false, reason: 'insufficient-funds', coins: bal, fee };
-
-    const lock = repository.applyGameCoinDelta({
-      userJid,
-      scopeKey,
-      delta: -fee,
-      game: 'flip',
-      cooldownMs: 0,
-      now,
-      reason: 'tournament-entry',
-    });
-    if (!lock.ok) return { ok: false, reason: lock.reason, coins: lock.coins };
-
-    const players = [...(open.players || []), userJid];
-    let t = {
-      ...open,
-      players,
-      pot: (open.pot || 0) + fee,
-      status: 'open',
-    };
-
-    if (players.length >= size) {
-      // bracket: semis + final with d20
-      const [p0, p1, p2, p3] = players;
-      const roll = () => rollInt(1, 20, random);
-      const s1a = roll();
-      const s1b = roll();
-      const s2a = roll();
-      const s2b = roll();
-      const w1 = s1a >= s1b ? p0 : p1;
-      const w2 = s2a >= s2b ? p2 : p3;
-      const f1 = roll();
-      const f2 = roll();
-      const winner = f1 >= f2 ? w1 : w2;
-      const pot = t.pot;
-      repository.addCoins({
-        userJid: winner,
-        scopeKey,
-        amount: pot,
-        now,
-        reason: 'tournament-win',
-      });
-      casinoRepository.recordStats({
-        userJid: winner,
-        scopeKey,
-        wagered: fee,
-        won: pot,
-        games: 1,
-        now,
-      });
-      for (const p of players) {
-        if (p !== winner) {
-          casinoRepository.recordStats({
-            userJid: p,
-            scopeKey,
-            wagered: fee,
-            lost: fee,
-            games: 1,
-            now,
-          });
+      if (open) {
+        fee = open.entryFee;
+        if (open.players.includes(userJid)) {
+          return { ok: false, reason: 'already-in', tournament: open };
         }
+      } else {
+        if (fee <= 0) fee = min;
+        if (fee < min || fee > max) return { ok: false, reason: 'invalid-amount', min, max };
+        open = casinoRepository.createTournament({ scopeKey, entryFee: fee, now });
       }
-      t = {
-        ...t,
-        status: 'done',
-        winnerJid: winner,
-        bracket: {
-          semi1: { a: p0, b: p1, aRoll: s1a, bRoll: s1b, winner: w1 },
-          semi2: { a: p2, b: p3, aRoll: s2a, bRoll: s2b, winner: w2 },
-          final: { a: w1, b: w2, aRoll: f1, bRoll: f2, winner },
-        },
+
+      const bal = repository.getUserStats(userJid, scopeKey)?.coins
+        ?? repository.ensureUserRow(userJid, scopeKey, now).coins;
+      if (bal < fee) return txRollback({ ok: false, reason: 'insufficient-funds', coins: bal, fee });
+
+      const lock = repository.applyGameCoinDelta({
+        userJid,
+        scopeKey,
+        delta: -fee,
+        game: 'flip',
+        cooldownMs: 0,
+        now,
+        reason: 'tournament-entry',
+        flowType: LEDGER_FLOW_TYPES.ESCROW_LOCK,
+      });
+      if (!lock.ok) return txRollback({ ok: false, reason: lock.reason, coins: lock.coins });
+
+      const players = [...(open.players || []), userJid];
+      let t = {
+        ...open,
+        players,
+        pot: (open.pot || 0) + fee,
+        status: 'open',
       };
+
+      if (players.length >= size) {
+        // bracket: semis + final with d20
+        const [p0, p1, p2, p3] = players;
+        const roll = () => rollInt(1, 20, random);
+        const s1a = roll();
+        const s1b = roll();
+        const s2a = roll();
+        const s2b = roll();
+        const w1 = s1a >= s1b ? p0 : p1;
+        const w2 = s2a >= s2b ? p2 : p3;
+        const f1 = roll();
+        const f2 = roll();
+        const winner = f1 >= f2 ? w1 : w2;
+        const pot = t.pot;
+        repository.addCoins({
+          userJid: winner,
+          scopeKey,
+          amount: pot,
+          now,
+          reason: 'tournament-win',
+          flowType: LEDGER_FLOW_TYPES.ESCROW_PAYOUT,
+          fromJid: 'escrow',
+        });
+        casinoRepository.recordStats({
+          userJid: winner,
+          scopeKey,
+          wagered: fee,
+          won: pot,
+          games: 1,
+          now,
+        });
+        for (const p of players) {
+          if (p !== winner) {
+            casinoRepository.recordStats({
+              userJid: p,
+              scopeKey,
+              wagered: fee,
+              lost: fee,
+              games: 1,
+              now,
+            });
+          }
+        }
+        t = {
+          ...t,
+          status: 'done',
+          winnerJid: winner,
+          bracket: {
+            semi1: { a: p0, b: p1, aRoll: s1a, bRoll: s1b, winner: w1 },
+            semi2: { a: p2, b: p3, aRoll: s2a, bRoll: s2b, winner: w2 },
+            final: { a: w1, b: w2, aRoll: f1, bRoll: f2, winner },
+          },
+        };
+        t = casinoRepository.saveTournament(t, now);
+        return {
+          ok: true,
+          started: true,
+          finished: true,
+          tournament: t,
+          winnerJid: winner,
+          pot,
+          fee,
+          coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
+        };
+      }
+
       t = casinoRepository.saveTournament(t, now);
       return {
         ok: true,
-        started: true,
-        finished: true,
+        started: false,
+        finished: false,
         tournament: t,
-        winnerJid: winner,
-        pot,
         fee,
+        need: size - players.length,
         coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
       };
-    }
-
-    t = casinoRepository.saveTournament(t, now);
-    return {
-      ok: true,
-      started: false,
-      finished: false,
-      tournament: t,
-      fee,
-      need: size - players.length,
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-    };
+    });
   }
 
   function tournamentStatus(scopeKey) {
@@ -1000,6 +1035,8 @@ export function createCasinoService({
         amount: entry,
         now,
         reason: 'bingo-refund',
+        flowType: LEDGER_FLOW_TYPES.ESCROW_REFUND,
+        fromJid: 'escrow',
       });
     }
   }
@@ -1032,10 +1069,16 @@ export function createCasinoService({
     const session = readBingoRoom(scopeKey);
     if (!session) return null;
     if (Number(session.expiresAt) < Number(now)) {
-      const fee = Number(session.state?.entryFee) || session.stake || 0;
-      refundBingoPlayers(scopeKey, session.state?.players, fee, now);
-      casinoRepository.deleteSession(session.id);
-      return null;
+      return withDbTransaction(() => {
+        const fresh = readBingoRoom(scopeKey);
+        if (!fresh || Number(fresh.expiresAt) >= Number(now)) {
+          return mapBingoRoom(fresh);
+        }
+        const fee = Number(fresh.state?.entryFee) || fresh.stake || 0;
+        refundBingoPlayers(scopeKey, fresh.state?.players, fee, now);
+        casinoRepository.deleteSession(fresh.id);
+        return null;
+      });
     }
     return mapBingoRoom(session);
   }
@@ -1079,114 +1122,154 @@ export function createCasinoService({
     now = Date.now(),
     mode = BINGO_MODES.FAST,
   }) {
-    const opts = bingoOpts(funConfig);
-    const happy = happyMult(scopeKey, now);
-    const resolved = resolveBingoRound(players, drawn, pot, { houseEdge: opts.houseEdge });
+    return withDbTransaction(() => {
+      const opts = bingoOpts(funConfig);
+      const happy = happyMult(scopeKey, now);
+      const resolved = resolveBingoRound(players, drawn, pot, { houseEdge: opts.houseEdge });
+      // Pote travado na custódia (soma das entradas). É o teto do que pode sair
+      // como escrow_payout; o resto do pagamento é emissão e o que sobra é sink.
+      const lockedPot = Math.max(0, Math.floor(Number(pot) || 0));
+      // Retenção efetivamente contabilizada pela casa (sink). Zero em reembolso
+      // integral e quando happy-hour paga todo o pote ou mais.
+      let houseCut = 0;
 
-    let results = resolved.results;
-    if (!resolved.refund && happy > 1) {
-      results = results.map((r) => {
-        if (r.payout <= 0) return r;
-        return { ...r, payout: Math.max(1, Math.floor(r.payout * happy)) };
-      });
-    }
-
-    if (resolved.refund) {
-      refundBingoPlayers(scopeKey, players, fee, now);
-      for (const p of players) {
-        const jid = String(p?.jid || '');
-        if (!jid) continue;
-        casinoRepository.recordStats({
-          userJid: jid,
-          scopeKey,
-          wagered: fee,
-          won: fee,
-          lost: 0,
-          games: 1,
-          now,
+      let results = resolved.results;
+      if (!resolved.refund && happy > 1) {
+        results = results.map((r) => {
+          if (r.payout <= 0) return r;
+          return { ...r, payout: Math.max(1, Math.floor(r.payout * happy)) };
         });
       }
-    } else {
-      for (const r of results) {
-        if (!r.jid) continue;
-        if (r.payout > 0) {
-          repository.addCoins({
-            userJid: r.jid,
+
+      if (resolved.refund) {
+        refundBingoPlayers(scopeKey, players, fee, now);
+        for (const p of players) {
+          const jid = String(p?.jid || '');
+          if (!jid) continue;
+          casinoRepository.recordStats({
+            userJid: jid,
             scopeKey,
-            amount: r.payout,
+            wagered: fee,
+            won: fee,
+            lost: 0,
+            games: 1,
             now,
-            reason: 'bingo-win',
           });
         }
-        casinoRepository.recordStats({
-          userJid: r.jid,
-          scopeKey,
-          wagered: fee,
-          won: r.payout > 0 ? r.payout : 0,
-          lost: r.payout > 0 ? 0 : fee,
-          games: 1,
-          now,
-        });
+      } else {
+        // ECON-AR-03: cada jogador travou `fee` no join (custódia). Só o valor
+        // travado pode sair como escrow_payout; pagamento ACIMA do pote
+        // (happy-hour) é moeda nova e entra como emission. Assim o ciclo fecha:
+        // escrow liberado == escrow travado e `minted` reflete o bônus real.
+        let escrowRemaining = lockedPot;
+        for (const r of results) {
+          if (!r.jid) continue;
+          const payout = Math.max(0, Math.floor(Number(r.payout) || 0));
+          const escrowPart = Math.min(payout, escrowRemaining);
+          const bonusPart = payout - escrowPart;
+          if (escrowPart > 0) {
+            repository.addCoins({
+              userJid: r.jid,
+              scopeKey,
+              amount: escrowPart,
+              now,
+              reason: 'bingo-win',
+              flowType: LEDGER_FLOW_TYPES.ESCROW_PAYOUT,
+              fromJid: 'escrow',
+            });
+          }
+          if (bonusPart > 0) {
+            repository.addCoins({
+              userJid: r.jid,
+              scopeKey,
+              amount: bonusPart,
+              now,
+              reason: 'bingo-happy-bonus',
+              flowType: LEDGER_FLOW_TYPES.EMISSION,
+            });
+          }
+          escrowRemaining -= escrowPart;
+          casinoRepository.recordStats({
+            userJid: r.jid,
+            scopeKey,
+            wagered: fee,
+            won: payout,
+            lost: payout < fee ? (fee - payout) : 0,
+            games: 1,
+            now,
+          });
+        }
+        // O que ficou na custódia e ninguém recebeu é receita da casa (house
+        // edge/arredondamento): libera do escrow e vira sink real. Sem excedente
+        // (pote integralmente pago) nenhuma linha é criada.
+        houseCut = escrowRemaining;
+        if (escrowRemaining > 0) {
+          repository.recordEscrowSink({
+            scopeKey,
+            amount: escrowRemaining,
+            reason: 'bingo-house-cut',
+            now,
+          });
+        }
       }
-    }
 
-    const session = readBingoRoom(scopeKey);
-    if (session?.id) casinoRepository.deleteSession(session.id);
+      const session = readBingoRoom(scopeKey);
+      if (session?.id) casinoRepository.deleteSession(session.id);
 
-    const houseCut = Math.max(0, Math.floor(Number(pot) || 0) - Math.floor(Number(resolved.netPot) || 0));
-    const playersOut = results.map((r) => {
-      const payout = Math.max(0, Math.floor(Number(r.payout) || 0));
-      // entrada já saiu no join; lucro real = payout - fee (perdedor: -fee)
-      const profit = resolved.refund ? 0 : payout - fee;
-      const coins = repository.getUserStats(r.jid, scopeKey)?.coins || 0;
+      const playersOut = results.map((r) => {
+        const payout = Math.max(0, Math.floor(Number(r.payout) || 0));
+        // entrada já saiu no join; lucro real = payout - fee (perdedor: -fee)
+        const profit = resolved.refund ? 0 : payout - fee;
+        const coins = repository.getUserStats(r.jid, scopeKey)?.coins || 0;
+        return {
+          jid: r.jid,
+          card: r.card,
+          full: r.full,
+          hasLine: r.hasLine,
+          lines: r.lines,
+          markedCount: r.markedCount,
+          payout,
+          fee,
+          profit,
+          coins,
+          cardText: formatBingoCard(r.card, drawn),
+        };
+      });
+
       return {
-        jid: r.jid,
-        card: r.card,
-        full: r.full,
-        hasLine: r.hasLine,
-        lines: r.lines,
-        markedCount: r.markedCount,
-        payout,
-        fee,
-        profit,
-        coins,
-        cardText: formatBingoCard(r.card, drawn),
+        ok: true,
+        finished: true,
+        classic: mode === BINGO_MODES.CLASSIC,
+        mode,
+        refund: resolved.refund,
+        tier: resolved.refund ? 'none' : resolved.tier,
+        drawn: Array.isArray(drawn) ? drawn : [],
+        pot,
+        netPot: resolved.netPot,
+        houseCut,
+        entryFee: fee,
+        happy,
+        players: playersOut,
+        winners: playersOut
+          .filter((r) => r.payout > 0)
+          .map((r) => ({
+            jid: r.jid,
+            payout: r.payout,
+            full: r.full,
+            profit: r.profit,
+            fee: r.fee,
+            coins: r.coins,
+          })),
+        losers: playersOut
+          .filter((r) => !resolved.refund && r.payout <= 0)
+          .map((r) => ({
+            jid: r.jid,
+            fee: r.fee,
+            profit: r.profit,
+            coins: r.coins,
+          })),
       };
     });
-
-    return {
-      ok: true,
-      finished: true,
-      classic: mode === BINGO_MODES.CLASSIC,
-      mode,
-      refund: resolved.refund,
-      tier: resolved.refund ? 'none' : resolved.tier,
-      drawn: Array.isArray(drawn) ? drawn : [],
-      pot,
-      netPot: resolved.netPot,
-      houseCut,
-      entryFee: fee,
-      happy,
-      players: playersOut,
-      winners: playersOut
-        .filter((r) => r.payout > 0)
-        .map((r) => ({
-          jid: r.jid,
-          payout: r.payout,
-          full: r.full,
-          profit: r.profit,
-          fee: r.fee,
-          coins: r.coins,
-        })),
-      losers: playersOut
-        .filter((r) => !resolved.refund && r.payout <= 0)
-        .map((r) => ({
-          jid: r.jid,
-          fee: r.fee,
-          profit: r.profit,
-          coins: r.coins,
-        })),
-    };
   }
 
   function runBingoGame({ scopeKey, room, funConfig = {}, now = Date.now() }) {
@@ -1230,196 +1313,205 @@ export function createCasinoService({
     now = Date.now(),
   }) {
     const opts = bingoOpts(funConfig);
-    let fee = Math.floor(Number(entryFee) || 0);
-    const running = getBingoSession(scopeKey, now);
-    if (running?.status === 'running') {
-      return { ok: false, reason: 'game-running', room: running };
-    }
-
-    let room = getOpenBingoRoom(scopeKey, now);
-    // modo clássico depreciado — sempre rápido
-    const mode = BINGO_MODES.FAST;
-    void modeInput;
-    void opts.defaultMode;
-
-    if (room) {
-      fee = room.entryFee;
-      if (room.players.some((p) => p.jid === userJid)) {
-        return { ok: false, reason: 'already-in', room };
+    return withDbTransaction(() => {
+      let fee = Math.floor(Number(entryFee) || 0);
+      const running = getBingoSession(scopeKey, now);
+      if (running?.status === 'running') {
+        return { ok: false, reason: 'game-running', room: running };
       }
-      if (room.players.length >= opts.size) {
-        return { ok: false, reason: 'room-full', room };
+
+      let room = getOpenBingoRoom(scopeKey, now);
+      // modo clássico depreciado — sempre rápido
+      const mode = BINGO_MODES.FAST;
+      void modeInput;
+      void opts.defaultMode;
+
+      if (room) {
+        fee = room.entryFee;
+        if (room.players.some((p) => p.jid === userJid)) {
+          return { ok: false, reason: 'already-in', room };
+        }
+        if (room.players.length >= opts.size) {
+          return { ok: false, reason: 'room-full', room };
+        }
+      } else {
+        if (fee <= 0) fee = opts.min;
+        if (fee < opts.min || fee > opts.max) {
+          return { ok: false, reason: 'invalid-amount', min: opts.min, max: opts.max };
+        }
       }
-    } else {
-      if (fee <= 0) fee = opts.min;
-      if (fee < opts.min || fee > opts.max) {
-        return { ok: false, reason: 'invalid-amount', min: opts.min, max: opts.max };
+
+      const bal = repository.getUserStats(userJid, scopeKey)?.coins
+        ?? repository.ensureUserRow(userJid, scopeKey, now).coins;
+      if (bal < fee) return { ok: false, reason: 'insufficient-funds', coins: bal, fee };
+
+      const lock = repository.applyGameCoinDelta({
+        userJid,
+        scopeKey,
+        delta: -fee,
+        game: 'flip',
+        cooldownMs: 0,
+        now,
+        reason: 'bingo-entry',
+        flowType: LEDGER_FLOW_TYPES.ESCROW_LOCK,
+      });
+      if (!lock.ok) return { ok: false, reason: lock.reason, coins: lock.coins };
+
+      const card = makeBingoCard(random, { poolMax: opts.poolMax });
+      const player = { jid: userJid, card };
+
+      if (!room) {
+        room = {
+          entryFee: fee,
+          pot: fee,
+          players: [player],
+          size: opts.size,
+          mode,
+          status: 'open',
+        };
+      } else {
+        room = {
+          ...room,
+          pot: room.pot + fee,
+          players: [...room.players, player],
+          size: opts.size,
+          mode: room.mode,
+          status: 'open',
+        };
       }
-    }
 
-    const bal = repository.getUserStats(userJid, scopeKey)?.coins
-      ?? repository.ensureUserRow(userJid, scopeKey, now).coins;
-    if (bal < fee) return { ok: false, reason: 'insufficient-funds', coins: bal, fee };
+      const remainingTtl = room.expiresAt
+        ? Math.max(30_000, Number(room.expiresAt) - now)
+        : opts.lobbyTtlMs;
 
-    const lock = repository.applyGameCoinDelta({
-      userJid,
-      scopeKey,
-      delta: -fee,
-      game: 'flip',
-      cooldownMs: 0,
-      now,
-      reason: 'bingo-entry',
-    });
-    if (!lock.ok) return { ok: false, reason: lock.reason, coins: lock.coins };
+      saveBingoRoom(scopeKey, room, room.id ? remainingTtl : opts.lobbyTtlMs, now);
+      room = getOpenBingoRoom(scopeKey, now);
 
-    const card = makeBingoCard(random, { poolMax: opts.poolMax });
-    const player = { jid: userJid, card };
-
-    if (!room) {
-      room = {
-        entryFee: fee,
-        pot: fee,
-        players: [player],
-        size: opts.size,
-        mode,
-        status: 'open',
+      const meta = {
+        myCard: card,
+        myCardText: formatBingoCard(card),
+        fee,
+        coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
       };
-    } else {
-      room = {
-        ...room,
-        pot: room.pot + fee,
-        players: [...room.players, player],
-        size: opts.size,
-        mode: room.mode,
-        status: 'open',
+
+      const auto = maybeAutoStartRoom({
+        scopeKey,
+        room,
+        funConfig,
+        now,
+        joinedMeta: meta,
+      });
+      if (auto) return auto;
+
+      return {
+        ok: true,
+        finished: false,
+        joined: true,
+        room,
+        need: Math.max(0, opts.size - (room?.players?.length || 0)),
+        minStart: opts.minPlayers,
+        ...meta,
       };
-    }
-
-    const remainingTtl = room.expiresAt
-      ? Math.max(30_000, Number(room.expiresAt) - now)
-      : opts.lobbyTtlMs;
-
-    saveBingoRoom(scopeKey, room, room.id ? remainingTtl : opts.lobbyTtlMs, now);
-    room = getOpenBingoRoom(scopeKey, now);
-
-    const meta = {
-      myCard: card,
-      myCardText: formatBingoCard(card),
-      fee,
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-    };
-
-    const auto = maybeAutoStartRoom({
-      scopeKey,
-      room,
-      funConfig,
-      now,
-      joinedMeta: meta,
     });
-    if (auto) return auto;
-
-    return {
-      ok: true,
-      finished: false,
-      joined: true,
-      room,
-      need: Math.max(0, opts.size - (room?.players?.length || 0)),
-      minStart: opts.minPlayers,
-      ...meta,
-    };
   }
 
   function startBingo({ userJid, scopeKey, funConfig = {}, now = Date.now() }) {
     const opts = bingoOpts(funConfig);
-    const session = getBingoSession(scopeKey, now);
-    if (!session) return { ok: false, reason: 'no-room' };
-    if (session.status === 'running') {
-      return { ok: false, reason: 'already-running', room: session };
-    }
-    if (session.status !== 'open') return { ok: false, reason: 'no-room' };
+    return withDbTransaction(() => {
+      const session = getBingoSession(scopeKey, now);
+      if (!session) return { ok: false, reason: 'no-room' };
+      if (session.status === 'running') {
+        return { ok: false, reason: 'already-running', room: session };
+      }
+      if (session.status !== 'open') return { ok: false, reason: 'no-room' };
 
-    const room = session;
-    if (!room.players.some((p) => p.jid === userJid)) {
-      return { ok: false, reason: 'not-in', room };
-    }
-    if (room.players.length < opts.minPlayers) {
+      const room = session;
+      if (!room.players.some((p) => p.jid === userJid)) {
+        return { ok: false, reason: 'not-in', room };
+      }
+      if (room.players.length < opts.minPlayers) {
+        return {
+          ok: false,
+          reason: 'need-players',
+          have: room.players.length,
+          need: opts.minPlayers,
+          room,
+        };
+      }
+
+      const finished = runBingoGame({ scopeKey, room, funConfig, now });
       return {
-        ok: false,
-        reason: 'need-players',
-        have: room.players.length,
-        need: opts.minPlayers,
-        room,
+        ...finished,
+        startedBy: userJid,
+        coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
       };
-    }
-
-    const finished = runBingoGame({ scopeKey, room, funConfig, now });
-    return {
-      ...finished,
-      startedBy: userJid,
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-    };
+    });
   }
 
   function leaveBingo({ userJid, scopeKey, now = Date.now() }) {
-    const session = getBingoSession(scopeKey, now);
-    if (!session) return { ok: false, reason: 'no-room' };
-    if (session.status === 'running') {
-      return { ok: false, reason: 'game-running', room: session };
-    }
-    const room = session.status === 'open' ? session : null;
-    if (!room) return { ok: false, reason: 'no-room' };
+    return withDbTransaction(() => {
+      const session = getBingoSession(scopeKey, now);
+      if (!session) return { ok: false, reason: 'no-room' };
+      if (session.status === 'running') {
+        return { ok: false, reason: 'game-running', room: session };
+      }
+      const room = session.status === 'open' ? session : null;
+      if (!room) return { ok: false, reason: 'no-room' };
 
-    const idx = room.players.findIndex((p) => p.jid === userJid);
-    if (idx < 0) return { ok: false, reason: 'not-in', room };
+      const idx = room.players.findIndex((p) => p.jid === userJid);
+      if (idx < 0) return { ok: false, reason: 'not-in', room };
 
-    const fee = room.entryFee;
-    const nextPlayers = room.players.filter((p) => p.jid !== userJid);
-    repository.addCoins({
-      userJid,
-      scopeKey,
-      amount: fee,
-      now,
-      reason: 'bingo-leave-refund',
-    });
+      const fee = room.entryFee;
+      const nextPlayers = room.players.filter((p) => p.jid !== userJid);
+      repository.addCoins({
+        userJid,
+        scopeKey,
+        amount: fee,
+        now,
+        reason: 'bingo-leave-refund',
+        flowType: LEDGER_FLOW_TYPES.ESCROW_REFUND,
+        fromJid: 'escrow',
+      });
 
-    if (nextPlayers.length === 0) {
-      const raw = readBingoRoom(scopeKey);
-      if (raw?.id) casinoRepository.deleteSession(raw.id);
+      if (nextPlayers.length === 0) {
+        const raw = readBingoRoom(scopeKey);
+        if (raw?.id) casinoRepository.deleteSession(raw.id);
+        return {
+          ok: true,
+          left: true,
+          closed: true,
+          fee,
+          coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
+        };
+      }
+
+      const remainingTtl = Math.max(30_000, Number(room.expiresAt) - now);
+      saveBingoRoom(
+        scopeKey,
+        {
+          id: room.id,
+          status: 'open',
+          mode: room.mode,
+          entryFee: fee,
+          pot: Math.max(0, room.pot - fee),
+          players: nextPlayers,
+          size: room.size,
+          balls: [],
+          drawn: [],
+        },
+        remainingTtl,
+        now
+      );
+
       return {
         ok: true,
         left: true,
-        closed: true,
+        closed: false,
         fee,
+        room: getOpenBingoRoom(scopeKey, now),
         coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
       };
-    }
-
-    const remainingTtl = Math.max(30_000, Number(room.expiresAt) - now);
-    saveBingoRoom(
-      scopeKey,
-      {
-        id: room.id,
-        status: 'open',
-        mode: room.mode,
-        entryFee: fee,
-        pot: Math.max(0, room.pot - fee),
-        players: nextPlayers,
-        size: room.size,
-        balls: [],
-        drawn: [],
-      },
-      remainingTtl,
-      now
-    );
-
-    return {
-      ok: true,
-      left: true,
-      closed: false,
-      fee,
-      room: getOpenBingoRoom(scopeKey, now),
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-    };
+    });
   }
 
   function bingoStatus(scopeKey, now = Date.now()) {

@@ -478,6 +478,7 @@ export function renderEdition(
   // espaço antes do limite + reticências.
   if (overBudget()) {
     fullText = hardTruncate(fullText, maxChars);
+    currentQuotes = currentQuotes.filter((q) => fullText.includes(`• ${q}`));
   }
 
   return finish(fullText, currentQuotes);

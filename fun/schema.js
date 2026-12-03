@@ -140,11 +140,21 @@ export function buildFunSchemaSql() {
       to_jid      TEXT    NOT NULL,
       amount      INTEGER NOT NULL,
       reason      TEXT    NOT NULL DEFAULT '',
+      flow_type   TEXT    NOT NULL DEFAULT '',
       created_at  INTEGER NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS ${ANALYTICS_SCHEMA}.idx_fun_coin_ledger_scope
       ON fun_coin_ledger(scope_key, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS ${ANALYTICS_SCHEMA}.fun_economy_idempotency (
+      scope_key       TEXT    NOT NULL,
+      operation       TEXT    NOT NULL,
+      idempotency_key TEXT    NOT NULL,
+      result_json     TEXT    NOT NULL DEFAULT '{}',
+      created_at      INTEGER NOT NULL,
+      PRIMARY KEY (scope_key, operation, idempotency_key)
+    );
 
     CREATE TABLE IF NOT EXISTS ${ANALYTICS_SCHEMA}.fun_transfer_idempotency (
       scope_key       TEXT    NOT NULL,
@@ -1981,6 +1991,59 @@ export function ensureFunSchema(db) {
     db.exec(
       `CREATE INDEX IF NOT EXISTS ${ANALYTICS_SCHEMA}.idx_fun_achievements_scope_id ON fun_achievements(scope_key, achievement_id, unlock_order)`
     );
+  }
+
+  // Migra coluna flow_type em fun_coin_ledger (S1 ledger semântico)
+  const ledgerCols = db.prepare(`PRAGMA ${ANALYTICS_SCHEMA}.table_info(fun_coin_ledger)`).all();
+  const ledgerNames = new Set(ledgerCols.map((c) => String(c.name || '')));
+  if (ledgerNames.size && !ledgerNames.has('flow_type')) {
+    execIgnoreDuplicateColumn(
+      `ALTER TABLE ${ANALYTICS_SCHEMA}.fun_coin_ledger ADD COLUMN flow_type TEXT NOT NULL DEFAULT ''`
+    );
+  }
+  if (ledgerNames.size) {
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS ${ANALYTICS_SCHEMA}.idx_fun_coin_ledger_scope_flow ON fun_coin_ledger(scope_key, flow_type, created_at DESC)`
+    );
+  }
+
+  // M2/ECON-AR-04 — série histórica de empates de blackjack ('bj-push').
+  //
+  // O baseline gravava 'bj-push' em DOIS caminhos distintos usando o MESMO
+  // reason, sem marcador causal na ledger:
+  //   (a) startBlackjack natural 21x21 → linha bj-push SEM `won` nas stats;
+  //   (b) standBlackjack push         → linha bj-push JÁ COM `won = stake`.
+  // Como as linhas são indistinguíveis (mesmo reason/amount/shape from-to),
+  // qualquer SUM heurístico creditaria `won` duas vezes em todo push de stand.
+  // Logo NÃO há backfill por aproximação: registramos apenas o corte temporal
+  // para que ranking/API sinalizem o histórico como parcialmente indeterminado.
+  try {
+    const BJ_PUSH_ACCOUNTING_KEY = 'bj-push-accounting-v1';
+    db.transaction(() => {
+      const already = db
+        .prepare(
+          `SELECT 1 AS found FROM ${ANALYTICS_SCHEMA}.fun_economy_idempotency
+           WHERE scope_key = '__global__' AND operation = 'migration' AND idempotency_key = ?`
+        )
+        .get(BJ_PUSH_ACCOUNTING_KEY);
+      if (already) return;
+
+      const ts = Date.now();
+      db.prepare(
+        `INSERT INTO ${ANALYTICS_SCHEMA}.fun_economy_idempotency
+         (scope_key, operation, idempotency_key, result_json, created_at)
+         VALUES ('__global__', 'migration', ?, ?, ?)`
+      ).run(
+        BJ_PUSH_ACCOUNTING_KEY,
+        JSON.stringify({
+          accountingSince: ts,
+          reason: 'legacy-bj-push-indeterminate',
+        }),
+        ts
+      );
+    })();
+  } catch {
+    // ignore — migration é best-effort e nunca deve impedir o schema de subir
   }
 
   const upsertMeta = db.prepare(`

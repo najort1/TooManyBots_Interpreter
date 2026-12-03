@@ -18,6 +18,9 @@ import fs from 'fs';
 import path from 'path';
 import http from 'http';
 import { fileURLToPath } from 'url';
+import { loadEnv } from '../env.js';
+
+loadEnv();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FUN_DIR = path.resolve(__dirname, '..');
@@ -49,7 +52,7 @@ const { ensureFunSchema } = await import('../schema.js');
 const { createFunAccountRepository } = await import('../db/funAccountRepository.js');
 const { createFunFactionRepository } = await import('../db/funFactionRepository.js');
 const { GAME_TYPES, GAME_METADATA } = await import('../games/gameManager.js');
-const { DEFAULT_GAME_TEST_KEY } = await import('../games/routes.js');
+const { TEST_GAME_SCOPE_KEY } = await import('../games/routes.js');
 const { resolveFunConfig, loadFunUserConfig } = await import('../config.js');
 const { getPublicBaseUrl } = await import('../utils/publicUrl.js');
 
@@ -75,7 +78,7 @@ if (['ctf', 'bandeira', 'grid', 'grid_ctf'].includes(argMode)) {
 const meta = GAME_METADATA[chosenGameType];
 
 // Escopo isolado exclusivo para testes locais (NUNCA usa grupos reais da whitelist para nao poluir nem enviar mensagens)
-const scopeKey = '120363020000000000@g.us';
+const scopeKey = TEST_GAME_SCOPE_KEY;
 
 const accountRepo = createFunAccountRepository({ getDatabase: getDb });
 const factionRepo = createFunFactionRepository({ getDatabase: getDb });
@@ -150,8 +153,14 @@ async function isServerRunning(port = 8790) {
 }
 
 const serverActive = await isServerRunning(8790);
-const isUsingDefaultKey = !process.env.FUN_GAME_TEST_KEY;
-const gameTestKey = String(process.env.FUN_GAME_TEST_KEY || DEFAULT_GAME_TEST_KEY).trim() || DEFAULT_GAME_TEST_KEY;
+const gameTestKey = String(process.env.FUN_GAME_TEST_KEY || '').trim();
+const dashboardApiKey = String(process.env.FUN_DASHBOARD_API_KEY || '').trim();
+
+if (!gameTestKey && !dashboardApiKey) {
+  console.error('\n[ERRO] Nenhuma chave de teste configurada no ambiente.');
+  console.error('   Configure FUN_GAME_TEST_KEY no seu arquivo .env antes de executar este script.\n');
+  process.exit(1);
+}
 
 if (!serverActive) {
   console.error('\n[ERRO] A API Fun nao esta rodando na porta 8790.');
@@ -159,25 +168,25 @@ if (!serverActive) {
   process.exit(1);
 }
 
-if (isUsingDefaultKey) {
-  console.log('[INFO] Usando chave mockada padrao para testes locais.');
-}
-
 let roomId = null;
 let gameLink = null;
 const publicBaseUrl = getPublicBaseUrl(funConfig);
+
+const authHeaders = gameTestKey
+  ? { 'X-Game-Test-Key': gameTestKey }
+  : { 'X-Api-Key': dashboardApiKey };
 
 try {
   const res = await fetch('http://127.0.0.1:8790/api/fun/games/create', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Game-Test-Key': gameTestKey,
+      ...authHeaders,
     },
     body: JSON.stringify({
       scopeKey,
       gameType: chosenGameType,
-      prize: 1000,
+      prize: 0,
       startInMinutes: 5,
       announce: false,
       isTest: true,
@@ -190,8 +199,7 @@ try {
     const cause = data.error || data.reason || `HTTP ${res.status}`;
     console.error(`\n[ERRO] A API Fun recusou criar a sala de teste (${cause}).`);
     if (cause === 'test_room_creation_forbidden') {
-      console.error('   Se a API Fun ja estava em execucao antes desta alteracao, reinicie o bot (`npm run fun`)');
-      console.error('   para carregar o suporte a chave mockada padrao de testes.\n');
+      console.error('   Verifique se FUN_GAME_TEST_KEY no .env coincide com a chave carregada pelo processo Fun.\n');
     } else {
       console.error('   Confirme que o processo Fun foi reiniciado apos atualizar o codigo.\n');
     }

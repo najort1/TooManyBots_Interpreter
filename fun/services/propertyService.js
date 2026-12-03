@@ -7,6 +7,7 @@ import {
   listProperties,
   securityLabel,
 } from '../shop/properties.js';
+import { runInTransaction, txRollback } from '../db/transaction.js';
 
 export function createPropertyService({
   repository,
@@ -34,7 +35,11 @@ export function createPropertyService({
   }
 
   function minHealth(funConfig = {}) {
-    return Math.max(0, Number(funConfig.propertyMinHealthToEarn) || 15);
+    const raw = funConfig.propertyMinHealthToEarn;
+    if (raw === undefined || raw === null || raw === '') return 15;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return 15;
+    return Math.min(100, Math.max(0, num));
   }
 
   function effectiveIncome(def, health, funConfig = {}) {
@@ -65,47 +70,50 @@ export function createPropertyService({
     const def = getProperty(propertyId);
     if (!def) return { ok: false, reason: 'unknown' };
 
-    const existing = propertyRepository.getByUserType(scopeKey, userJid, def.id);
-    if (existing) return { ok: false, reason: 'already-owned', def };
+    return runInTransaction([repository, propertyRepository], () => {
+      const existing = propertyRepository.getByUserType(scopeKey, userJid, def.id);
+      if (existing) return { ok: false, reason: 'already-owned', def };
 
-    const userMax = maxOwned(funConfig, userJid, scopeKey, now);
-    const count = propertyRepository.countByUser(scopeKey, userJid);
-    if (count >= userMax) {
-      return { ok: false, reason: 'max-owned', max: userMax, count };
-    }
+      const userMax = maxOwned(funConfig, userJid, scopeKey, now);
+      const count = propertyRepository.countByUser(scopeKey, userJid);
+      if (count >= userMax) {
+        return { ok: false, reason: 'max-owned', max: userMax, count };
+      }
 
-    const stats =
-      repository.getUserStats(userJid, scopeKey) ||
-      repository.ensureUserRow(userJid, scopeKey, now);
-    const coins = Number(stats.coins) || 0;
-    if (coins < def.cost) {
-      return { ok: false, reason: 'no-coins', need: def.cost, coins };
-    }
+      const stats =
+        repository.getUserStats(userJid, scopeKey) ||
+        repository.ensureUserRow(userJid, scopeKey, now);
+      const coins = Number(stats.coins) || 0;
+      if (coins < def.cost) {
+        return { ok: false, reason: 'no-coins', need: def.cost, coins };
+      }
 
-    repository.addCoins({
-      userJid,
-      scopeKey,
-      amount: -def.cost,
-      now,
-      reason: `property-buy:${def.id}`,
+      const debited = repository.addCoins({
+        userJid,
+        scopeKey,
+        amount: -def.cost,
+        now,
+        reason: `property-buy:${def.id}`,
+      });
+      if (!debited.ok) return txRollback({ ok: false, reason: 'spend-failed' });
+
+      const row = propertyRepository.insert({
+        scopeKey,
+        userJid,
+        propertyType: def.id,
+        health: 100,
+        bufferCoins: 0,
+        lastTickAt: now,
+        now,
+      });
+
+      return {
+        ok: true,
+        property: row,
+        def,
+        coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
+      };
     });
-
-    const row = propertyRepository.insert({
-      scopeKey,
-      userJid,
-      propertyType: def.id,
-      health: 100,
-      bufferCoins: 0,
-      lastTickAt: now,
-      now,
-    });
-
-    return {
-      ok: true,
-      property: row,
-      def,
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-    };
   }
 
   /**
@@ -127,32 +135,37 @@ export function createPropertyService({
     if (!enabled(funConfig)) return { ok: false, reason: 'disabled' };
     const def = getProperty(propertyId);
     if (!def) return { ok: false, reason: 'unknown' };
-    const row = propertyRepository.getByUserType(scopeKey, userJid, def.id);
-    if (!row) return { ok: false, reason: 'not-owned', def };
 
-    const baseRefund = Math.floor(def.cost * 0.5);
-    const bufferCoins = Math.max(0, Math.floor(Number(row.bufferCoins) || 0));
-    const refund = baseRefund + bufferCoins;
+    return runInTransaction([repository, propertyRepository], () => {
+      const row = propertyRepository.getByUserType(scopeKey, userJid, def.id);
+      if (!row) return { ok: false, reason: 'not-owned', def };
 
-    repository.addCoins({
-      userJid,
-      scopeKey,
-      amount: refund,
-      now,
-      reason: `property-sell:${def.id}`,
+      const baseRefund = Math.floor(def.cost * 0.5);
+      const bufferCoins = Math.max(0, Math.floor(Number(row.bufferCoins) || 0));
+      const refund = baseRefund + bufferCoins;
+
+      const deleted = propertyRepository.deleteProperty(row.id);
+      if (!deleted) return txRollback({ ok: false, reason: 'not-owned', def });
+
+      const credited = repository.addCoins({
+        userJid,
+        scopeKey,
+        amount: refund,
+        now,
+        reason: `property-sell:${def.id}`,
+      });
+      if (!credited.ok) return txRollback({ ok: false, reason: 'credit-failed' });
+
+      return {
+        ok: true,
+        property: row,
+        def,
+        refund,
+        baseRefund,
+        bufferCoins,
+        coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
+      };
     });
-
-    propertyRepository.deleteProperty(row.id);
-
-    return {
-      ok: true,
-      property: row,
-      def,
-      refund,
-      baseRefund,
-      bufferCoins,
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-    };
   }
 
   /**
@@ -191,56 +204,64 @@ export function createPropertyService({
 
   function collect({ userJid, scopeKey, funConfig = {}, now = Date.now() }) {
     if (!enabled(funConfig)) return { ok: false, reason: 'disabled' };
-    const { total, details } = propertyRepository.collectAllBuffers(scopeKey, userJid);
-    if (total <= 0) return { ok: false, reason: 'empty', total: 0 };
+    return runInTransaction([repository, propertyRepository], () => {
+      const { total, details } = propertyRepository.collectAllBuffers(scopeKey, userJid);
+      if (total <= 0) return { ok: false, reason: 'empty', total: 0 };
 
-    repository.addCoins({
-      userJid,
-      scopeKey,
-      amount: total,
-      now,
-      reason: 'property-collect',
+      const credited = repository.addCoins({
+        userJid,
+        scopeKey,
+        amount: total,
+        now,
+        reason: 'property-collect',
+      });
+      if (!credited.ok) return txRollback({ ok: false, reason: 'credit-failed', total: 0 });
+
+      return {
+        ok: true,
+        total,
+        details,
+        coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
+      };
     });
-
-    return {
-      ok: true,
-      total,
-      details,
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-    };
   }
 
   function repair({ userJid, scopeKey, propertyId, funConfig = {}, now = Date.now() }) {
     if (!enabled(funConfig)) return { ok: false, reason: 'disabled' };
     const def = getProperty(propertyId);
     if (!def) return { ok: false, reason: 'unknown' };
-    const row = propertyRepository.getByUserType(scopeKey, userJid, def.id);
-    if (!row) return { ok: false, reason: 'not-owned' };
-    if (row.health >= 99.5) return { ok: false, reason: 'full-health', property: row, def };
 
-    const cost = repairCost(def, row.health);
-    const stats =
-      repository.getUserStats(userJid, scopeKey) ||
-      repository.ensureUserRow(userJid, scopeKey, now);
-    if ((Number(stats.coins) || 0) < cost) {
-      return { ok: false, reason: 'no-coins', need: cost, coins: stats.coins };
-    }
+    return runInTransaction([repository, propertyRepository], () => {
+      const row = propertyRepository.getByUserType(scopeKey, userJid, def.id);
+      if (!row) return { ok: false, reason: 'not-owned' };
+      if (row.health >= 99.5) return { ok: false, reason: 'full-health', property: row, def };
 
-    repository.addCoins({
-      userJid,
-      scopeKey,
-      amount: -cost,
-      now,
-      reason: `property-repair:${def.id}`,
+      const cost = repairCost(def, row.health);
+      const stats =
+        repository.getUserStats(userJid, scopeKey) ||
+        repository.ensureUserRow(userJid, scopeKey, now);
+      if ((Number(stats.coins) || 0) < cost) {
+        return { ok: false, reason: 'no-coins', need: cost, coins: stats.coins };
+      }
+
+      const debited = repository.addCoins({
+        userJid,
+        scopeKey,
+        amount: -cost,
+        now,
+        reason: `property-repair:${def.id}`,
+      });
+      if (!debited.ok) return txRollback({ ok: false, reason: 'spend-failed' });
+
+      const updated = propertyRepository.setHealth(row.id, 100);
+      return {
+        ok: true,
+        cost,
+        property: updated,
+        def,
+        coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
+      };
     });
-    const updated = propertyRepository.setHealth(row.id, 100);
-    return {
-      ok: true,
-      cost,
-      property: updated,
-      def,
-      coins: repository.getUserStats(userJid, scopeKey)?.coins || 0,
-    };
   }
 
   /**

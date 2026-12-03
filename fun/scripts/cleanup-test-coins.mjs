@@ -1,8 +1,19 @@
 /**
- * Remove contas de teste (5000 coins, sem atividade) de um grupo.
- * Uso: node fun/scripts/cleanup-test-coins.mjs 120363390006674987
- *      node fun/scripts/cleanup-test-coins.mjs 120363390006674987 --dry-run
+ * Remove contas de fixture de teste em um grupo específico.
+ * Seguro por padrão: executa em modo preview (dry-run) e exige --group e --apply para deletar.
+ * Nunca usa heurística de saldo/atividade (ex.: coins=5000, xp=0, msgs=0).
+ *
+ * Seleção de alvos: SOMENTE `--jids` explícito do operador ou marcas do
+ * subsistema de fixtures no ledger de moedas (`reason = <marker>` /
+ * `reason = 'fixture:<marker>'`). `fun_user_profiles.raw_note` é escrito pelo
+ * próprio usuário via `/perfil set` e por isso NUNCA é usado como seletor.
+ *
+ * Uso:
+ *   node fun/scripts/cleanup-test-coins.mjs --group 120363390006674987@g.us
+ *   node fun/scripts/cleanup-test-coins.mjs --group 120363390006674987@g.us --apply
+ *   node fun/scripts/cleanup-test-coins.mjs --group 120363390006674987@g.us --jids 123@s.whatsapp.net --apply
  */
+
 import fs from 'fs';
 import path from 'path';
 import Database from 'better-sqlite3';
@@ -10,63 +21,143 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '../..');
-const groupArg = (process.argv[2] || '120363390006674987').replace(/@g\.us$/i, '');
-const dryRun = process.argv.includes('--dry-run');
-const scope = `${groupArg}@g.us`;
-const dbPath = path.join(root, 'data', 'fun', 'analytics.db');
 
-if (!fs.existsSync(dbPath)) {
-  console.error('DB não encontrada:', dbPath);
-  process.exit(1);
+export const DEFAULT_FIXTURE_MARKER = 'seed-test';
+
+export function normalizeGroupScope(rawGroup) {
+  const trimmed = String(rawGroup || '').trim();
+  if (!trimmed) return '';
+  return trimmed.includes('@') ? trimmed : `${trimmed}@g.us`;
 }
 
-const db = new Database(dbPath);
+export function parseTestCoinsArgs(argv = []) {
+  const args = {
+    group: '',
+    apply: false,
+    fixtureMarker: DEFAULT_FIXTURE_MARKER,
+    jids: [],
+    dbPath: path.join(root, 'data', 'fun', 'analytics.db'),
+  };
 
-const targets = db
-  .prepare(
-    `SELECT user_jid, coins, xp, level, message_count
-     FROM fun_user_stats
-     WHERE scope_key = ?
-       AND coins = 5000
-       AND COALESCE(xp, 0) = 0
-       AND COALESCE(message_count, 0) = 0
-     ORDER BY user_jid`
-  )
-  .all(scope);
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '--apply' || token === '--execute') {
+      args.apply = true;
+    } else if (token === '--dry-run' || token === '--preview') {
+      args.apply = false;
+    } else if (token === '--group' && argv[i + 1]) {
+      args.group = normalizeGroupScope(argv[++i]);
+    } else if (token.startsWith('--group=')) {
+      args.group = normalizeGroupScope(token.slice('--group='.length));
+    } else if (token === '--fixture-marker' && argv[i + 1]) {
+      args.fixtureMarker = String(argv[++i]).trim();
+    } else if (token.startsWith('--fixture-marker=')) {
+      args.fixtureMarker = String(token.slice('--fixture-marker='.length)).trim();
+    } else if (token === '--jids' && argv[i + 1]) {
+      args.jids.push(
+        ...String(argv[++i])
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+    } else if (token.startsWith('--jids=')) {
+      args.jids.push(
+        ...String(token.slice('--jids='.length))
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+    } else if (token === '--db' && argv[i + 1]) {
+      args.dbPath = path.resolve(String(argv[++i]).trim());
+    } else if (token.startsWith('--db=')) {
+      args.dbPath = path.resolve(String(token.slice('--db='.length)).trim());
+    } else if (!token.startsWith('--') && !args.group) {
+      args.group = normalizeGroupScope(token);
+    }
+  }
 
-console.log(`Grupo: ${scope}`);
-console.log(`Alvos (5000c · 0xp · 0msgs): ${targets.length}`);
-for (const t of targets) {
-  console.log(`  ${t.user_jid}  coins=${t.coins}`);
+  args.jids = [...new Set(args.jids)];
+  return args;
 }
 
-if (!targets.length) {
-  console.log('Nada a limpar.');
-  db.close();
-  process.exit(0);
+function tableExists(db, tableName) {
+  try {
+    return Boolean(
+      db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`).get(tableName)
+    );
+  } catch {
+    return false;
+  }
 }
 
-if (dryRun) {
-  console.log('[dry-run] nenhuma alteração.');
-  db.close();
-  process.exit(0);
+/**
+ * JIDs alvo da limpeza (somente fontes não controláveis pelo usuário final):
+ * `--jids` do operador ou `fun_coin_ledger.reason` escrito pelo fixture.
+ */
+export function findCoinFixtureJids(db, { scopeKey, fixtureMarker = DEFAULT_FIXTURE_MARKER, jids = [] }) {
+  const found = new Set(jids.map((j) => String(j).trim()).filter(Boolean));
+  const marker = String(fixtureMarker || '').trim();
+
+  if (marker && tableExists(db, 'fun_coin_ledger')) {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT to_jid AS jid
+         FROM fun_coin_ledger
+         WHERE scope_key = ? AND (reason = ? OR reason = ?)
+           AND to_jid IS NOT NULL AND to_jid != ''`
+      )
+      .all(scopeKey, marker, `fixture:${marker}`);
+    for (const r of rows) found.add(r.jid);
+  }
+
+  return [...found].sort();
 }
 
-const jids = targets.map((t) => t.userJid || t.user_jid);
-const placeholders = jids.map(() => '?').join(',');
+export function runCleanupTestCoins(
+  db,
+  { group, apply = false, fixtureMarker = DEFAULT_FIXTURE_MARKER, jids = [] } = {}
+) {
+  const scopeKey = normalizeGroupScope(group);
+  if (!scopeKey) {
+    throw new Error('Escopo obrigatório ausente: informe --group <groupJid>.');
+  }
+  const marker = String(fixtureMarker || '').trim();
+  if (!marker && (!jids || jids.length === 0)) {
+    throw new Error('Critério de fixture obrigatório: informe --fixture-marker ou --jids.');
+  }
 
-const run = db.transaction(() => {
-  const deleted = {};
+  const targetJids = findCoinFixtureJids(db, { scopeKey, fixtureMarker: marker, jids });
+  if (targetJids.length === 0) {
+    return {
+      mode: apply ? 'apply' : 'preview',
+      scopeKey,
+      targets: [],
+      deleted: {},
+    };
+  }
 
-  // stats (ranking coins/xp)
-  deleted.stats = db
-    .prepare(
-      `DELETE FROM fun_user_stats
-       WHERE scope_key = ? AND user_jid IN (${placeholders})`
-    )
-    .run(scope, ...jids).changes;
+  const placeholders = targetJids.map(() => '?').join(',');
+  const targets = tableExists(db, 'fun_user_stats')
+    ? db
+        .prepare(
+          `SELECT user_jid, coins, xp, level, message_count
+           FROM fun_user_stats
+           WHERE scope_key = ? AND user_jid IN (${placeholders})
+           ORDER BY user_jid`
+        )
+        .all(scopeKey, ...targetJids)
+    : targetJids.map((user_jid) => ({ user_jid }));
 
-  // ledger / efeitos / inventário / stocks se existirem
+  if (!apply) {
+    return {
+      mode: 'preview',
+      scopeKey,
+      targetJids,
+      targets,
+      deleted: {},
+    };
+  }
+
   const optional = [
     'fun_coin_ledger',
     'fun_user_effects',
@@ -81,55 +172,85 @@ const run = db.transaction(() => {
     'fun_user_prefs',
   ];
 
-  for (const table of optional) {
-    try {
-      const cols = db.prepare(`PRAGMA table_info(${table})`).all();
-      const names = new Set(cols.map((c) => c.name));
-      if (!names.has('user_jid') || !names.has('scope_key')) {
-        // ledger uses from_jid/to_jid
-        if (table === 'fun_coin_ledger' && names.has('scope_key')) {
-          deleted[table] = db
+  const deleted = db.transaction(() => {
+    const out = {};
+
+    if (tableExists(db, 'fun_user_stats')) {
+      out.stats = db
+        .prepare(
+          `DELETE FROM fun_user_stats
+           WHERE scope_key = ? AND user_jid IN (${placeholders})`
+        )
+        .run(scopeKey, ...targetJids).changes;
+    }
+
+    for (const table of optional) {
+      if (!tableExists(db, table)) continue;
+      try {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+        const names = new Set(cols.map((c) => c.name));
+        if (!names.has('scope_key')) continue;
+        if (table === 'fun_coin_ledger' && names.has('from_jid') && names.has('to_jid')) {
+          out[table] = db
             .prepare(
               `DELETE FROM fun_coin_ledger
                WHERE scope_key = ?
                  AND (from_jid IN (${placeholders}) OR to_jid IN (${placeholders}))`
             )
-            .run(scope, ...jids, ...jids).changes;
+            .run(scopeKey, ...targetJids, ...targetJids).changes;
+        } else if (names.has('user_jid')) {
+          out[table] = db
+            .prepare(
+              `DELETE FROM ${table}
+               WHERE scope_key = ? AND user_jid IN (${placeholders})`
+            )
+            .run(scopeKey, ...targetJids).changes;
         }
-        continue;
+      } catch (e) {
+        out[table] = `skip:${e.message}`;
       }
-      deleted[table] = db
-        .prepare(
-          `DELETE FROM ${table}
-           WHERE scope_key = ? AND user_jid IN (${placeholders})`
-        )
-        .run(scope, ...jids).changes;
-    } catch (e) {
-      // tabela pode não existir
-      deleted[table] = `skip:${e.message}`;
     }
-  }
 
-  return deleted;
-});
+    return out;
+  })();
 
-const result = run();
-console.log('Removido:', result);
-
-const top = db
-  .prepare(
-    `SELECT user_jid, coins, xp, message_count
-     FROM fun_user_stats
-     WHERE scope_key = ?
-     ORDER BY coins DESC
-     LIMIT 5`
-  )
-  .all(scope);
-
-console.log('\nNovo top coins:');
-for (const r of top) {
-  console.log(`  ${r.coins}\t${r.user_jid}\txp=${r.xp}\tmsgs=${r.message_count}`);
+  return {
+    mode: 'apply',
+    scopeKey,
+    targetJids,
+    targets,
+    deleted,
+  };
 }
 
-db.close();
-console.log(dryRun ? 'dry-run ok' : 'OK — ranking limpo.');
+const isMain =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  const args = parseTestCoinsArgs(process.argv.slice(2));
+  if (!args.group) {
+    console.error('Uso: node fun/scripts/cleanup-test-coins.mjs --group <groupJid> [--apply] [--fixture-marker seed-test] [--jids a,b] [--db path]');
+    process.exit(1);
+  }
+  if (!fs.existsSync(args.dbPath)) {
+    console.error('DB não encontrada:', args.dbPath);
+    process.exit(1);
+  }
+
+  const db = new Database(args.dbPath);
+  try {
+    const res = runCleanupTestCoins(db, args);
+    console.log(`[${res.mode}] Grupo: ${res.scopeKey}`);
+    console.log(`Alvos de fixture: ${res.targetJids?.length ?? 0}`);
+    for (const t of res.targets) {
+      console.log(`  ${t.user_jid}  coins=${t.coins ?? '?'}`);
+    }
+    if (res.mode === 'preview') {
+      console.log('[preview] Nenhuma alteração realizada. Use --apply para remover.');
+    } else {
+      console.log('Removido:', res.deleted);
+    }
+  } finally {
+    db.close();
+  }
+}

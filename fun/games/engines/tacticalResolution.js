@@ -40,6 +40,7 @@ export const GOLPE_CONSTANTS = Object.freeze({
     ponte: 3,
   }),
   DEFAULT_AFK_ROUTE: 'floresta',
+  SMALLER_TEAM_BONUS: 1,
   // Em 3v2 estrutural: o time menor ataca 4 das 6 rodadas (rodadas 0, 2, 3, 5) e o maior 2 (rodadas 1, 4)
   UNEVEN_3V2_STRUCTURE: Object.freeze({
     SMALLER_ATTACK_ROUNDS: Object.freeze([0, 2, 3, 5]),
@@ -220,7 +221,8 @@ export function resolveColinas(votes = [], state = {}) {
  * @param {{
  *   teamIds?: string[],
  *   teamsCount?: Record<string, number>,
- *   smallerTeamId?: string|null
+ *   smallerTeamId?: string|null,
+ *   bonus?: number
  * }} options
  * @returns {{
  *   attackingTeamId: string,

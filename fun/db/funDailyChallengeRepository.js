@@ -126,16 +126,16 @@ export function createFunDailyChallengeRepository({ getDatabase = getDb } = {}) 
   function completeChallenge(id, userJid, rewardType, rewardValue, solveTimeSec, now = Date.now()) {
     ensureSchema();
     const db = getDatabase();
-    return db
+    const res = db
       .prepare(
         `UPDATE ${ANALYTICS_SCHEMA}.fun_daily_challenges
-           SET status = 'completed',
-               completed_at = ?,
-               completed_by_jid = ?,
-               solve_time_sec = ?,
-               reward_type = ?,
-               reward_value = ?
-         WHERE id = ? AND status = 'active'`
+            SET status = 'completed',
+                completed_at = ?,
+                completed_by_jid = ?,
+                solve_time_sec = ?,
+                reward_type = ?,
+                reward_value = ?
+          WHERE id = ? AND status = 'active'`
       )
       .run(
         Number(now) || Date.now(),
@@ -145,6 +145,11 @@ export function createFunDailyChallengeRepository({ getDatabase = getDb } = {}) 
         Number(rewardValue) || 0,
         Number(id) || 0
       );
+    return {
+      changes: res.changes,
+      lastInsertRowid: res.lastInsertRowid,
+      completed: res.changes === 1,
+    };
   }
 
   /** Marca como expirado (sem acerto). */
@@ -516,5 +521,6 @@ export function createFunDailyChallengeRepository({ getDatabase = getDb } = {}) 
     getFastestLeaderboard,
     getWinsLeaderboard,
     getStats,
+    getDatabase,
   };
 }

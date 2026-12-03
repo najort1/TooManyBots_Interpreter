@@ -552,7 +552,24 @@ function festiveBadge(ctx, theme, padX, y) {
 }
 
 /**
+ * Corta texto para caber na largura disponível (mede com a fonte já setada no
+ * ctx). Usado na ressalva de rodapé: a linha nunca estoura o card.
+ */
+function truncateToWidth(ctx, text, maxWidth) {
+  const value = String(text || '');
+  if (!value) return '';
+  if (ctx.measureText(value).width <= maxWidth) return value;
+  let out = value;
+  while (out.length > 1 && ctx.measureText(`${out}…`).width > maxWidth) {
+    out = out.slice(0, -1);
+  }
+  return `${out}…`;
+}
+
+/**
  * Placar colorido por comando + festa.
+ * `footerNote` acrescenta uma segunda linha curta de rodapé (ressalva), com
+ * bloco próprio — não sobrepõe o rodapé normal nem quebra o layout.
  */
 export function renderLeaderboardPng({
   title,
@@ -562,6 +579,7 @@ export function renderLeaderboardPng({
   yourTotal = null,
   yourExtra = '',
   footer = '',
+  footerNote = '',
   nowMs = Date.now(),
 } = {}) {
   const commandId =
@@ -574,11 +592,14 @@ export function renderLeaderboardPng({
   const rows = Math.min(10, Math.max(entries.length, 1));
   const headerBlock = 110;
   const colHead = 34;
-  const footerBlock = 56;
+  const noteLine = String(footerNote || '').trim();
+  const footerBlock = noteLine ? 82 : 56;
   const height = 32 + headerBlock + colHead + rows * rowH + footerBlock + 24;
 
   const { canvas, ctx } = createSurface(width, height, t.canvas);
   const { padX, padTop, contentW, m } = drawShell(ctx, width, height, t);
+  // Largura útil da coluna NOME: offset do nome (64) + coluna de valor (110) + folga.
+  const nameColumnW = contentW - 190;
   drawAtmosphere(ctx, width, height, t, m);
 
   // glyph + título
@@ -633,7 +654,16 @@ export function renderLeaderboardPng({
 
       const rank = entry.rank || idx + 1;
       const midY = y + 32;
-      const name = shortName(entry.displayName, entry.userJid, 26);
+      // ECON-AR-04: o glifo de histórico parcial é desenhado SEPARADO do nome —
+      // nome longo truncado não pode engolir o aviso. Só nesse caso medimos e
+      // reservamos espaço; sem `historicalPartial` o layout fica idêntico.
+      const partialMark = entry.historicalPartial ? '†' : '';
+      let name = shortName(entry.displayName, entry.userJid, 26);
+      if (partialMark) {
+        ctx.font = `600 16px ${FONT}`;
+        const reserve = ctx.measureText(`${partialMark} `).width + 4;
+        name = truncateToWidth(ctx, name, nameColumnW - reserve);
+      }
       let color = medalColor(t, rank);
 
       if (commandId === 'casino' && entry.profit != null) {
@@ -653,6 +683,10 @@ export function renderLeaderboardPng({
       ctx.fillStyle = t.text;
       ctx.font = `600 16px ${FONT}`;
       ctx.fillText(name, padX + 64, midY);
+      if (partialMark) {
+        ctx.fillStyle = t.accent2 || t.accent || t.muted;
+        ctx.fillText(partialMark, padX + 64 + ctx.measureText(name).width + 6, midY);
+      }
 
       ctx.textAlign = 'right';
       ctx.font = `600 15px ${FONT_MONO}`;
@@ -698,11 +732,22 @@ export function renderLeaderboardPng({
         ? `Você · ${yourExtra}`
         : '');
 
+  if (footerLine || noteLine) {
+    drawTicketDivider(ctx, padX, height - footerBlock, contentW, t);
+  }
   if (footerLine) {
-    drawTicketDivider(ctx, padX, height - 56, contentW, t);
     ctx.fillStyle = t.muted;
     ctx.font = `500 13px ${FONT}`;
-    ctx.fillText(footerLine, padX, height - 32);
+    ctx.fillText(footerLine, padX, height - footerBlock + 24);
+  }
+  if (noteLine) {
+    ctx.fillStyle = t.accent2 || t.accent || t.muted;
+    ctx.font = `600 12px ${FONT}`;
+    ctx.fillText(
+      truncateToWidth(ctx, noteLine, contentW),
+      padX,
+      height - footerBlock + 48
+    );
   }
 
   return toPngBuffer(canvas);

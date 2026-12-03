@@ -36,12 +36,7 @@ export function createFunBountyRepository({ getDatabase = getDb } = {}) {
     return getBounty(id);
   }
 
-  function getBounty(id) {
-    ensureSchema();
-    const row = getDatabase()
-      .prepare(`SELECT * FROM ${ANALYTICS_SCHEMA}.fun_bounties WHERE id = ?`)
-      .get(String(id || ''));
-
+  function mapBountyRow(row) {
     if (!row) return null;
     return {
       id: String(row.id || ''),
@@ -56,6 +51,45 @@ export function createFunBountyRepository({ getDatabase = getDb } = {}) {
       createdAt: Number(row.created_at) || 0,
       resolvedAt: Number(row.resolved_at) || 0,
     };
+  }
+
+  function getBounty(id) {
+    ensureSchema();
+    const row = getDatabase()
+      .prepare(`SELECT * FROM ${ANALYTICS_SCHEMA}.fun_bounties WHERE id = ?`)
+      .get(String(id || ''));
+
+    return mapBountyRow(row);
+  }
+
+  function findActiveBountiesByQuery({ scopeKey, query, now = Date.now(), limit = 5 }) {
+    ensureSchema();
+    const s = String(scopeKey || '').trim();
+    const q = String(query || '').trim();
+    if (!s || !q) return [];
+
+    const maxRows = Math.max(1, Math.floor(Number(limit) || 5));
+    const escaped = q.replace(/[\\%_]/g, '\\$&');
+    const withPrefix = q.startsWith('bounty_') ? q : `bounty_${q}`;
+    const escapedWithPrefix = withPrefix.replace(/[\\%_]/g, '\\$&');
+
+    return getDatabase()
+      .prepare(
+        `SELECT * FROM ${ANALYTICS_SCHEMA}.fun_bounties
+         WHERE scope_key = ?
+           AND status = 'open'
+           AND expires_at > ?
+           AND (
+             id = ?
+             OR id = ?
+             OR id LIKE ? ESCAPE '\\'
+             OR id LIKE ? ESCAPE '\\'
+           )
+         ORDER BY created_at DESC, id ASC
+         LIMIT ?`
+      )
+      .all(s, now, q, withPrefix, `${escaped}%`, `${escapedWithPrefix}%`, maxRows)
+      .map(mapBountyRow);
   }
 
   function getActiveBountiesForTarget(scopeKey, targetJid, now = Date.now()) {
@@ -171,8 +205,10 @@ export function createFunBountyRepository({ getDatabase = getDb } = {}) {
   }
 
   return {
+    getDatabase,
     createBounty,
     getBounty,
+    findActiveBountiesByQuery,
     getActiveBountiesForTarget,
     listActiveBounties,
     claimBounty,

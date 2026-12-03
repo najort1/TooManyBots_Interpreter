@@ -127,26 +127,23 @@ export function createFunMarketRepository({ getDatabase = getDb } = {}) {
     const s = String(scopeKey || '');
     const ts = Number(now) || Date.now();
     const db = getDatabase();
-    const upsert = db.prepare(
-      `INSERT INTO ${ANALYTICS_SCHEMA}.fun_market_prices
+    const priceIns = db.prepare(
+      `INSERT OR IGNORE INTO ${ANALYTICS_SCHEMA}.fun_market_prices
        (scope_key, item_id, price, previous_price, trend, last_event_id, updated_at)
-       VALUES (?, ?, ?, ?, 'flat', '', ?)
-       ON CONFLICT(scope_key, item_id) DO UPDATE SET
-         price = excluded.price,
-         previous_price = CASE WHEN ${ANALYTICS_SCHEMA}.fun_market_prices.price = excluded.price
-           THEN ${ANALYTICS_SCHEMA}.fun_market_prices.previous_price
-           ELSE ${ANALYTICS_SCHEMA}.fun_market_prices.price END,
-         updated_at = excluded.updated_at`
+       VALUES (?, ?, ?, ?, 'flat', '', ?)`
     );
     const stockIns = db.prepare(
       `INSERT OR IGNORE INTO ${ANALYTICS_SCHEMA}.fun_market_stock
        (scope_key, item_id, stock, updated_at)
        VALUES (?, ?, ?, ?)`
     );
-    for (const item of COLLECTIBLES) {
-      upsert.run(s, item.id, item.basePrice, item.basePrice, ts);
-      stockIns.run(s, item.id, Math.max(0, Math.floor(Number(item.stockMax) || 0)), ts);
-    }
+    const tx = db.transaction(() => {
+      for (const item of COLLECTIBLES) {
+        priceIns.run(s, item.id, item.basePrice, item.basePrice, ts);
+        stockIns.run(s, item.id, Math.max(0, Math.floor(Number(item.stockMax) || 0)), ts);
+      }
+    });
+    tx();
   }
 
   function getStock(scopeKey, itemId) {
@@ -188,20 +185,14 @@ export function createFunMarketRepository({ getDatabase = getDb } = {}) {
     const db = getDatabase();
     const s = String(scopeKey || '');
     const id = String(itemId || '');
-    const row = db
+    const res = db
       .prepare(
-        `SELECT stock FROM ${ANALYTICS_SCHEMA}.fun_market_stock
-         WHERE scope_key = ? AND item_id = ?`
+        `UPDATE ${ANALYTICS_SCHEMA}.fun_market_stock
+         SET stock = stock - 1, updated_at = ?
+         WHERE scope_key = ? AND item_id = ? AND stock > 0`
       )
-      .get(s, id);
-    const stock = Number(row?.stock) || 0;
-    if (stock <= 0) return false;
-    db.prepare(
-      `UPDATE ${ANALYTICS_SCHEMA}.fun_market_stock
-       SET stock = stock - 1, updated_at = ?
-       WHERE scope_key = ? AND item_id = ? AND stock > 0`
-    ).run(Number(now) || Date.now(), s, id);
-    return true;
+      .run(Number(now) || Date.now(), s, id);
+    return res.changes > 0;
   }
 
   function getPrice(scopeKey, itemId) {
@@ -555,11 +546,12 @@ export function createFunMarketRepository({ getDatabase = getDb } = {}) {
 
   function closeListing(id, status = 'sold') {
     ensureSchema();
-    getDatabase()
+    const res = getDatabase()
       .prepare(
-        `UPDATE ${ANALYTICS_SCHEMA}.fun_bazaar_listings SET status = ? WHERE id = ?`
+        `UPDATE ${ANALYTICS_SCHEMA}.fun_bazaar_listings SET status = ? WHERE id = ? AND status = 'open'`
       )
       .run(String(status || 'sold'), String(id || ''));
+    if (res.changes <= 0) return null;
     return getListing(id);
   }
 
@@ -760,6 +752,7 @@ export function createFunMarketRepository({ getDatabase = getDb } = {}) {
   }
 
   return {
+    getDatabase,
     listPriceInvariants,
     getMeta,
     setMeta,

@@ -111,16 +111,49 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
     };
   }
 
-  async function getGroupMembers(sock, groupJid, funConfig = {}) {
+  async function getGroupMembers(sock, groupJid, funConfig = {}, { forceRefresh = false } = {}) {
     const g = String(groupJid || '').trim();
-    const ttl = getTtl(funConfig);
-    const hit = cache.get(g);
-    if (hit && Date.now() - hit.at < ttl) {
-      return { set: hit.set, name: hit.name, cached: true };
+    if (!forceRefresh) {
+      const ttl = getTtl(funConfig);
+      const hit = cache.get(g);
+      if (hit && Date.now() - hit.at < ttl) {
+        return { set: hit.set, name: hit.name, cached: true };
+      }
     }
-    const data = await fetchGroup(sock, g);
-    cache.set(g, { ...data, at: Date.now() });
-    return { ...data, cached: false };
+    try {
+      const data = await fetchGroup(sock, g);
+      cache.set(g, { ...data, at: Date.now() });
+      return { ...data, cached: false };
+    } catch (err) {
+      if (forceRefresh) {
+        cache.delete(g);
+      }
+      throw err;
+    }
+  }
+
+  async function verifyGroupMember({
+    sock,
+    groupJid,
+    userJid,
+    funConfig = {},
+    forceRefresh = true,
+  }) {
+    const g = String(groupJid || '').trim();
+    const u = String(userJid || '').trim();
+    if (!g.endsWith('@g.us') || !u || !sock) {
+      return { ok: false, isMember: false, reason: 'groupMetadata-failed' };
+    }
+    try {
+      const { set, name } = await getGroupMembers(sock, g, funConfig, { forceRefresh });
+      return {
+        ok: true,
+        isMember: participantMatches(set, u),
+        name,
+      };
+    } catch {
+      return { ok: false, isMember: false, reason: 'groupMetadata-failed' };
+    }
   }
 
   /**
@@ -132,6 +165,7 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
     userJid,
     whitelistJids = [],
     funConfig = {},
+    forceRefresh = false,
   }) {
     const list = Array.isArray(whitelistJids) ? whitelistJids : [...(whitelistJids || [])];
     const out = [];
@@ -139,7 +173,7 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
       const jid = String(g || '').trim();
       if (!jid.endsWith('@g.us')) continue;
       try {
-        const { set, name } = await getGroupMembers(sock, jid, funConfig);
+        const { set, name } = await getGroupMembers(sock, jid, funConfig, { forceRefresh });
         if (participantMatches(set, userJid)) {
           out.push({ jid, name });
         }
@@ -164,6 +198,7 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
     funConfig = {},
     preferredScopeKey = '',
     lastGroupJid = '',
+    forceRefresh = false,
   }) {
     const whitelist = Array.isArray(funConfig.groupWhitelistJids)
       ? funConfig.groupWhitelistJids
@@ -182,18 +217,54 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
       return { ok: false, reason: 'no-socket', groups: [] };
     }
 
+    const preferred = String(preferredScopeKey || '').trim();
+    const whitelistSet = new Set(
+      whitelist.map((g) => String(g || '').trim()).filter((g) => g.endsWith('@g.us'))
+    );
+
+    if (forceRefresh && preferred && whitelistSet.has(preferred)) {
+      const check = await verifyGroupMember({
+        sock,
+        groupJid: preferred,
+        userJid,
+        funConfig,
+        forceRefresh: true,
+      });
+      if (!check.ok) {
+        return { ok: false, reason: 'membership-check-failed', groups: [] };
+      }
+      if (check.isMember) {
+        const groups = await listUserMemberships({
+          sock,
+          userJid,
+          whitelistJids: whitelist,
+          funConfig,
+          forceRefresh: false,
+        });
+        if (!groups.some((g) => g.jid === preferred)) {
+          groups.unshift({ jid: preferred, name: check.name });
+        }
+        return {
+          ok: true,
+          scopeKey: preferred,
+          groups,
+          source: 'preferred',
+        };
+      }
+    }
+
     const groups = await listUserMemberships({
       sock,
       userJid,
       whitelistJids: whitelist,
       funConfig,
+      forceRefresh,
     });
 
     if (groups.length === 0) {
       return { ok: false, reason: 'not-member', groups: [] };
     }
 
-    const preferred = String(preferredScopeKey || '').trim();
     if (preferred && groups.some(g => g.jid === preferred)) {
       return {
         ok: true,
@@ -231,6 +302,7 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
 
   return {
     getGroupMembers,
+    verifyGroupMember,
     listUserMemberships,
     resolveDmScope,
     participantMatches,
