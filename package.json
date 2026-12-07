@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
-    "baileys": "7.0.2",
+    "baileys": "7.1.1",
     "better-sqlite3": "^12.11.1",
     "inquirer": "^9.2.20",
     "pino": "^8.19.0",
