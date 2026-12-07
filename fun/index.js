@@ -78,6 +78,7 @@ import { createAchievementService } from './services/achievementService.js';
 import { createFunNsfwVoteRepository } from './db/funNsfwVoteRepository.js';
 import { createFunNsfwService } from './services/funNsfwService.js';
 import { createFunMemoryRepository } from './db/funMemoryRepository.js';
+import { createFunPersonaLoreTaskRepository } from './db/funPersonaLoreTaskRepository.js';
 import { createFunEvidenceRepository } from './db/funEvidenceRepository.js';
 import { createFunSelfHealRepository } from './db/funSelfHealRepository.js';
 import { createSelfHealingService } from './services/selfHealingService.js';
@@ -95,6 +96,7 @@ import { createFunNewsLettersRepository } from './db/funNewsLettersRepository.js
 import { createDailyChallengeService } from './services/dailyChallengeService.js';
 import { createGroupMemoryService } from './services/groupMemoryService.js';
 import { createPersonaService } from './services/personaService.js';
+import { createPersonaLoreTaskService } from './services/personaLoreTaskService.js';
 import { createGeminiTtsService } from './services/geminiTtsService.js';
 import { createPersonaToolExecutor } from './services/personaToolExecutor.js';
 import { createLoreReconciliationService } from './services/loreReconciliationService.js';
@@ -699,6 +701,12 @@ export function createFunModule(deps = {}) {
       logger: getLogger?.(),
     });
   if (!personaService) {
+    const personaLoreTaskService = createPersonaLoreTaskService({
+      repository: createFunPersonaLoreTaskRepository({ getDatabase }),
+      groupMemoryService,
+      getPersonaIdentity: personaIdentityService.get,
+      getLogger,
+    });
     personaService = createPersonaService({
       personaRepository,
       groupRepository,
@@ -706,6 +714,7 @@ export function createFunModule(deps = {}) {
       personaSocialHintService,
       profileService,
       personaToolExecutor,
+      personaLoreTaskService,
       personaTtsService,
       getLogger,
       generateZen: effectiveGenerateZen,

@@ -52,6 +52,7 @@ import {
   memorySignalText,
 } from './personaPromptBuilder.js';
 import { buildMentionedUsersContextBlock, resolveMentionsInText } from '../utils/mentionResolver.js';
+import { isCanonicalUserJid } from '../utils/identity.js';
 import {
   normalizeJid,
   resolveJid,
@@ -138,42 +139,22 @@ function actionTranscript(actions, maxChars) {
 
 export const AUDIO_INTENT_RE = /(?:^|[^\w])(?:(?:manda|mande|envia|envie|grava|grave|solta|solte|fala|cante|canta)\s+(?:a[íi]\s+)?(?:um\s+)?(?:em\s+)?(?:[aá]udio|voz)|(?:em|por)\s+[aá]udio|com\s+a\s+sua\s+voz|mandando\s+voz|formato\s+de\s+[aá]udio|tool\s+de\s+(?:enviar\s+)?[aá]udio)(?:$|[^\w])/i;
 
-export function formatToolExecutionNotice(silentToolCounts = new Map(), fullOutputTexts = [], failedToolCounts = new Map()) {
-  const parts = [];
-  const entries = silentToolCounts instanceof Map
-    ? Array.from(silentToolCounts.entries())
-    : Object.entries(silentToolCounts || {});
+const AUDIO_FAILURE_NOTICE = 'Tentou usar (audio) mas falhou';
 
-  if (entries.length > 0) {
-    const countsText = entries
-      .map(([name, count]) => `(${name}) ${count} ${count === 1 ? 'vez' : 'vezes'}`)
-      .join(', ');
-    parts.push(`Usou ${countsText}`);
-  }
-
-  const failedEntries = failedToolCounts instanceof Map
-    ? Array.from(failedToolCounts.entries())
-    : Object.entries(failedToolCounts || {});
-
-  if (failedEntries.length > 0) {
-    const failedItems = failedEntries.map(([name]) => {
-      const label = name === 'send_voice' ? 'audio' : name;
-      return `(${label})`;
-    });
-    parts.push(`Tentou usar ${failedItems.join(', ')} mas falhou`);
-  }
-
-  const cleanFullTexts = (Array.isArray(fullOutputTexts) ? fullOutputTexts : [])
-    .map((t) => String(t || '').trim())
-    .filter(Boolean);
-  if (cleanFullTexts.length > 0) {
-    parts.push(...cleanFullTexts);
-  }
-  return parts.join('\n\n');
+function formatToolExecutionNotice(toolCounts) {
+  if (!toolCounts.size) return '';
+  const counts = [...toolCounts].map(([name, count]) => `${name} ×${count}`);
+  return `🛠️ Ferramentas: ${counts.join(', ')}`;
 }
 
 function isSuccessfulDispatch(sent) {
   return sent?.skipped !== true;
+}
+
+function hasConfirmedToolDispatch(sent) {
+  if (!sent || sent.skipped === true || sent.ok === false) return false;
+  return sent.skipped === false || sent.ok === true
+    || (typeof sent.key?.id === 'string' && sent.key.id.trim().length > 0);
 }
 
 function isTtsAvailable(service) {
@@ -283,6 +264,7 @@ export function createPersonaService({
   personaSocialHintService = null,
   profileService = null,
   personaToolExecutor = null,
+  personaLoreTaskService = null,
   generateZen = openaiChatComplete,
   getLogger = () => null,
   random = Math.random,
@@ -516,7 +498,7 @@ export function createPersonaService({
     });
   }
 
-  async function runPersonaToolLoop({ initialCall, system, prompt, endpoint, zen, timeoutMs, funConfig, agentContext, scopeKey, text, maxChars, audioEnabled = false, toolState = null, redactContent = false }) {
+  async function runPersonaToolLoop({ initialCall, system, prompt, endpoint, zen, timeoutMs, funConfig, agentContext, scopeKey, text, maxChars, audioEnabled = false, toolState, toolCounts, redactContent = false }) {
     // Modelo explícito do loop: mesma autoridade do `personaModel` de `generateResponse`
     // (override `llmModels.persona` → zenModel global), preservando o endpoint recebido.
     const loopModel = resolveLlmModel(funConfig, 'persona') || endpoint?.model;
@@ -531,9 +513,8 @@ export function createPersonaService({
     const dispatchActions = [];
     const claimTokens = [];
     const fullOutputTexts = [];
-    const silentToolCounts = new Map();
-    const failedToolCounts = new Map();
-    let lastDisplayText = '';
+    let audioToolFailed = false;
+    const toolOutput = () => [audioToolFailed && AUDIO_FAILURE_NOTICE, ...fullOutputTexts].filter(Boolean).join('\n\n');
     let lastRaw = '';
     let sideEffectExecuted = false;
     let call = initialCall;
@@ -544,31 +525,36 @@ export function createPersonaService({
         logger?.debug?.('[personaService] tool duplicada bloqueada scope=%s tool=%s', scopeKey, call.name);
         break;
       }
-      if (isPersonaSideEffectTool(call.name) && sideEffectExecuted) {
+      const sideEffectTool = isPersonaSideEffectTool(call.name);
+      if (sideEffectTool && sideEffectExecuted) {
         trace.push({ name: call.name, ok: false, summary: 'Bloqueada: já houve uma ação externa neste turno.' });
         if (call.name === 'send_voice' || call.name === 'audio') {
-          failedToolCounts.set('audio', (failedToolCounts.get('audio') || 0) + 1);
+          audioToolFailed = true;
         }
         break;
       }
       executed.add(callKey);
-      if (toolState) {
-        toolState.toolsAttempted = true;
-        // Ação externa tentada não é refeita no fallback — mesmo se executou e
-        // falhou depois, o dispatch já pode ter acontecido.
-        if (isPersonaSideEffectTool(call.name)) toolState.sideEffectAttempted = true;
-      }
+      toolCounts.set(call.name, (toolCounts.get(call.name) || 0) + 1);
+      // Uma ação externa tentada não é refeita no fallback.
+      if (sideEffectTool) toolState.sideEffectAttempted = true;
 
-      const toolResult = await personaToolExecutor.execute(call, {
-        ...agentContext,
-        scopeKey,
-        text,
-        funConfig,
-        now: Number(agentContext?.now) || Date.now(),
-      });
+      let toolResult;
+      try {
+        toolResult = await personaToolExecutor.execute(call, {
+          ...agentContext,
+          scopeKey,
+          text,
+          funConfig,
+          now: Number(agentContext?.now) || Date.now(),
+        });
+      } catch (error) {
+        logger?.warn?.('[personaService] execução da ferramenta falhou tool=%s (%s)', call.name, String(error?.name || 'error'));
+        // Se a execução não retornou recibo, outra ação externa pode duplicar o efeito.
+        if (sideEffectTool) sideEffectExecuted = true;
+        toolResult = { ok: false, summary: 'A execução foi interrompida.' };
+      }
       const displayText = cleanPromptText(toolResult?.text, Math.max(600, maxChars * 6));
-      if (toolResult?.ok && displayText && shouldDisplayPersonaToolOutput(call.name)) lastDisplayText = displayText;
-      if (toolResult?.ok && isPersonaSideEffectTool(call.name)) sideEffectExecuted = true;
+      if (toolResult?.ok && sideEffectTool) sideEffectExecuted = true;
       if (toolResult?.ok) {
         const toolDispatchActions = Array.isArray(toolResult?.dispatchActions) ? toolResult.dispatchActions : [];
         const toolClaimTokens = Array.isArray(toolResult?.claimTokens) ? toolResult.claimTokens : [];
@@ -581,13 +567,9 @@ export function createPersonaService({
           claimTokens.push(...toolClaimTokens);
         }
 
-        if (shouldDisplayPersonaToolOutput(call.name)) {
-          if (displayText) fullOutputTexts.push(displayText);
-        } else if (!toolDispatchActions.length) {
-          silentToolCounts.set(call.name, (silentToolCounts.get(call.name) || 0) + 1);
-        }
+        if (displayText && shouldDisplayPersonaToolOutput(call.name)) fullOutputTexts.push(displayText);
       } else if (call.name === 'send_voice' || call.name === 'audio') {
-        failedToolCounts.set('audio', (failedToolCounts.get('audio') || 0) + 1);
+        audioToolFailed = true;
       }
       const summary = cleanPromptText(
         toolResult?.summary || displayText || `Ferramenta ${call.name} terminou sem texto.`,
@@ -627,37 +609,39 @@ export function createPersonaService({
         continue;
       }
       if (decision.envelope.type === 'actions') {
-        const toolPrefix = formatToolExecutionNotice(silentToolCounts, fullOutputTexts, failedToolCounts);
+        const toolOutputText = toolOutput();
         const finalActions = [];
         for (const action of decision.envelope.actions) {
           if (action.type !== 'text') {
             finalActions.push(action);
             continue;
           }
-          const stripped = stripToolEcho(action.text, lastDisplayText);
+          const stripped = fullOutputTexts.reduce(stripToolEcho, action.text);
           const sanitized = sanitizePersonaResponse(stripped, maxChars);
           if (sanitized) finalActions.push({ ...action, text: sanitized });
         }
         const finalText = actionTranscript(finalActions, maxChars);
-        const combined = [toolPrefix, finalText].filter(Boolean).join('\n\n');
+        const combined = [toolOutputText, finalText].filter(Boolean).join('\n\n');
         return {
           text: combined || '👍',
-          actions: toolPrefix
-            ? [{ type: 'text', text: toolPrefix }, ...finalActions]
+          actions: toolOutputText
+            ? [{ type: 'text', text: toolOutputText }, ...finalActions]
             : finalActions,
+          toolOutputText,
           dispatchActions,
           claimTokens,
         };
       }
       if (decision.envelope.type === 'reply') {
-        const toolPrefix = formatToolExecutionNotice(silentToolCounts, fullOutputTexts, failedToolCounts);
-        const stripped = stripToolEcho(decision.envelope.text, lastDisplayText);
+        const stripped = fullOutputTexts.reduce(stripToolEcho, decision.envelope.text);
         const reply = sanitizePersonaResponse(stripped, maxChars);
         if (reply && !looksLikeScoreboardEcho(reply)) {
-          const combined = [toolPrefix, reply].filter(Boolean).join('\n\n');
+          const toolOutputText = toolOutput();
+          const combined = [toolOutputText, reply].filter(Boolean).join('\n\n');
           return {
             text: combined,
             actions: [{ type: 'text', text: combined }],
+            toolOutputText,
             dispatchActions,
             claimTokens,
           };
@@ -666,16 +650,16 @@ export function createPersonaService({
       break;
     }
 
-    const toolPrefix = formatToolExecutionNotice(silentToolCounts, fullOutputTexts, failedToolCounts);
     const directReply = lastRaw && !looksLikeRawJson(lastRaw) && !looksLikeScoreboardEcho(lastRaw)
-      ? sanitizePersonaResponse(stripToolEcho(lastRaw, lastDisplayText), maxChars)
+      ? sanitizePersonaResponse(fullOutputTexts.reduce(stripToolEcho, lastRaw), maxChars)
       : '';
-    const lastResult = directReply || lastDisplayText || toolPrefix || trace.at(-1)?.summary || '';
-    const fallback = sanitizePersonaResponse(lastResult, Math.max(maxChars, 1_600));
-    if (!fallback && !dispatchActions.length) return '';
+    const toolOutputText = toolOutput();
+    const fallback = [toolOutputText, directReply].filter(Boolean).join('\n\n');
+    if (!fallback && !dispatchActions.length && !trace.some((item) => item.ok)) return '';
     return {
       text: fallback,
       actions: fallback ? [{ type: 'text', text: fallback }] : [],
+      toolOutputText,
       dispatchActions,
       claimTokens,
     };
@@ -694,6 +678,7 @@ export function createPersonaService({
     quotedText = '',
     mentionedUsersMap = null,
     agentContext = null,
+    toolCounts = new Map(),
     audioFallback = null,
     redactContent = false,
     quotedTextMaxChars = null,
@@ -848,7 +833,7 @@ export function createPersonaService({
     const requestTimeoutMs = Math.floor(
       Number(timeoutOverrideMs) || Math.min(o.timeoutMs, zen.timeoutMs || 15_000)
     );
-    const toolState = { toolsAttempted: false, sideEffectAttempted: false };
+    const toolState = { sideEffectAttempted: false };
 
     /**
      * Contingência de voz: o áudio original já baixado é transcrito UMA vez e o
@@ -912,6 +897,7 @@ export function createPersonaService({
         quotedText: fallbackQuotedText,
         mentionedUsersMap,
         agentContext,
+        toolCounts,
         audioFallback: null,
         redactContent: true,
         // Teto próprio SÓ quando o bloco citado carrega transcrição de áudio
@@ -1039,6 +1025,7 @@ export function createPersonaService({
               maxChars: o.maxChars,
               audioEnabled,
               toolState,
+              toolCounts,
               redactContent,
             });
             if (result) return result;
@@ -1089,20 +1076,21 @@ export function createPersonaService({
 
   const UNCONFIRMED_ACTION_FALLBACK_TEXT = 'Não consegui confirmar essa ação agora.';
 
-  function applyVerifiedActionClaims(responseText, actions, dispatchReceipts = []) {
+  function applyVerifiedActionClaims(responseText, actions, dispatchReceipts, toolOutputText) {
     const hasFailedReceipt = dispatchReceipts.some((receipt) => !receipt.ok && receipt.claimTokens?.length);
     const verifiedTokens = dispatchReceipts
       .filter((receipt) => receipt.ok)
       .flatMap((receipt) => receipt.claimTokens || []);
-    const claims = findPersonaActionClaims(responseText, verifiedTokens);
+    const claims = findPersonaActionClaims(stripToolEcho(responseText, toolOutputText), verifiedTokens);
     if (!claims.length && !hasFailedReceipt) return { text: responseText, actions, claims: [] };
 
     if (claims.length) {
       logger?.warn?.('[personaService] persona-action-claim-rejected claims=%s', claims.join(','));
     }
+    const text = [toolOutputText, UNCONFIRMED_ACTION_FALLBACK_TEXT].filter(Boolean).join('\n\n');
     const safeActions = actions.filter((action) => action.type !== 'text');
-    safeActions.push({ type: 'text', text: UNCONFIRMED_ACTION_FALLBACK_TEXT });
-    return { text: UNCONFIRMED_ACTION_FALLBACK_TEXT, actions: safeActions, claims };
+    safeActions.push({ type: 'text', text });
+    return { text, actions: safeActions, claims };
   }
 
   function fallbackResponse(rotationIndex) {
@@ -1311,6 +1299,35 @@ export function createPersonaService({
     }
   }
 
+  function classifyLoreTask(ctx = {}) {
+    if (!personaLoreTaskService || !isGroupMessage(ctx) || !isTextMessage(ctx.messageType)) return null;
+    const rawMessage = ctx.rawMessage || ctx.quoteSource;
+    const text = String(ctx.text || '').trim();
+    if (rawMessage?.key?.fromMe || text.startsWith(ctx.funConfig?.prefix || '/')) return null;
+    if (rawMessage?.key?.remoteJid && rawMessage.key.remoteJid !== ctx.scopeKey) return null;
+    const botJids = collectBotJids(ctx.sock, ctx.identityMap);
+    const authorJid = resolveJid(ctx.authorJid, ctx.identityMap);
+    if (!isCanonicalUserJid(authorJid) || botJids.has(authorJid)) return null;
+    const quotedRaw = normalizeJid(ctx.quotedParticipant);
+    const quotedIsBot = botJids.has(quotedRaw) || botJids.has(resolveJid(quotedRaw, ctx.identityMap));
+    return personaLoreTaskService.classify({
+      scopeKey: ctx.scopeKey,
+      text,
+      quotedMessageId: ctx.quotedMessageId,
+      quotedText: ctx.quotedText,
+      quotedIsBot,
+      addresses: [
+        'bot',
+        ...opts(ctx.funConfig).customAliases,
+        ctx.funConfig?.personaName,
+        ctx.funConfig?.botName,
+        ctx.sock?.user?.name,
+        ctx.sock?.authState?.creds?.me?.name,
+        ...[...botJids].map((jid) => jid.split('@')[0]),
+      ],
+    });
+  }
+
   async function tryRespond(ctx = {}) {
     // Só libera o lock de escopo se ESTE turno o adquiriu (ver finally).
     let lockAcquired = false;
@@ -1332,6 +1349,19 @@ export function createPersonaService({
 
       const now = Number(ctx.now) || Date.now();
       const rawMsg = ctx.rawMessage || ctx.quoteSource;
+      const loreTaskRoute = ctx.loreTaskRoute === undefined ? classifyLoreTask(ctx) : ctx.loreTaskRoute;
+      if (loreTaskRoute) {
+        if (ctx.funConfig?.personaToolsEnabled === false) return { responded: false, reason: 'disabled-tools' };
+        return await personaLoreTaskService.respond(loreTaskRoute, {
+          scopeKey,
+          authorJid,
+          requestMessageId: rawMsg?.key?.id || ctx.messageId,
+          sock: ctx.sock,
+          quoteSource: ctx.funConfig?.replyQuoted === false ? null : ctx.quoteSource,
+          ttlMs: o.threadTtlMs,
+          now,
+        });
+      }
       const mediaResolution = rawMsg ? resolveMediaFromRawMessage(rawMsg) : null;
       const hasImageMedia = mediaResolution?.media?.kind === 'image' || mediaResolution?.media?.messageType === 'image' || mediaResolution?.media?.messageType === 'document-image';
       const hasAudioMedia = mediaResolution?.media?.kind === 'audio';
@@ -1745,6 +1775,7 @@ export function createPersonaService({
         }
       }
 
+      const toolCounts = new Map();
       let genResult;
       if (audioFallbackDownloadFailed && personaLlmAvailable) {
         // Sem bytes locais não existe ASR possível: resposta determinística de
@@ -1761,6 +1792,7 @@ export function createPersonaService({
             text: promptText,
             images: resolvedImages,
             audios: resolvedAudios,
+            toolCounts,
             audioFallback: audioFallbackCoordinator,
             scopeKey,
             funConfig: ctx.funConfig,
@@ -1847,7 +1879,7 @@ export function createPersonaService({
         executionClaimTokens = Array.isArray(genResult.claimTokens) ? genResult.claimTokens : [];
       }
 
-      if (!responseText && !actions.length && !pendingDispatchActions.length) {
+      if (!responseText && !actions.length && !pendingDispatchActions.length && !(genResult && toolCounts.size)) {
         if (isAutonomous) return { responded: false, reason: 'empty-autonomous-action' };
         responseText = fallbackResponse(now);
         actions = [{ type: 'text', text: responseText }];
@@ -1872,6 +1904,7 @@ export function createPersonaService({
       const responseMessageIds = [];
       let deliveredActionCount = 0;
       let audioDispatchFailed = false;
+      let toolAudioFallbackText = '';
       const dispatchReceipts = executionClaimTokens.map((claimToken) => ({
         ok: true,
         type: 'domain-execution',
@@ -1995,6 +2028,7 @@ export function createPersonaService({
             if (!hasSock) throw new Error('text-sender-unavailable');
             sent = await ctx.sock.sendMessage(scopeKey, { text: action.text }, quoted ? { quoted } : undefined);
           } else if (action.type === 'audio') {
+            if (!receipt.claimTokens.length) receipt.claimTokens = ['audio'];
             let audioAttempted = false;
             if (hasSock && isTtsAvailable(effectivePersonaTts)) {
               try {
@@ -2011,28 +2045,26 @@ export function createPersonaService({
                     mimetype: synthesized.mimeType || 'audio/ogg; codecs=opus',
                     ptt: true,
                   }, quoted ? { quoted } : undefined);
-                  if (!receipt.claimTokens.length) receipt.claimTokens = ['audio'];
                 }
               } catch (ttsError) {
                 logger?.debug?.('[personaService] síntese de áudio da tool falhou: %s', String(ttsError?.message || ttsError));
               }
             }
-            if (!audioAttempted || !isSuccessfulDispatch(sent)) {
+            if (!audioAttempted || !hasConfirmedToolDispatch(sent)) {
               if (!hasSock) throw new Error('audio-sender-unavailable');
-              const failurePrefix = 'Tentou usar (audio) mas falhou';
-              const textToSend = action.text.startsWith(failurePrefix)
+              toolAudioFallbackText = action.text.startsWith(AUDIO_FAILURE_NOTICE)
                 ? action.text
-                : `${failurePrefix}\n\n${action.text}`;
-              sent = await ctx.sock.sendMessage(scopeKey, { text: textToSend }, quoted ? { quoted } : undefined);
-              receipt.ok = false;
-              receipt.claimTokens = [];
+                : `${AUDIO_FAILURE_NOTICE}\n\n${action.text}`;
+              dispatchReceipts.push(receipt);
+              return;
             }
           } else {
             throw new Error('unknown-tool-dispatch-action');
           }
-          if (!recordDeliveredAction(sent, action)) {
+          if (!hasConfirmedToolDispatch(sent)) {
             throw new Error(sent?.reason || 'tool-dispatch-unconfirmed');
           }
+          recordDeliveredAction(sent, action);
           receipt.ok = true;
           receipt.messageId = String(sent?.key?.id || '');
         } catch (dispatchErr) {
@@ -2055,13 +2087,29 @@ export function createPersonaService({
       if (isAutonomous && actions.length && pendingDispatchActions.length) {
         return { responded: false, reason: 'invalid-autonomous-multi-action' };
       }
-      const verified = applyVerifiedActionClaims(responseText, actions, dispatchReceipts);
+      const verified = applyVerifiedActionClaims(responseText, actions, dispatchReceipts, genResult?.toolOutputText);
       responseText = verified.text;
       actions = verified.actions;
+
+      if (toolAudioFallbackText) {
+        actions = [{ type: 'text', text: toolAudioFallbackText }, ...actions];
+        responseText = [toolAudioFallbackText, responseText].filter(Boolean).join('\n\n');
+      }
+
+      const toolNotice = formatToolExecutionNotice(toolCounts);
+      let noticeDelivered = false;
+
+      const sendTextAction = async (action, withNotice = false) => {
+        const text = withNotice ? [action.text, toolNotice].filter(Boolean).join('\n\n') : action.text;
+        const sent = await ctx.sock.sendMessage(scopeKey, { text }, quoted ? { quoted } : undefined);
+        recordSentMessage(sent, { ...action, text });
+        if (withNotice && isSuccessfulDispatch(sent)) noticeDelivered = true;
+      };
 
       for (let i = 0; i < actions.length; i += 1) {
         const action = actions[i];
         if (!action) continue;
+        const withToolNotice = Boolean(toolNotice) && i === actions.length - 1;
 
         try {
           if (isAutonomous && typeof ctx.dispatchAutonomousAction === 'function') {
@@ -2109,22 +2157,19 @@ export function createPersonaService({
             }
             if (!audioAttempted || !isSuccessfulDispatch(sent)) {
               if (!hasSock) throw new Error('audio-sender-unavailable');
-              const failurePrefix = 'Tentou usar (audio) mas falhou';
-              const textToSend = action.text.startsWith(failurePrefix)
+              const textToSend = action.text.startsWith(AUDIO_FAILURE_NOTICE)
                 ? action.text
-                : `${failurePrefix}\n\n${action.text}`;
-              const fallback = await ctx.sock.sendMessage(scopeKey, { text: textToSend }, quoted ? { quoted } : undefined);
-              recordSentMessage(fallback, { type: 'text', text: textToSend });
+                : `${AUDIO_FAILURE_NOTICE}\n\n${action.text}`;
+              await sendTextAction({ type: 'text', text: textToSend }, withToolNotice);
               dispatchReceipts.push({ ok: false, type: 'audio', claimTokens: ['audio'] });
-              if (responseText && !responseText.includes(failurePrefix)) {
-                responseText = `${failurePrefix}\n\n${responseText}`;
+              if (responseText && !responseText.includes(AUDIO_FAILURE_NOTICE)) {
+                responseText = `${AUDIO_FAILURE_NOTICE}\n\n${responseText}`;
               } else if (!responseText) {
                 responseText = textToSend;
               }
             }
           } else if (action.type === 'text' && hasSock) {
-            const sent = await ctx.sock.sendMessage(scopeKey, { text: action.text }, quoted ? { quoted } : undefined);
-            recordSentMessage(sent, action);
+            await sendTextAction(action, withToolNotice);
           } else if (action.type === 'sticker' && hasSock) {
             const stickerPath = resolveStickerPath(action.slug);
             if (!stickerPath) throw new Error('sticker-not-found');
@@ -2147,6 +2192,15 @@ export function createPersonaService({
           await sleep(Math.floor(Math.random() * 250 + 350));
         }
       }
+
+      if (hasSock && toolNotice && !noticeDelivered) {
+        try {
+          await sendTextAction({ type: 'text', text: '' }, true);
+        } catch (dispatchErr) {
+          logger?.debug?.('[personaService] erro ao despachar resumo de ferramentas: %s', String(dispatchErr?.name || 'error'));
+        }
+      }
+      if (noticeDelivered) responseText = [responseText, toolNotice].filter(Boolean).join('\n\n');
 
       if (isAutonomous && deliveredActionCount === 0) {
         return { responded: false, reason: 'autonomous-dispatch-failed' };
@@ -2235,6 +2289,7 @@ export function createPersonaService({
   }
 
   return {
+    classifyLoreTask,
     tryRespond,
     tryIdleFollowUp,
     observeMessage,

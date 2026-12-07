@@ -866,9 +866,22 @@ export async function handleFunIncomingMessage(deps, ctx) {
     }
   }
 
+  let loreTaskRoute;
+  if (isGroup && !isCommand && scope.scopeKey && personaService?.classifyLoreTask) {
+    try {
+      loreTaskRoute = personaService.classifyLoreTask({
+        scopeKey: scope.scopeKey, authorJid: userJid, text, messageType, quotedParticipant,
+        quotedMessageId, quotedText, rawMessage, sock, identityMap, funConfig,
+      });
+    } catch (err) {
+      loreTaskRoute = { type: 'ignored' };
+      getLogger?.()?.warn?.('[persona] falha ao classificar pedido de lore: %s', String(err?.name || 'error'));
+    }
+  }
+
   // Buffer próprio da persona: contexto conversacional curto e persistente.
   // Não é o jornal diário e nunca afeta o fluxo principal se a gravação falhar.
-  if (isGroup && scope.scopeKey && funConfig.personaImmediateContextEnabled !== false) {
+  if (isGroup && !loreTaskRoute && scope.scopeKey && funConfig.personaImmediateContextEnabled !== false) {
     try {
       personaRecentMessageRepository?.recordMessage?.({
         scopeKey: scope.scopeKey,
@@ -899,7 +912,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
   }
 
   // Lore seletiva: observa chat do grupo (async extract em batch; ignora comandos)
-  if (isGroup && groupMemoryService?.observeMessage && scope.scopeKey) {
+  if (isGroup && !loreTaskRoute && groupMemoryService?.observeMessage && scope.scopeKey) {
     try {
       groupMemoryService.observeMessage({
         scopeKey: scope.scopeKey,
@@ -922,7 +935,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
     }
   }
 
-  const preferenceMemory = isGroup && scope.scopeKey ? extractPreferenceMemory(text) : null;
+  const preferenceMemory = isGroup && !loreTaskRoute && scope.scopeKey ? extractPreferenceMemory(text) : null;
   if (preferenceMemory) {
     try {
       profileService?.appendPreference?.({
@@ -994,7 +1007,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
     try {
       // Pedido explícito para esquecer/corrigir lore é reconciliado fora do
       // caminho crítico da mensagem. A LLM só escolhe IDs da lore deste grupo.
-      if (!isCommand && loreReconciliationService?.observe) {
+      if (!isCommand && !loreTaskRoute && loreReconciliationService?.observe) {
         void loreReconciliationService.observe({
           scopeKey: scope.scopeKey,
           text,
@@ -1015,7 +1028,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
           now: msgTimeMs,
         }).catch(() => {});
       }
-      if (personaService.observeMessage) {
+      if (!loreTaskRoute && personaService.observeMessage) {
         personaService.observeMessage({
           scopeKey: scope.scopeKey,
           userJid,
@@ -1032,10 +1045,10 @@ export async function handleFunIncomingMessage(deps, ctx) {
         mentionedJids, occurredAt: msgTimeMs, threadTtlMs: funConfig.personaThreadTtlMs,
         maxContextItems: funConfig.personaMemoryMaxContextItems, funConfig,
       };
-      const resolvedThread = funConfig.personaMemoryEnabled !== false && threadContextService
+      const resolvedThread = !loreTaskRoute && funConfig.personaMemoryEnabled !== false && threadContextService
         ? threadContextService.resolve(memoryEvent).thread
         : null;
-      if (funConfig.personaMemoryEnabled !== false) {
+      if (!loreTaskRoute && funConfig.personaMemoryEnabled !== false) {
         try {
           const ingestion = memoryIngestionService?.observe?.({ ...memoryEvent, threadKey: resolvedThread?.threadKey || '' });
           const memory = ingestion?.ok !== false ? ingestion?.memory : null;
@@ -1058,7 +1071,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
         } catch { /* memória observacional não interrompe o pipeline */ }
       }
       if (personaService.tryRespond && !isCommand) {
-        const responseContextPack = funConfig.personaMemoryEnabled !== false && personaContextService
+        const responseContextPack = !loreTaskRoute && funConfig.personaMemoryEnabled !== false && personaContextService
           ? personaContextService.build(memoryEvent)
           : null;
         const groupSettings = groupRepository?.getGroupSettings
@@ -1088,6 +1101,8 @@ export async function handleFunIncomingMessage(deps, ctx) {
           quotedParticipant,
           quotedMessageId,
           quotedText,
+          messageId: String(messageId || '').trim(),
+          loreTaskRoute,
           quoteSource,
           rawMessage: rawMessage || ctx.rawMessage || quoteSource,
           responseContextPack,
@@ -1110,7 +1125,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
             : null,
           now: Date.now(),
         }).then((r) => {
-          if (r?.responded) {
+          if (r?.responded && r?.trigger !== 'lore-task') {
             if (r?.trigger === 'autonomous') {
               console.log(`[fun/autonomy] 🎉 Resposta autônoma concluída no grupo ${scope.scopeKey}! MsgIds: ${JSON.stringify(r.responseMessageIds)}`);
             }

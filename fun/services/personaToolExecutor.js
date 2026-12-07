@@ -9,6 +9,7 @@ import {
 } from './personaToolProtocol.js';
 import { imageBufferToSticker } from '../utils/stickerConvert.js';
 import { formatDatedFact } from '../utils/factTemporalContext.js';
+import { isLoreRemovalConfirmation } from '../utils/retractionIntent.js';
 
 const VIRTUAL_RUSSIAN_ACTOR = '__persona_virtual_russian__';
 
@@ -400,6 +401,13 @@ export function createPersonaToolExecutor({
     }
 
     if (name === 'lore_remove') {
+      if (isLoreRemovalConfirmation(ctx.text, { includeAcknowledgments: true })) {
+        return {
+          ...base,
+          reason: 'lore-preview-required',
+          text: 'Faça um novo pedido de exclusão com o assunto e cite a prévia para confirmar.',
+        };
+      }
       const repo = memoryRepository || groupMemoryService?.memoryRepository;
       if (args.id) {
         const factId = String(args.id || '').trim();

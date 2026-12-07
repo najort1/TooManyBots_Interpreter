@@ -86,8 +86,10 @@ test('persona agent loop chains read tools before producing final reply', async 
     assert.equal(result.responded, true);
     assert.deepEqual(executions, ['group_identity', 'group_status']);
     assert.equal(calls.length, 3);
+    assert.equal(sent.length, 1);
     assert.match(sent[0].text, /status real do grupo consultado/);
     assert.match(sent[0].text, /pronto, consultei tudo/);
+    assert.match(sent[0].text, /🛠️ Ferramentas: group_identity ×1, group_status ×1$/);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;
@@ -134,7 +136,7 @@ test('persona agent executes group status to demonstrate a tool safely', async (
   }
 });
 
-test('persona agent sends a copied tool result only once', async () => {
+test('persona agent shows copied tool output and the grouped notice once across final actions', async () => {
   const previous = process.env.FUN_DISABLE_LIVE_LLM;
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
@@ -144,21 +146,29 @@ test('persona agent sends a copied tool result only once', async () => {
       personaRepository: createFunPersonaRepository({ getDatabase: getDb }),
       groupRepository: createFunGroupRepository({ getDatabase: getDb }),
       personaToolExecutor: {
-        execute: async () => ({
+        execute: async (call) => call.name === 'lore' ? {
+          ok: true,
+          text: 'contexto privado da lore',
+          summary: 'contexto privado da lore',
+        } : ({
           ok: true,
           text: 'fofoca real sobre o wi-fi do shopping',
           summary: 'fofoca real sobre o wi-fi do shopping',
         }),
       },
-      generateZen: async () => (++generations === 1)
-        ? '{"type":"tool_call","name":"gossip","arguments":{"target":"author"}}'
-        : JSON.stringify({
-            type: 'actions',
-            actions: [
-              { type: 'text', text: 'fofoca real sobre o wi-fi do shopping' },
-              { type: 'text', text: 'agora aguenta essa kk' },
-            ],
-          }),
+      generateZen: async () => {
+        generations += 1;
+        if (generations === 1) return '{"type":"tool_call","name":"lore","arguments":{"query":"wifi"}}';
+        if (generations === 2) return '{"type":"tool_call","name":"gossip","arguments":{"target":"author"}}';
+        return JSON.stringify({
+          type: 'actions',
+          actions: [
+            { type: 'text', text: 'fofoca real sobre o wi-fi do shopping' },
+            { type: 'text', text: 'agora aguenta essa kk' },
+            { type: 'text', text: 'e guarda o segredo' },
+          ],
+        });
+      },
     });
     const { ctx } = createPersonaLoopContext(uniqueGroup());
     const response = await persona.tryRespond({
@@ -178,6 +188,7 @@ test('persona agent sends a copied tool result only once', async () => {
     assert.deepEqual(sent.map((message) => message.text), [
       'fofoca real sobre o wi-fi do shopping',
       'agora aguenta essa kk',
+      'e guarda o segredo\n\n🛠️ Ferramentas: lore ×1, gossip ×1',
     ]);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
@@ -263,7 +274,7 @@ test('persona agent validates a continued gossip request against recent context'
     assert.equal(result.responded, true);
     assert.deepEqual(executions.map((execution) => execution.name), ['gossip']);
     assert.match(executions[0].toolContextText, /gossip/i);
-    assert.equal(sent[0].text, 'fofoca real da ferramenta');
+    assert.deepEqual(sent, [{ text: 'fofoca real da ferramenta\n\n🛠️ Ferramentas: gossip ×1' }]);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;
@@ -294,7 +305,8 @@ test('persona agent blocks a repeated tool call and returns only confirmed outpu
 
     assert.equal(result.responded, true);
     assert.deepEqual(executions, ['group_identity']);
-    assert.equal(sent[0].text, 'Usou (group_identity) 1 vez');
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /🛠️ Ferramentas: group_identity ×1$/);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;
@@ -331,7 +343,7 @@ test('persona agent does not leak silent tool raw database text or IDs into chat
     assert.deepEqual(executions, ['lore_add']);
     assert.doesNotMatch(sent[0].text, /42-secret-id/);
     assert.doesNotMatch(sent[0].text, /Fato adicionado à lore/);
-    assert.match(sent[0].text, /^Usou \(lore_add\) 1 vez/);
+    assert.match(sent[0].text, /🛠️ Ferramentas: lore_add ×1$/);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;
@@ -357,7 +369,8 @@ test('persona agent suppresses an unverified action claim after a failed tool', 
     const result = await persona.tryRespond({ ...ctx, text: 'bot me abraça', funConfig: { ...DEFAULT_FUN_CONFIG } });
 
     assert.equal(result.responded, true);
-    assert.equal(sent[0].text, 'Não consegui confirmar essa ação agora.');
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /^Não consegui confirmar essa ação agora\.\n\n🛠️ Ferramentas: reaction ×1/);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;
@@ -397,7 +410,7 @@ test('persona agent dispatches prepared media once before the verified final cla
       funConfig: { ...DEFAULT_FUN_CONFIG },
       replyImageUrl: async (...args) => {
         sent.push({ kind: 'image', args });
-        return { key: { id: 'media-1' } };
+        return { skipped: false };
       },
       sock: {
         ...ctx.sock,
@@ -410,7 +423,71 @@ test('persona agent dispatches prepared media once before the verified final cla
 
     assert.equal(result.responded, true);
     assert.deepEqual(sent.map((item) => item.kind), ['image', 'socket']);
-    assert.match(sent[1].content.text, /te abracei/);
+    assert.equal(sent[1].content.text, 'pronto, te abracei\n\n🛠️ Ferramentas: reaction ×1');
+  } finally {
+    if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
+    else process.env.FUN_DISABLE_LIVE_LLM = previous;
+  }
+});
+
+test('persona agent sends one grouped notice after a reaction-only turn with tools', async () => {
+  const previous = process.env.FUN_DISABLE_LIVE_LLM;
+  delete process.env.FUN_DISABLE_LIVE_LLM;
+  try {
+    let generations = 0;
+    const persona = createPersonaService({
+      personaRepository: createFunPersonaRepository({ getDatabase: getDb }),
+      groupRepository: createFunGroupRepository({ getDatabase: getDb }),
+      personaToolExecutor: {
+        execute: async () => ({ ok: true, text: 'fato privado', summary: 'fato privado' }),
+      },
+      generateZen: async () => (++generations === 1)
+        ? '{"type":"tool_call","name":"lore","arguments":{"query":"historico"}}'
+        : '{"type":"actions","actions":[{"type":"react","emoji":"🔥"}]}',
+    });
+    const { sent, ctx } = createPersonaLoopContext(uniqueGroup());
+    const messageKey = { id: 'reaction-target', remoteJid: ctx.scopeKey };
+    const result = await persona.tryRespond({ ...ctx, messageKey, funConfig: { ...DEFAULT_FUN_CONFIG } });
+
+    assert.equal(result.responded, true);
+    assert.deepEqual(sent, [
+      { react: { text: '🔥', key: messageKey } },
+      { text: '🛠️ Ferramentas: lore ×1' },
+    ]);
+  } finally {
+    if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
+    else process.env.FUN_DISABLE_LIVE_LLM = previous;
+  }
+});
+
+test('persona agent preserves text and reaction order and sends the grouped notice last', async () => {
+  const previous = process.env.FUN_DISABLE_LIVE_LLM;
+  delete process.env.FUN_DISABLE_LIVE_LLM;
+  try {
+    let generations = 0;
+    const persona = createPersonaService({
+      personaRepository: createFunPersonaRepository({ getDatabase: getDb }),
+      groupRepository: createFunGroupRepository({ getDatabase: getDb }),
+      personaToolExecutor: {
+        execute: async () => ({ ok: true, summary: 'fato privado' }),
+      },
+      generateZen: async () => (++generations === 1)
+        ? '{"type":"tool_call","name":"lore","arguments":{"query":"historico"}}'
+        : JSON.stringify({ type: 'actions', actions: [
+          { type: 'text', text: 'já entendi o contexto' },
+          { type: 'react', emoji: '🔥' },
+        ] }),
+    });
+    const { sent, ctx } = createPersonaLoopContext(uniqueGroup());
+    const messageKey = { id: 'reaction-target', remoteJid: ctx.scopeKey };
+    const result = await persona.tryRespond({ ...ctx, messageKey, funConfig: { ...DEFAULT_FUN_CONFIG } });
+
+    assert.equal(result.responded, true);
+    assert.deepEqual(sent, [
+      { text: 'já entendi o contexto' },
+      { react: { text: '🔥', key: messageKey } },
+      { text: '🛠️ Ferramentas: lore ×1' },
+    ]);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;
@@ -422,7 +499,6 @@ test('persona agent replaces a verified-claim response when media delivery fails
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
     let generations = 0;
-    const sent = [];
     const persona = createPersonaService({
       personaRepository: createFunPersonaRepository({ getDatabase: getDb }),
       groupRepository: createFunGroupRepository({ getDatabase: getDb }),
@@ -443,23 +519,25 @@ test('persona agent replaces a verified-claim response when media delivery fails
         ? '{"type":"tool_call","name":"reaction","arguments":{"action":"kiss","target":"author"}}'
         : '{"type":"reply","text":"pronto, te beijei"}',
     });
-    const { ctx } = createPersonaLoopContext(uniqueGroup());
-    const result = await persona.tryRespond({
-      ...ctx,
-      text: 'bot me beija',
-      funConfig: { ...DEFAULT_FUN_CONFIG },
-      replyImageUrl: async () => { throw new Error('media-down'); },
-      sock: {
-        ...ctx.sock,
-        sendMessage: async (_jid, content) => {
-          sent.push(content);
-          return { key: { id: `message-${sent.length}` } };
-        },
-      },
-    });
+    for (const replyImageUrl of [
+      async () => { throw new Error('media-down'); },
+      async () => undefined,
+      async () => false,
+      async () => ({ skipped: true, key: { id: 'skipped-media' } }),
+      async () => ({ ok: false, skipped: false }),
+    ]) {
+      generations = 0;
+      const { sent, ctx } = createPersonaLoopContext(uniqueGroup());
+      const result = await persona.tryRespond({
+        ...ctx,
+        text: 'bot me beija',
+        funConfig: { ...DEFAULT_FUN_CONFIG },
+        replyImageUrl,
+      });
 
-    assert.equal(result.responded, true);
-    assert.deepEqual(sent.map((message) => message.text), ['Não consegui confirmar essa ação agora.']);
+      assert.equal(result.responded, true);
+      assert.deepEqual(sent, [{ text: 'Não consegui confirmar essa ação agora.\n\n🛠️ Ferramentas: reaction ×1' }]);
+    }
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;
@@ -509,7 +587,7 @@ test('persona agent loop keeps follow-up after a slow tool within its deadline',
   }
 });
 
-test('persona agent loop sends completed tool result when its deadline expires', async () => {
+test('persona agent loop preserves completed tool results when its deadline expires', async () => {
   const previous = process.env.FUN_DISABLE_LIVE_LLM;
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
@@ -524,17 +602,20 @@ test('persona agent loop sends completed tool result when its deadline expires',
       personaToolExecutor: {
         execute: async (call) => {
           executions.push(call.name);
-          clockNow += 6_000;
+          clockNow += 3_000;
+          const text = call.name === 'tarot' ? 'a tiragem saiu muito positiva' : 'o oráculo também concorda';
           return {
             ok: true,
-            text: 'a tiragem saiu muito positiva',
-            summary: 'a tiragem saiu muito positiva',
+            text,
+            summary: text,
           };
         },
       },
       generateZen: async () => {
         calls.push('generation');
-        return '{"type":"tool_call","name":"tarot","arguments":{"question":"vai dar certo?"}}';
+        return calls.length === 1
+          ? '{"type":"tool_call","name":"tarot","arguments":{"question":"vai dar certo?"}}'
+          : '{"type":"tool_call","name":"oracle","arguments":{"question":"vai dar certo?"}}';
       },
     });
     const { sent, ctx } = createPersonaLoopContext(scopeKey);
@@ -546,9 +627,9 @@ test('persona agent loop sends completed tool result when its deadline expires',
 
     assert.equal(result.responded, true);
     assert.equal(result.usedFallback, false);
-    assert.deepEqual(executions, ['tarot']);
-    assert.equal(calls.length, 1);
-    assert.equal(sent[0].text, 'a tiragem saiu muito positiva');
+    assert.deepEqual(executions, ['tarot', 'oracle']);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(sent, [{ text: 'a tiragem saiu muito positiva\n\no oráculo também concorda\n\n🛠️ Ferramentas: tarot ×1, oracle ×1' }]);
     assert.equal(persona._inFlightScopes.has(scopeKey), false);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
@@ -585,7 +666,7 @@ test('persona agent loop does not prefix raw tool error message when llm comment
 
     assert.equal(result.responded, true);
     assert.equal(sent.length, 1);
-    assert.equal(sent[0].text, 'calma aí, tô segurando a onda mais uns segundos kk o abraço vem');
+    assert.match(sent[0].text, /^calma aí, tô segurando a onda mais uns segundos kk o abraço vem\n\n🛠️ Ferramentas: reaction ×1/);
     assert.doesNotMatch(sent[0].text, /Vou segurar a onda por mais 29s\./);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
@@ -593,7 +674,7 @@ test('persona agent loop does not prefix raw tool error message when llm comment
   }
 });
 
-test('persona agent: tool lore exibe apenas "Usou (lore) 1 vez" em vez de despejar o texto bruto da lore', async () => {
+test('persona agent: tool lore exibe nome e contagem no resumo preservando a privacidade', async () => {
   const previous = process.env.FUN_DISABLE_LIVE_LLM;
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
@@ -630,8 +711,7 @@ test('persona agent: tool lore exibe apenas "Usou (lore) 1 vez" em vez de despej
     // NÃO deve conter o texto bruto de lore
     assert.doesNotMatch(sent[0].text, /🧠 \*Lore lembrada\*/);
     assert.doesNotMatch(sent[0].text, /Max teve que pedir perdão/);
-    // DEVE começar com "Usou (lore) 1 vez"
-    assert.match(sent[0].text, /^Usou \(lore\) 1 vez/);
+    assert.match(sent[0].text, /🛠️ Ferramentas: lore ×1$/);
     // DEVE conter a resposta real da persona
     assert.match(sent[0].text, /mano tu literalmente acabou de falar que vai de Graves KKKKKK/);
   } finally {
@@ -640,7 +720,7 @@ test('persona agent: tool lore exibe apenas "Usou (lore) 1 vez" em vez de despej
   }
 });
 
-test('persona agent: múltiplas tools de contexto silenciosas exibem "Usou (lore) 1 vez, (recent_conversation) 1 vez"', async () => {
+test('persona agent: múltiplas tools de contexto aparecem em um resumo no mesmo balão', async () => {
   const previous = process.env.FUN_DISABLE_LIVE_LLM;
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
@@ -676,17 +756,14 @@ test('persona agent: múltiplas tools de contexto silenciosas exibem "Usou (lore
     assert.equal(result.responded, true);
     assert.deepEqual(executions, ['lore', 'recent_conversation']);
     assert.equal(sent.length, 1);
-    // Deve exibir "Usou (lore) 1 vez, (recent_conversation) 1 vez"
-    assert.match(sent[0].text, /^Usou \(lore\) 1 vez, \(recent_conversation\) 1 vez/);
-    assert.doesNotMatch(sent[0].text, /resultado bruto/);
-    assert.match(sent[0].text, /agora sim entendi o contexto todo/);
+    assert.equal(sent[0].text, 'agora sim entendi o contexto todo\n\n🛠️ Ferramentas: lore ×1, recent_conversation ×1');
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;
   }
 });
 
-test('persona agent: tool com full output (oracle) continua exibindo o output completo sem prefixo silencioso', async () => {
+test('persona agent: tool com full output (oracle) exibe o resultado completo e entra no resumo', async () => {
   const previous = process.env.FUN_DISABLE_LIVE_LLM;
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
@@ -717,8 +794,7 @@ test('persona agent: tool com full output (oracle) continua exibindo o output co
     // DEVE exibir o output completo do oráculo
     assert.match(sent[0].text, /🔮 \*Oráculo maluco\*/);
     assert.match(sent[0].text, /Você vai encontrar um pastel na esquina\./);
-    // NÃO deve ter "Usou" pois oracle já é de exibição completa
-    assert.doesNotMatch(sent[0].text, /Usou/);
+    assert.match(sent[0].text, /🛠️ Ferramentas: oracle ×1$/);
     assert.match(sent[0].text, /o oráculo nunca erra kk/);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
@@ -766,8 +842,7 @@ test('persona agent: combina tool silenciosa e tool com full output', async () =
 
     assert.equal(result.responded, true);
     assert.equal(sent.length, 1);
-    // Contém o aviso da tool silenciosa com nome
-    assert.match(sent[0].text, /Usou \(lore\) 1 vez/);
+    assert.match(sent[0].text, /🛠️ Ferramentas: lore ×1, tarot ×1$/);
     // Contém o output completo do tarô
     assert.match(sent[0].text, /🔮 \*Tiragem\*/);
     assert.match(sent[0].text, /Caminhos abertos\./);
@@ -781,7 +856,7 @@ test('persona agent: combina tool silenciosa e tool com full output', async () =
   }
 });
 
-test('persona agent: tool lore_add exibe apenas "Usou (lore_add) 1 vez" em vez de despejar o texto bruto', async () => {
+test('persona agent: tool lore_add exibe nome e contagem sem o texto bruto', async () => {
   const previous = process.env.FUN_DISABLE_LIVE_LLM;
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
@@ -817,8 +892,7 @@ test('persona agent: tool lore_add exibe apenas "Usou (lore_add) 1 vez" em vez d
     assert.equal(result.responded, true);
     assert.deepEqual(executions, ['lore_add']);
     assert.equal(sent.length, 1);
-    // Contém o aviso da tool silenciosa com nome
-    assert.match(sent[0].text, /Usou \(lore_add\) 1 vez/);
+    assert.match(sent[0].text, /🛠️ Ferramentas: lore_add ×1$/);
     // Resposta final da persona
     assert.match(sent[0].text, /já anotei na história do grupo kkkk/);
     // NÃO vaza o dump bruto da tool
@@ -829,7 +903,7 @@ test('persona agent: tool lore_add exibe apenas "Usou (lore_add) 1 vez" em vez d
   }
 });
 
-test('persona agent: tool lore_remove exibe apenas "Usou (lore_remove) 1 vez" em vez de despejar o texto bruto', async () => {
+test('persona agent: tool lore_remove exibe nome e contagem sem o texto bruto', async () => {
   const previous = process.env.FUN_DISABLE_LIVE_LLM;
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
@@ -864,8 +938,7 @@ test('persona agent: tool lore_remove exibe apenas "Usou (lore_remove) 1 vez" em
     assert.equal(result.responded, true);
     assert.deepEqual(executions, ['lore_remove']);
     assert.equal(sent.length, 1);
-    // Contém o aviso da tool silenciosa com nome
-    assert.match(sent[0].text, /Usou \(lore_remove\) 1 vez/);
+    assert.match(sent[0].text, /🛠️ Ferramentas: lore_remove ×1$/);
     // Resposta final da persona
     assert.match(sent[0].text, /apagado da memória, nunca aconteceu/);
     // NÃO vaza o dump bruto da tool
@@ -996,6 +1069,7 @@ test('persona agent loop: executa rodadas ilimitadas de tools sem ser truncado p
     assert.equal(executed.length, 7);
     assert.equal(generations, 8);
     assert.match(sent[0].text, /consultei todas as 7 rodadas e aqui está a resposta final!/);
+    assert.match(sent[0].text, /🛠️ Ferramentas: lore ×7$/);
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;

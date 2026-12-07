@@ -12,6 +12,8 @@ import { normalizeKey } from './textSimilarity.js';
 // Verbos explícitos de remoção / esquecimento
 const DIRECT_REMOVAL_RE = /\b(tira|tirar|tirem|tire|tiram|arranca|arrancar|apaga|apagar|apaguem|apague|deleta|deletar|deletem|delete|exclui|excluir|excluam|remove|remover|removam|esquece|esquecer|esquecam|limpa|limpar|limpem|cancela|cancelar)\b/i;
 const PHRASE_REMOVAL_RE = /\b(some com|sumir com)\b/i;
+const LORE_CONFIRMATION_RE = /^(?:sim(?:(?:\s*[,!.]\s*|\s+)(?:pode\s+(?:apagar|remover|esquecer|limpar|deletar|excluir)|por\s+favor))?|confirmo|pode\s+(?:apagar|remover|esquecer|limpar|deletar|excluir))[.!]*$/iu;
+const SHORT_ACKNOWLEDGMENT_RE = /^(?:ok|sim|pode|certo|isso|claro|beleza|manda\s+ver)(?:(?:\s*,\s*|\s+)por\s+favor)?[.!?]*$/iu;
 
 // Rejeição por desgosto, incômodo, chatice ou cansaço
 const DISLIKE_RE = /\b(nao gosto|nao gostei|odeio|detesto|nao quero mais)\b/i;
@@ -28,6 +30,18 @@ const STALE_TIME_RE = /\b(faz anos|faz tempo|anos atras)\b.*\b(apaga|tira|esquec
 // Respostas curtas aceitáveis quando há mensagem citada (quote)
 const SHORT_QUOTE_REACTION_RE = /^(tira|apaga|mentira|fake|supera|chega|para|nada a ver|nada haver|deleta|exclui|esquece)(!|\?|\.|\s|$)/i;
 
+export function hasDirectRemovalIntent(text) {
+  const norm = normalizeKey(text);
+  return DIRECT_REMOVAL_RE.test(norm) || PHRASE_REMOVAL_RE.test(norm);
+}
+
+export function isLoreRemovalConfirmation(text, { includeAcknowledgments = false } = {}) {
+  const body = String(text || '').trim();
+  if (LORE_CONFIRMATION_RE.test(body)) return true;
+  return includeAcknowledgments
+    && (SHORT_ACKNOWLEDGMENT_RE.test(body) || LORE_CONFIRMATION_RE.test(body.replace(/\?+$/u, '').trimEnd()));
+}
+
 /**
  * Avalia se o texto (e opcionalmente a mensagem citada) expressa intenção
  * de retirar, contestar, apagar ou desconsiderar um fato da lore.
@@ -38,6 +52,7 @@ const SHORT_QUOTE_REACTION_RE = /^(tira|apaga|mentira|fake|supera|chega|para|nad
  * @returns {boolean}
  */
 export function hasRetractionIntent(text, { quotedText = '' } = {}) {
+  if (isLoreRemovalConfirmation(text, { includeAcknowledgments: true })) return false;
   const norm = normalizeKey(text);
   if (!norm) return false;
 
@@ -49,7 +64,7 @@ export function hasRetractionIntent(text, { quotedText = '' } = {}) {
   }
 
   // 2. Verbos diretos de remoção
-  if (DIRECT_REMOVAL_RE.test(norm) || PHRASE_REMOVAL_RE.test(norm)) {
+  if (hasDirectRemovalIntent(text)) {
     return true;
   }
 

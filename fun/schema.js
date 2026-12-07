@@ -634,6 +634,20 @@ export function buildFunSchemaSql() {
     CREATE INDEX IF NOT EXISTS ${ANALYTICS_SCHEMA}.idx_fun_group_memories_scope_seen
       ON fun_group_memories(scope_key, last_seen_at DESC);
 
+    CREATE TABLE IF NOT EXISTS ${ANALYTICS_SCHEMA}.fun_persona_lore_tasks (
+      scope_key TEXT NOT NULL,
+      request_message_id TEXT NOT NULL,
+      author_jid TEXT NOT NULL,
+      anchor_message_id TEXT,
+      snapshot_json TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('draft', 'awaiting', 'completed', 'cancelled')),
+      expires_at INTEGER NOT NULL,
+      receipt_json TEXT,
+      receipt_sent_at INTEGER,
+      PRIMARY KEY(scope_key, request_message_id),
+      UNIQUE(scope_key, anchor_message_id)
+    );
+
     CREATE TABLE IF NOT EXISTS ${ANALYTICS_SCHEMA}.fun_evidence_log (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       scope_key TEXT NOT NULL,

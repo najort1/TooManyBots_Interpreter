@@ -415,8 +415,9 @@ test('ação externa já tentada no primário bloqueia replay: sem ASR e sem seg
     });
     const result = await runAudioTurn(harness);
 
+    const interruptedWithNotice = `${AUDIO_FALLBACK_MESSAGES.interrupted}\n\n🛠️ Ferramentas: send_voice ×1`;
     assert.equal(result.responded, true);
-    assert.equal(result.response, AUDIO_FALLBACK_MESSAGES.interrupted, 'aviso neutro: não afirma ter ouvido o áudio');
+    assert.equal(result.response, interruptedWithNotice, 'aviso neutro e resumo da chamada executada');
     assert.equal(result.audioFallback, 'interrupted');
     assert.notEqual(result.response, AUDIO_FALLBACK_MESSAGES.providerFailed);
     assert.deepEqual(toolExecutions, ['send_voice'], 'tool executada só no primário');
@@ -426,7 +427,7 @@ test('ação externa já tentada no primário bloqueia replay: sem ASR e sem seg
       !harness.calls.zen[1].prompt.includes(TRANSCRIPT),
       'nenhuma chamada carrega transcrição depois de ação externa'
     );
-    assert.deepEqual(harness.messages.map((m) => m.text), [AUDIO_FALLBACK_MESSAGES.interrupted]);
+    assert.deepEqual(harness.messages.map((m) => m.text), [interruptedWithNotice]);
   });
 });
 

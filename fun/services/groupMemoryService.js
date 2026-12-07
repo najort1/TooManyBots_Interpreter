@@ -1535,10 +1535,11 @@ export function createGroupMemoryService({
     now = Date.now()
   ) {
     // Alimenta fatos suficientes para os bullets configurados (ex.: 8 bullets → 32 fatos)
-    const facts = memoryRepository.listFacts(scopeKey, {
+    const readFacts = () => memoryRepository.listFacts(scopeKey, {
       limit: Math.max(15, Math.min(60, o.personaBullets * 4)),
       minScore: o.minScore,
     });
+    const facts = readFacts();
     /** Modelo efetivo do resumo: mudança de modelo força regeneração do cache. */
     const personaModel = resolveLlmModel(funConfig, 'persona');
     const cachedForModel = personaCache.get(String(scopeKey || ''));
@@ -1587,6 +1588,12 @@ export function createGroupMemoryService({
         } catch {
           text = '';
         }
+      }
+
+      // Um pedido confirmado pode apagar fatos enquanto o resumo está em geração.
+      const latestById = new Map(readFacts().map((fact) => [fact.id, fact]));
+      if (facts.some((fact) => latestById.get(fact.id)?.summary !== fact.summary)) {
+        return { ok: false, reason: 'lore-changed' };
       }
     }
 
