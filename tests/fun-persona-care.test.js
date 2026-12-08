@@ -135,7 +135,7 @@ test('persona: fatos corrompidos NÃO entram no system prompt; fatos bons entram
   }
 });
 
-test('persona: bloco temporal presente no system', async () => {
+test('persona: system prompt usa data e hora como referência para a conversa', async () => {
   const previous = process.env.FUN_DISABLE_LIVE_LLM;
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
@@ -159,7 +159,10 @@ test('persona: bloco temporal presente no system', async () => {
     });
 
     assert.ok(request);
-    assert.match(request.system, /Agora é .+\((madrugada|manhã|tarde|noite)/);
+    assert.match(
+      request.system,
+      /^Agora é .+, \d{2}:\d{2}\. Use a data e a hora apenas quando forem relevantes para a conversa\.$/m,
+    );
   } finally {
     if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
     else process.env.FUN_DISABLE_LIVE_LLM = previous;

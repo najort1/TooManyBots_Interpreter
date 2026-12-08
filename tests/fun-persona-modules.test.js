@@ -56,10 +56,18 @@ test('[personaPromptBuilder] user prompt preserva até 4 mil caracteres independ
   assert.match(prompt, new RegExp(`x{700}`));
 });
 
-test('[personaPromptBuilder] buildTemporalBlock retorna horário e dia formatados sem erro', () => {
-  const block = buildTemporalBlock(Date.now(), 'America/Sao_Paulo');
-  assert.ok(block.length > 0);
-  assert.match(block, /Agora é/i);
+test('[personaPromptBuilder] buildTemporalBlock fornece apenas contexto factual em diferentes dias e horários', () => {
+  const usage = 'Use a data e a hora apenas quando forem relevantes para a conversa.';
+  assert.equal(
+    buildTemporalBlock(Date.UTC(2026, 11, 6, 5, 30), 'America/Sao_Paulo'),
+    `Agora é domingo, 06/12, 02:30. ${usage}`,
+  );
+  assert.equal(
+    buildTemporalBlock(Date.UTC(2026, 11, 7, 18, 30), 'America/Sao_Paulo'),
+    `Agora é segunda-feira, 07/12, 15:30. ${usage}`,
+  );
+  assert.equal(buildTemporalBlock(NaN), '');
+  assert.equal(buildTemporalBlock(Date.UTC(2026, 11, 6, 5, 30), 'Inválido'), '');
 });
 
 test('[personaPromptBuilder] buildSocialHintBlock organiza pistas por tipo de sinal', () => {

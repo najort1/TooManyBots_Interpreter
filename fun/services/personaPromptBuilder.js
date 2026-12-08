@@ -7,7 +7,7 @@
  * Aplica:
  * - Desassistencialização: fala autêntica, primeira pessoa, gírias e humor brasileiro.
  * - Cadência e comprimento variável: de one-liners rápidos de zoeira a respostas contextualizadas.
- * - Consciência temporal: calibra energia pelo horário e dia da semana.
+ * - Contexto temporal: fornece data e hora quando relevantes para a conversa.
  * - Integração de identidade, lore, afinidades sociais e fatos confirmados.
  */
 
@@ -25,7 +25,7 @@ export function cleanPromptText(value, maxChars = Infinity) {
 }
 
 /**
- * Consciência temporal: calibra a energia e o tom sem citar o relógio desnecessariamente.
+ * Fornece a data e a hora locais como referência para a conversa.
  */
 export function buildTemporalBlock(now = Date.now(), timeZone = 'America/Sao_Paulo') {
   const tz = String(timeZone || 'America/Sao_Paulo');
@@ -40,9 +40,7 @@ export function buildTemporalBlock(now = Date.now(), timeZone = 'America/Sao_Pau
     return '';
   }
   if (!date || !clock || !Number.isFinite(hour) || hour > 23) return '';
-  const period = hour < 6 ? 'madrugada' : hour < 12 ? 'manhã' : hour < 18 ? 'tarde' : 'noite';
-  const weekend = /s[áa]bado|domingo/i.test(date);
-  return `Agora é ${date}, ${clock} (${period}${weekend ? ', fim de semana' : ''}). Calibre a energia pelo horário (madrugada = resposta mais curta e devagar; fim de semana = clima de folga), mas não cite o relógio nem a data de graça.`;
+  return `Agora é ${date}, ${clock}. Use a data e a hora apenas quando forem relevantes para a conversa.`;
 }
 
 /**
