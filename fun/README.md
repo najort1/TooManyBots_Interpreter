@@ -254,15 +254,63 @@ Ajuda no zap: `/ajuda` · `/ajuda economia` · `/ajuda mundo` · `/ajuda cassino
 | **Conquistas** | `/conquistas` |
 | **Social** | `/marry @user` `/aceitar` `/recusar` `/divorce` `/ship @a @b` |
 | **Emprego** | `/emprego` `/emprego bombeiro` `/demitir sim` `/trabalhar` |
-| **Jogos** | `/cf 20 cara` `/sorte` `/aposta @user 20 cara` `/roletarussa` `/puxar` |
+| **Jogos** | `/cf 20 cara` `/sorte` `/aposta @user 20 cara` `/dados @user 30` `/roletarussa` `/puxar` |
 | **Cassino** | `/roleta` `/slot` `/crash` `/bj` `/bingo` `/torneio` `/rankcassino` |
 | **Zoeira** | `/tarot` `/cancelar` `/fofoca` `/oraculo` `/illuminati` `/roast` `/lore` |
 | **Persona** | Cite `bot` ou marque o bot com `@` para ele responder como um membro do grupo. Respeita quiet hours, cooldown e toggle por grupo no dashboard. |
 | **Panelinhas** | `/panelinha` `/ponte` `/missao` `/squad` `/evento` |
 | **Mídia** | `/fig` (legenda na mídia ou reply) `/figaudio` (vídeo → figurinha com o áudio do vídeo; foto respondendo um áudio também vale) |
+| **Pacotes pessoais** | `/figpack listar` `/figpack criar Memes` `/figpack add` `/figpack enviar Memes` |
+| **Mídia pública por link** | `/tok <link>` `/insta <link>` `/x <link>` `/yt <link>` |
+| **Figurinhas por link** | `/figtok <link>` `/figinsta <link>` `/figx <link>` `/figyt <link>` |
 | **Privado** | `/grupo` (escopo do DM, se `allowDm`) |
 
+Os comandos por link funcionam no privado se `allowDm` estiver habilitado e o usuário estiver em pelo menos um grupo com o bot. A mídia volta no chat de onde veio o comando.
+
+Em TikTok, Instagram e X, fotos avulsas chegam direto e álbuns de até 20 imagens abrem um seletor. Toque nas fotos para marcá-las e escolha *Enviar seleção* ou *Enviar todas*. Se os controles não estiverem disponíveis, cite o menu e responda `foto 1`, `foto enviar` ou `foto todas`. O seletor expira em dois minutos.
+
+Em álbuns do Instagram com fotos e vídeo, o seletor também oferece *Vídeo da publicação* ou *Figurinha do vídeo*, conforme o comando usado. Para escolher essa opção por texto, cite o menu e responda `foto vídeo`.
+
+Quando o vídeo tem som, os comandos `/figtok`, `/figinsta`, `/figx` e `/figyt` oferecem *Com áudio* e *Sem áudio*. Se os botões estiverem indisponíveis, cite o menu e responda `com áudio` ou `sem áudio`.
+
 Lista viva e completa: `fun/formatters/helpGuide.js` + `fun/constants.js` (aliases).
+
+### Botões, duelos e menções
+
+Os novos menus do Fun são de uso único. Só o destinatário pode escolher uma ação no chat onde o menu apareceu. Os botões expiram e deixam de funcionar quando o bot reinicia. Se o WhatsApp não mostrar os botões, use o comando de texto correspondente.
+
+- **Duelos.** No grupo, envie `/aposta @user 20 cara` para apostar 20 moedas em cara ou coroa, ou `/dados @user 30` para disputar 30 moedas nos dados. O adversário pode tocar em **Aceitar** ou **Recusar** no próprio desafio. Por texto, `/aceitar` e `/recusar` respondem à proposta pendente mais recente. Se houver mais de uma, use os botões da proposta desejada.
+- **Persona.** Pergunte ao bot “quem são os mais ricos?” ou “como vejo meu perfil?”. A resposta pode oferecer atalhos para `/rank`, `/rankcoins`, `/rankmessages`, `/perfil` ou `/ajuda`, conforme o pedido. O comando só roda quando você o escolhe.
+- **Menções.** Quando o WhatsApp disponibiliza o nome de usuário, você pode digitar `@username` nos duelos. Uma marcação nativa ou uma resposta citada tem prioridade. A persona também pode marcar um participante pelo nome quando encontra uma correspondência única no grupo. Em caso de dúvida, marque a pessoa pelo seletor do WhatsApp.
+
+### Pacotes pessoais de figurinhas
+
+Cada usuário pode manter até cinco pacotes no total. Use nomes distintos com até 40 caracteres. `Memes` e `memes` identificam o mesmo pacote.
+
+1. Crie um pacote com `/figpack criar Meus memes`.
+2. Responda a uma figurinha com `/figpack add` e toque no pacote desejado em até 60 segundos. Só você pode escolher. Pacotes lotados aparecem na lista sem botão. Para adicionar diretamente ou se os botões não aparecerem, responda à figurinha original com `/figpack add Meus memes`. Cada pacote comporta até 60 figurinhas de até 1 MiB cada.
+3. Consulte seus pacotes com `/figpack listar`. Para remover a primeira figurinha, use `/figpack remover 1 Meus memes`.
+4. Envie `/figpack enviar Meus memes` no chat onde deseja compartilhar o pacote. Os participantes podem abri-lo e salvá-lo no WhatsApp.
+
+Os pacotes usam o autor **chupebot**. Para incluir som, responda à figurinha sonora no próprio chat. O bot aceita uma faixa Ogg Opus ou MP4/M4A de até 1 MiB e 30 segundos por figurinha, além da imagem. A reprodução depende do cliente do WhatsApp.
+
+Também dá para digitar `/figpack add` sem citar mensagem e enviar a figurinha no mesmo chat em até 2 minutos. O bot aguarda a próxima figurinha enviada por você, detecta o som automaticamente e mostra os pacotes. Para escolher o destino antes do envio, use `/figpack add Meus memes`. Use `/figpack cancelar` para encerrar a espera.
+
+O WhatsApp pode omitir o som ao citar uma figurinha. Nesse caso, `/figpack add` tenta recuperar o áudio da mensagem original no cache deste chat. Se faltou áudio, digite `/figpack add Meus memes` sem citar mensagem e envie a original. O bot restaura o som da mesma imagem sem ocupar outra vaga, mesmo no pacote cheio. Se o bot detectar áudio mas não conseguir lê-lo, cancela a inclusão. Para trocar uma faixa que já existe, remova a figurinha antes de adicionar a nova versão.
+
+Confira o total e as posições dos itens com som em `/figpack listar`. Para receber a figurinha da posição 1 com áudio separadamente, use `/figpack tocar 1 Meus memes`.
+
+Para apagar o pacote, digite `/figpack excluir Meus memes`. Confirme pelo botão ou com `/figpack confirmar <código>` em até 60 segundos. A exclusão não remove cópias que outras pessoas já salvaram.
+
+### Piloto de figurinha com áudio
+
+Para testar a conversão adaptativa de vídeo com áudio, acrescente `"stickerStrategy": "adaptive-cbr"` ao `fun/config.user.json` (ou ao caminho em `FUN_USER_CONFIG_PATH`) e reinicie o Fun. O FFmpeg precisa de `libwebp`, `libopus` e suporte a WebP animado. Use `"stickerStrategy": "ladder"` para voltar ao conversor padrão. `/fig` e fotos com áudio citado continuam no fluxo existente.
+
+Com essa configuração, a opção *Com áudio* dos comandos `/figtok`, `/figinsta`, `/figx` e `/figyt` usa o CBR adaptativo, inclusive ao escolher o vídeo de um álbum. A opção *Sem áudio* usa o conversor atual.
+
+No piloto, use `/figaudio 0-12` ou `/figaudio 0:03-0:14,5` para recortar um vídeo pela posição inicial e final. Sem trecho explícito, a estratégia usa até os 30 segundos iniciais. A busca adaptativa tem orçamento de 8 segundos. Em uma janela automática de até 6 segundos, o conversor padrão pode gerar o WebP se a busca já comprovou o alinhamento do áudio. A duração e a sincronia são verificadas antes do envio. O log registra a estratégia usada, a janela, o tamanho das mídias e o motivo de encerramento da busca.
+
+No painel administrativo, abra **Logs** e selecione **Figurinhas CBR** (`adaptive-cbr`). A preparação e o envio são eventos separados. As métricas de preparação incluem tempo, motivo de encerramento, cadência, tamanhos e durações quando medidos. O envio indica apenas o retorno do transporte do bot. O histórico operacional fica no buffer em memória e guarda apenas métricas técnicas.
 
 ---
 
