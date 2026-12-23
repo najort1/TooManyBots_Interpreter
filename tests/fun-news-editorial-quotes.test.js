@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 
 import { initDb } from '../db/index.js';
 import { getDb } from '../db/context.js';
@@ -130,6 +131,21 @@ test('editorial pool: frase curta realmente não trivial passa; assinatura numé
     selectEditorialQuotes(numericAuthor, { getContactDisplayName: () => '5511999990001' }),
     []
   );
+});
+
+test('editorial pool: risada longa seguida de comentário é avaliada sem bloquear a seleção', () => {
+  const laughter = 'k'.repeat(120);
+  const comment = `${laughter} virou ata`;
+  const messages = [
+    message({ messageId: 'laugh', text: `${laughter} kkk` }),
+    message({ messageId: 'comment', text: comment }),
+  ];
+
+  // O prazo do VM interrompe a regex se o filtro voltar a travar de forma síncrona.
+  const quotes = runInNewContext('selectEditorialQuotes(messages)', { selectEditorialQuotes, messages }, {
+    timeout: 1000,
+  });
+  assert.deepEqual(quotes.map((quote) => quote.text), [comment]);
 });
 
 test('editorial pool: dupla canônica nome+frase de JIDs distintos sai antes do 1-por-autor e do top-N', () => {

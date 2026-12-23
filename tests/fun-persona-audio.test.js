@@ -97,14 +97,19 @@ test('persona audio: preserva a transcrição narrada na resposta e na thread', 
     const repository = createFunPersonaRepository({ getDatabase: getDb });
     const scope = uniqueGroup();
     const messages = [];
+    const voiceText = 'A resposta <short pause> narrada da persona. <chuckle>';
+    let synthesizedText;
     const service = createPersonaService({
       personaRepository: repository,
       groupRepository: createFunGroupRepository({ getDatabase: getDb }),
       personaToolExecutor: { execute: async () => ({ ok: false }) },
-      generateZen: async () => '{"type":"audio","text":"A resposta narrada da persona."}',
+      generateZen: async () => JSON.stringify({ type: 'audio', text: voiceText }),
       personaTtsService: {
         isAvailable: () => true,
-        synthesize: async () => ({ ok: true, buffer: Buffer.from('ogg'), mimeType: 'audio/ogg; codecs=opus' }),
+        synthesize: async (text) => {
+          synthesizedText = text;
+          return { ok: true, buffer: Buffer.from('ogg'), mimeType: 'audio/ogg; codecs=opus' };
+        },
       },
     });
 
@@ -120,6 +125,7 @@ test('persona audio: preserva a transcrição narrada na resposta e na thread', 
     });
 
     assert.equal(result.responded, true);
+    assert.equal(synthesizedText, voiceText);
     assert.equal(result.response, 'A resposta narrada da persona.');
     assert.equal(messages[0].ptt, true);
     assert.equal(messages[0].mimetype, 'audio/ogg; codecs=opus');
@@ -221,7 +227,7 @@ test('persona audio: falha de TTS envia a mesma fala como texto com aviso no top
   await withLiveLlm(async () => {
     const messages = [];
     const { service } = createService({
-      generateZen: async () => '{"type":"audio","text":"Não vou ficar em silêncio."}',
+      generateZen: async () => '{"type":"audio","text":"<sigh> Não vou ficar em silêncio."}',
       personaTtsService: { isAvailable: () => true, synthesize: async () => ({ ok: false, reason: 'generation-error' }) },
     });
 
@@ -403,7 +409,7 @@ test('persona audio: tool send_voice com falha de TTS avisa no topo que tentou u
     let generations = 0;
     const { service } = createService({
       generateZen: async () => (++generations === 1)
-        ? '{"type":"tool_call","name":"send_voice","arguments":{"text":"Tentativa de cantar."}}'
+        ? '{"type":"tool_call","name":"send_voice","arguments":{"text":"Tentativa de cantar. <chuckle>"}}'
         : '{"type":"reply","text":"mandei aí"}',
       personaTtsService: {
         isAvailable: () => true,
@@ -425,5 +431,7 @@ test('persona audio: tool send_voice com falha de TTS avisa no topo que tentou u
     assert.equal(result.responded, true);
     const textMsg = messages.find((m) => typeof m.text === 'string' && m.text.includes('Tentou usar (audio) mas falhou'));
     assert.ok(textMsg, 'deve conter o indicativo no topo de que a tool de áudio falhou');
+    assert.match(textMsg.text, /Tentativa de cantar\./);
+    assert.doesNotMatch(textMsg.text, /<chuckle>/);
   });
 });

@@ -316,6 +316,10 @@ test('C7/T033: config normaliza caps; serviço limita itens e tick limita chamad
   });
   const tick = await mod.tickWorldEvents({ now: 1_000, sendText: async () => {} });
   assert.equal(swept.length, 2); assert.equal(tick.results.some((result) => result.reason === 'stub-failure'), true);
+  assert.deepEqual(
+    tick.results.filter(({ kind }) => kind === 'self-heal').map(({ scopeKey, ok }) => [scopeKey, ok]),
+    [[scopes[0], false], [scopes[1], true]],
+  );
   const quietMod = createFunModule({ getConfig: () => ({ enabled: true, worldAutonomous: true, worldQuietHoursEnabled: true, worldQuietHourStart: 0, worldQuietHourEnd: 24, groupWhitelistJids: [group()], selfHealEnabled: true, selfHealIntervalMs: 1, selfHealMaxCallsPerRun: 1 }), selfHealingService: { runSweep: async () => { throw new Error('não deve executar'); } } });
   const quiet = await quietMod.tickWorldEvents({ now: 1_000, sendText: async () => {} });
   assert.equal(quiet.results.some((result) => result.kind === 'self-heal'), false);

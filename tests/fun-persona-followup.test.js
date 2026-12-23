@@ -151,3 +151,50 @@ test('follow-up tick selects stored message and sends an exact quote once', asyn
   assert.equal(followupRepository.get(scopeKey).status, 'completed');
   assert.equal((await service.tick({ sock: {}, funConfig: config(), now: 130_000 })).length, 0);
 });
+
+test('tryIdleFollowUp delivers short conversational replies (< 18 chars) such as "e o bambu? kkk"', async () => {
+  const previous = process.env.FUN_DISABLE_LIVE_LLM;
+  delete process.env.FUN_DISABLE_LIVE_LLM;
+  try {
+    const scopeKey = uniqueScope();
+    const personaRepository = createFunPersonaRepository({ getDatabase: getDb });
+    const groupRepository = createFunGroupRepository({ getDatabase: getDb });
+    const sent = [];
+    const service = createPersonaService({
+      personaRepository,
+      groupRepository,
+      generateZen: async () => JSON.stringify({
+        type: 'follow_up',
+        replyToMessageId: '3EB0EAD84009E62EC9DE9E',
+        text: 'e o bambu? kkk',
+      }),
+    });
+    const sock = {
+      user: { id: '174994885714120:0@s.whatsapp.net', lid: '174994885714120@lid' },
+      sendMessage: async (jid, content, options) => {
+        sent.push({ jid, content, options });
+        return { key: { id: 'bot-short-1' } };
+      },
+    };
+    const followup = await service.tryIdleFollowUp({
+      scopeKey,
+      candidates: [{
+        messageId: '3EB0EAD84009E62EC9DE9E',
+        authorJid: '224914703405254@lid',
+        authorLabel: 'Samuel',
+        text: 'a mulher da a luz por baixo, e o poste da a luz por cima',
+      }],
+      sock,
+      funConfig: config(),
+      now: 10_000,
+    });
+    assert.equal(followup.responded, true, JSON.stringify(followup));
+    assert.equal(followup.response, 'e o bambu? kkk');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].content.text, 'e o bambu? kkk');
+    assert.equal(sent[0].options.quoted.key.id, '3EB0EAD84009E62EC9DE9E');
+  } finally {
+    if (previous === undefined) process.env.FUN_DISABLE_LIVE_LLM = '1';
+    else process.env.FUN_DISABLE_LIVE_LLM = previous;
+  }
+});

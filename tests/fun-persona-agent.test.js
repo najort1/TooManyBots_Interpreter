@@ -74,8 +74,11 @@ test('persona agent: áudio é aceito no protocolo e só aparece no manifesto qu
   assert.deepEqual(rootAudio.envelope.actions, [{ type: 'audio', text: 'fala narrada' }]);
   assert.deepEqual(actionAudio.envelope.actions, [{ type: 'audio', text: 'fala narrada' }]);
   assert.equal(parsePersonaEnvelope('{"type":"audio","text":""}').reason, 'empty-audio');
-  assert.doesNotMatch(buildPersonaToolManifest(), /"type":"audio"/);
-  assert.match(buildPersonaToolManifest({ audioEnabled: true }), /"type":"audio"/);
+  assert.doesNotMatch(buildPersonaToolManifest(), /"type":"audio"|<short pause>/);
+  const manifest = buildPersonaToolManifest({ audioEnabled: true });
+  assert.match(manifest, /"type":"audio"/);
+  assert.match(manifest, /<short pause>/);
+  assert.match(manifest, /arguments\.text de send_voice/);
 });
 
 test('persona agent: protocolo preserva respostas longas sem teto e respeita teto explícito', () => {

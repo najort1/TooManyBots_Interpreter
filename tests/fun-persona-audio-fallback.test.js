@@ -278,7 +278,7 @@ test('falha remota: 1 ASR com os bytes ORIGINAIS e 1 chamada texto-only sem míd
     assert.equal(fallback.userJid, primary.userJid, 'atribuição de autor preservada');
     assert.equal(fallback.scopeKey, primary.scopeKey, 'atribuição de escopo preservada');
     assert.equal(fallback.redactContent, true, 'fallback texto-only trafega em modo redigido');
-    assert.ok(!primary.redactContent, 'primário não ganha redaction (sem expansão de escopo)');
+    assert.equal(primary.redactContent, true, 'primário protege a memória privada da persona');
     assert.ok(fallback.timeoutMs <= 20_000, 'chamada de fallback é limitada pelo config');
     assert.deepEqual(harness.messages.map((m) => m.text), ['Churrasco no fim de semana, eu tô dentro.']);
   });
@@ -491,7 +491,7 @@ test('turno de texto saudável não toca em nada do fallback de voz', async () =
     assert.equal(result.audioFallback, undefined);
     assert.equal(harness.calls.describe.length, 0);
     assert.equal(harness.calls.transcript.length, 0);
-    assert.ok(!harness.calls.zen[0].redactContent, 'turno normal não é redigido');
+    assert.equal(harness.calls.zen[0].redactContent, true, 'turno normal também protege a memória privada');
   });
 });
 

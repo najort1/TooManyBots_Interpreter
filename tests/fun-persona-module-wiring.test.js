@@ -21,13 +21,16 @@ function uniqueJid(prefix = '5511') {
 test('REGRESSAO persona: propaga menção e reply extended-text para tryRespond', async () => {
   const botJid = uniqueJid('5599');
   const mentionedJids = [botJid];
-  const quotedParticipant = botJid;
+  const quotedParticipant = uniqueJid();
+  const quotedMessageId = 'mensagem-citada';
+  const quotedText = 'texto da mensagem citada';
   const sock = {
     user: { id: `${botJid.split('@')[0]}:0` },
     sendMessage: async () => ({ ok: true }),
   };
 
   const calls = [];
+  const contextEvents = [];
   let resolveTryRespond;
   const tryRespondCalled = new Promise((resolve) => { resolveTryRespond = resolve; });
   const personaService = {
@@ -50,6 +53,12 @@ test('REGRESSAO persona: propaga menção e reply extended-text para tryRespond'
       groupWhitelistJids: [chatJid],
     }),
     personaService,
+    personaContextService: {
+      build: (event) => {
+        contextEvents.push(event);
+        return { immediateContext: [] };
+      },
+    },
     getSock: () => sock,
     sendText: async (sockArg, jid, text) => sock.sendMessage(jid, { text }),
     getLogger: () => null,
@@ -63,7 +72,8 @@ test('REGRESSAO persona: propaga menção e reply extended-text para tryRespond'
     messageType: 'extended-text',
     mentionedJids,
     quotedParticipant,
-    quotedText: 'texto da mensagem citada',
+    quotedMessageId,
+    quotedText,
     rawMessage: null,
   });
   await tryRespondCalled;
@@ -73,5 +83,9 @@ test('REGRESSAO persona: propaga menção e reply extended-text para tryRespond'
   assert.equal(calls[0].messageType, 'extended-text');
   assert.deepEqual(calls[0].mentionedJids, mentionedJids);
   assert.equal(calls[0].quotedParticipant, quotedParticipant);
-  assert.equal(calls[0].quotedText, 'texto da mensagem citada');
+  assert.equal(calls[0].quotedText, quotedText);
+  assert.equal(contextEvents.length, 1);
+  assert.equal(contextEvents[0].quotedMessageId, quotedMessageId);
+  assert.equal(contextEvents[0].quotedParticipant, quotedParticipant);
+  assert.equal(contextEvents[0].quotedText, quotedText);
 });

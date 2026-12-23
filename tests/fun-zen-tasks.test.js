@@ -179,6 +179,13 @@ test('sanitizeFlavor rejeita inglês e fragmento incompleto', () => {
     sanitizeFlavor('A moeda te escolheu hoje. Aproveita antes dela te trair.'),
     /moeda/i
   );
+  // Sem piso artificial de tamanho para respostas curtas em pt-BR, mantendo rejeição de meta/inglês/placar.
+  assert.equal(sanitizeFlavor('e o bambu? kkk'), 'e o bambu? kkk');
+  assert.equal(sanitizeFlavor('tmj kkk'), 'tmj kkk');
+  assert.equal(sanitizeFlavor('kkkk'), 'kkkk');
+  assert.equal(sanitizeFlavor('oi'), 'oi');
+  assert.equal(sanitizeFlavor('luck disguised as skill'), '');
+  assert.equal(sanitizeFlavor('Você ganhou 999 coins.'), '');
 });
 
 test('sanitizers de assalto e jornal aceitam {line} e texto legado', async () => {
