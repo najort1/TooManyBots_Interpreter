@@ -18,6 +18,7 @@ import { formatPlainEntry } from './plainLogger.js';
 const KEY_ARROW_UP = '\u001b[A';
 const KEY_ARROW_DOWN = '\u001b[B';
 const KEY_TAB = '\t';
+const KEY_S = 's';
 const KEY_Q = 'q';
 const KEY_CTRL_C = '\u0003';
 
@@ -44,6 +45,7 @@ export function createFunTui({
   let running = false;
   let focus = DEFAULT_PANEL;
   let scrollOffset = 0;
+  let sanitize = false;
   let timer = null;
   let rl = null;
   let width = sink.columns || 80;
@@ -63,7 +65,7 @@ export function createFunTui({
       width = sink.columns || width;
       height = sink.rows || height;
       const snapshot = bus.buildSnapshot({ funConfig, now: Date.now() });
-      const screen = renderer.renderDashboard(snapshot, { width, height, focus, scrollOffset, allow: true });
+      const screen = renderer.renderDashboard(snapshot, { width, height, focus, scrollOffset, sanitize, allow: true });
       sink.write(screen);
     } catch (err) {
       // Erro de render não pode derrubar o bot
@@ -106,6 +108,9 @@ export function createFunTui({
     } else if (data === KEY_TAB) {
       const next = focusNextPanel(focus);
       if (next) { focus = next; scrollOffset = 0; refresh(); }
+    } else if (data === KEY_S) {
+      sanitize = !sanitize;
+      refresh();
     } else if (data === KEY_Q || data === KEY_CTRL_C) {
       stop();
       process.exit(0);

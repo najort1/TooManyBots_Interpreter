@@ -5,8 +5,7 @@
  * Contrato: contracts/audit-events.md §3 (panel 'groups')
  */
 
-import { paint, FG, STYLE, truncate, repeat } from '../ansi.js';
-import { sanitizeScope } from '../auditBus.js';
+import { paint, FG, STYLE, truncate, repeat, terminalText } from '../ansi.js';
 
 const HEADER_TITLE = 'Grupos Ativos';
 
@@ -65,9 +64,8 @@ function renderGroupBlock(g = {}, { width, allow }) {
     lines.push(`  cmds: ${parts.join(' · ')}`);
   }
 
-  // JID truncado (FR-015) — apenas se não temos nome amigável conhecido
   if (!g.name && g.jid) {
-    lines.push(paint(FG.gray, `  ${sanitizeScope(g.jid)}`, { allow }));
+    lines.push(paint(FG.gray, `  ${terminalText(g.jid)}`, { allow }));
   }
 
   return lines.map(l => truncate(String(l), width)).join('\n');

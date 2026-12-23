@@ -22,7 +22,11 @@ export const KIND_TO_CATEGORY = Object.freeze({
   'self-heal': 'self-heal',
   'memory-extract': 'memory',
   'persona-social-hints': 'persona',
+  'persona-chemistry': 'persona',
+  'persona-followup': 'persona',
   'group-news': 'news',
+  'group-event-batch': 'world',
+  'event-reminder': 'world',
   'market': 'market',
   'economy-tick': 'economy',
   'event': 'market',
@@ -106,11 +110,13 @@ export function hasSensitiveContent(detail) {
  * @param {number} [opts.maxHistory] limite do ring buffer
  * @param {number} [opts.startedAt] timestamp de início do processo
  * @param {object} [opts.sources] fontes injetadas (getSnapshot, getLlmMetrics, etc.)
+ * @param {(entry: object) => void} [opts.onEntry] destino dos eventos aceitos
  */
 export function createAuditBus({
   maxHistory = 200,
   startedAt = Date.now(),
   sources = {},
+  onEntry,
 } = {}) {
   const limit = Math.max(2, Math.min(2000, Math.floor(Number(maxHistory) || 200)));
   const history = [];
@@ -131,16 +137,11 @@ export function createAuditBus({
     const category = CATEGORIES.includes(entry.category) ? entry.category : 'system';
     const level = VALID_LEVELS.has(entry.level) ? entry.level : 'info';
     const kind = String(entry.kind || '').slice(0, 64);
-    const scope = sanitizeScope(entry.scope);
+    const scope = String(entry.scope ?? '').trim() || null;
     const ok = entry.ok == null ? null : Boolean(entry.ok);
 
-    // Guarda contra PII/NSFW no detail
     let detail = null;
     if (entry.detail != null) {
-      if (hasSensitiveContent(entry.detail)) {
-        discardedCount += 1;
-        return null;
-      }
       try {
         detail = JSON.parse(JSON.stringify(entry.detail));
       } catch {
@@ -151,7 +152,10 @@ export function createAuditBus({
     const normalized = { ts, category, level, kind, scope, ok, detail };
 
     history.push(normalized);
-    while (history.length > limit) history.shift();
+    if (history.length > limit) {
+      history.shift();
+      discardedCount += 1;
+    }
 
     const cBy = countersByCategory.get(category) || 0;
     countersByCategory.set(category, cBy + 1);
@@ -169,7 +173,26 @@ export function createAuditBus({
       if (detail.failed != null) selfHealCounters.failed = Number(detail.failed) || 0;
     }
 
+    onEntry?.(normalized);
     return normalized;
+  }
+
+  function recordLlmResult({ task, provider, model, status, durationMs, totalTokens, scopeKey }) {
+    const ok = status === 'success';
+    return emit({
+      category: 'llm',
+      level: ok ? 'ok' : 'error',
+      kind: task,
+      scope: /^\d+(?:-\d+)?@g\.us$/.test(scopeKey) ? scopeKey : null,
+      ok,
+      detail: {
+        provider,
+        model,
+        durationMs,
+        totalTokens,
+        code: ok ? 'LLM_OK' : status === 'timeout' ? 'LLM_TIMEOUT' : 'LLM_ERROR',
+      },
+    });
   }
 
   /**
@@ -198,14 +221,13 @@ export function createAuditBus({
       const kind = String(r?.kind || 'unknown');
       const category = KIND_TO_CATEGORY[kind] || 'system';
       const ok = r?.ok == null ? null : Boolean(r.ok);
-      const scope = sanitizeScope(r?.scopeKey);
       const reason = r?.ok === false ? String(r.reason || 'unknown') : null;
       emit({
         ts: tickAt,
         category,
         level: ok === false ? 'warn' : (ok === true ? 'ok' : 'info'),
         kind,
-        scope,
+        scope: r?.scopeKey,
         ok,
         detail: reason ? { reason } : null,
       });
@@ -295,6 +317,7 @@ export function createAuditBus({
 
   return {
     emit,
+    recordLlmResult,
     recordWorldTick,
     buildSnapshot,
     sanitizeScope,

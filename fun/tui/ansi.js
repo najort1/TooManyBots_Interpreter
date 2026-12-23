@@ -78,7 +78,28 @@ export function truncate(text, max) {
   const t = String(text ?? '');
   if (max <= 0) return '';
   if (t.length <= max) return t;
-  return `${t.slice(0, Math.max(0, max - 1))}…`;
+  const parts = t.split(/(\x1b\[[\d;]*m)/);
+  if (parts.length === 1) return `${t.slice(0, max - 1)}…`;
+  const visibleLength = parts.reduce((length, part, index) => index % 2 ? length : length + part.length, 0);
+  if (visibleLength <= max) return t;
+
+  let clipped = '';
+  let remaining = max - 1;
+  for (const [index, part] of parts.entries()) {
+    if (index % 2) {
+      clipped += part;
+    } else if (part.length > remaining) {
+      return `${clipped}${part.slice(0, remaining)}…${RESET}`;
+    } else {
+      clipped += part;
+      remaining -= part.length;
+    }
+  }
+  return t;
+}
+
+export function terminalText(value) {
+  return String(value ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
 }
 
 /**

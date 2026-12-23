@@ -6,9 +6,8 @@
  * Contrato: contracts/audit-events.md §3 (panel 'economy')
  */
 
-import { paint, FG, STYLE, truncate, repeat } from '../ansi.js';
+import { paint, FG, STYLE, truncate, repeat, terminalText } from '../ansi.js';
 import { formatLevelIcon } from '../renderer.js';
-import { sanitizeScope } from '../auditBus.js';
 
 const HEADER_TITLE = 'Economia do Mundo';
 const MAX_DETAIL = 5; // últimos N economia-tick exibidos
@@ -59,7 +58,7 @@ export function renderEconomyPanel(snapshot = {}, opts = {}) {
 
 function formatEconEntry(entry, { width, allow }) {
   const icon = formatLevelIcon(entry, allow);
-  const scope = entry.scope ? ` ${paint(FG.cyan, truncate(String(sanitizeScope(entry.scope)), 20), { allow })}` : '';
+  const scope = entry.scope ? ` ${paint(FG.cyan, terminalText(entry.scope), { allow })}` : '';
   const d = entry.detail || {};
   const parts = [];
   if (Number(d.changed) > 0) parts.push(`${d.changed}ItemAt`);
@@ -67,7 +66,7 @@ function formatEconEntry(entry, { width, allow }) {
   if (Number(d.scheduledApplied) > 0) parts.push(`${d.scheduledApplied}reg`);
   if (d.reason && entry.ok === false) parts.push(String(d.reason));
   if (d.nextInMs && entry.ok === false) parts.push(`_próx ${formatMs(d.nextInMs)}`);
-  const detailStr = parts.length ? ` ${paint(FG.gray, truncate(parts.join(' · '), 40), { allow })}` : '';
+  const detailStr = parts.length ? ` ${paint(FG.gray, truncate(terminalText(parts.join(' · ')), 40), { allow })}` : '';
   const time = formatTime(Number(entry.ts) || Date.now());
   return truncate(`${paint(FG.gray, time, { allow })} ${icon}${scope}${detailStr}`, width);
 }

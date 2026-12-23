@@ -17,11 +17,14 @@ import {
   padCenter,
   repeat,
   truncate,
+  terminalText,
   isAnsiAllowed,
   RESET,
   CLEAR_SCREEN,
   CURSOR_HOME,
 } from './ansi.js';
+import { sanitizeAuditEntry } from '../runtimeControl.js';
+import { hasSensitiveContent, sanitizeScope } from './auditBus.js';
 
 export const PANELS = ['audit', 'health', 'llm', 'economy', 'groups'];
 export const DEFAULT_PANEL = 'audit';
@@ -45,6 +48,16 @@ export function createRenderer(panels = {}) {
     const focus = PANELS.includes(opts.focus) ? opts.focus : DEFAULT_PANEL;
     const scrollOffset = Math.max(0, Math.floor(Number(opts.scrollOffset) || 0));
     const panelFns = panels[focus] || panels[DEFAULT_PANEL] || null;
+    const sanitize = opts.sanitize === true;
+    if (sanitize) {
+      const history = (snapshot.history ?? []).flatMap((entry) => {
+        if (hasSensitiveContent(entry?.detail)) return [];
+        const visible = sanitizeAuditEntry(entry);
+        return visible ? [{ ...visible, detail: visible.meta }] : [];
+      });
+      const groups = (snapshot.groups ?? []).map((group) => ({ ...group, jid: sanitizeScope(group.jid) }));
+      snapshot = { ...snapshot, history, groups };
+    }
 
     const bodyLines = [];
     bodyLines.push(renderHeader(snapshot, { width, allow }));
@@ -70,7 +83,7 @@ export function createRenderer(panels = {}) {
       bodyLines.push(...mini);
     }
 
-    bodyLines.push(renderFooter(snapshot, { width, focus, allow }));
+    bodyLines.push(renderFooter(snapshot, { width, focus, sanitize, allow }));
 
     // Compõe a tela completa
     const prefix = allow ? `${CURSOR_HOME}${CLEAR_SCREEN}` : '';
@@ -89,13 +102,13 @@ export function createRenderer(panels = {}) {
     return `${paint(STYLE.bold, 'fun', { allow })} ${header}${'\n'}${bar}`;
   }
 
-  function renderFooter(snapshot, { width, focus, allow }) {
+  function renderFooter(snapshot, { width, focus, sanitize, allow }) {
     const bar = repeat('─', width);
     const focusLabel = paint(STYLE.inverse, ` ${PANEL_LABELS[focus] || 'Auditoria'} `, { allow });
     const others = PANELS.filter(p => p !== focus)
       .map(p => paint(FG.gray, PANEL_LABELS[p], { allow }))
       .join(' ');
-    const keys = paint(FG.gray, '↑↓ rolar · Tab painel · q sair', { allow });
+    const keys = paint(FG.gray, `↑↓ rolar · Tab painel · s máscara ${sanitize ? 'on' : 'off'} · q sair`, { allow });
     const statusBits = renderStatusBits(snapshot, { allow });
     return `${bar}\n${focusLabel}  ${others}   ${keys}${statusBits}`;
   }
@@ -111,7 +124,7 @@ export function createRenderer(panels = {}) {
   function renderMini(snapshot, { width, allow }) {
     const conn = renderConnectionBadge(snapshot.connection, allow);
     const last = snapshot.history?.[0];
-    const lastLine = last ? `${formatLevelIcon(last, allow)} ${truncate(last.kind, 18)} ${truncate(last.scope || '', 12)}` : '—';
+    const lastLine = last ? `${formatLevelIcon(last, allow)} ${truncate(terminalText(last.kind), 18)} ${terminalText(last.scope)}` : '—';
     return [`${conn} · ${lastLine}`];
   }
 

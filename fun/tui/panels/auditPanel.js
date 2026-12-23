@@ -11,12 +11,12 @@ import {
   FG,
   STYLE,
   truncate,
+  terminalText,
   padCenter,
   repeat,
   RESET,
 } from '../ansi.js';
 import { formatLevelIcon, formatLevelLabel } from '../renderer.js';
-import { sanitizeScope } from '../auditBus.js';
 
 const EMPTY_MESSAGE = '— sem atividade auditorada —';
 const HEADER_TITLE = 'Auditoria do Mundo';
@@ -77,10 +77,8 @@ function formatEntry(entry, { width, allow }) {
   const icon = formatLevelIcon(entry, allow);
   const catColor = categoryColor(entry.category, allow);
   const category = paint(catColor, `[${String(entry.category || 'system')}]`, { allow });
-  const kind = truncate(String(entry.kind || ''), 22);
-  // Defesa em profundidade: se o snapshot vier com JID completo, sanitiza aqui
-  const scopeRaw = entry.scope != null ? sanitizeScope(entry.scope) : null;
-  const scopeTxt = scopeRaw ? ` ${paint(FG.cyan, truncate(String(scopeRaw), 20), { allow })}` : '';
+  const kind = truncate(terminalText(entry.kind), 22);
+  const scopeTxt = entry.scope ? ` ${paint(FG.cyan, terminalText(entry.scope), { allow })}` : '';
   const detailTxt = formatDetailLine(entry.detail, allow);
 
   // Colunas: HH:MM:SS | icon | [cat] | kind | scope
@@ -99,13 +97,13 @@ function formatTime(ms) {
 function formatDetailLine(detail, allow) {
   if (detail == null) return '';
   try {
-    if (typeof detail === 'string') return ` ${paint(FG.gray, truncate(detail, 24), { allow })}`;
-    if (detail.reason) return ` ${paint(FG.gray, truncate(String(detail.reason), 24), { allow })}`;
+    if (typeof detail === 'string') return ` ${paint(FG.gray, truncate(terminalText(detail), 24), { allow })}`;
+    if (detail.reason) return ` ${paint(FG.gray, truncate(terminalText(detail.reason), 24), { allow })}`;
     const keys = Object.keys(detail);
     if (keys.length === 0) return '';
     const first = keys[0];
     const val = String(detail[first]);
-    return ` ${paint(FG.gray, truncate(`${first}=${val}`, 24), { allow })}`;
+    return ` ${paint(FG.gray, truncate(terminalText(`${first}=${val}`), 24), { allow })}`;
   } catch {
     return '';
   }
