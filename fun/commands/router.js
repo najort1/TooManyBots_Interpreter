@@ -1,4 +1,4 @@
-import { FUN_COMMAND_ALIASES, FUN_COMMANDS } from '../constants.js';
+import { FUN_COMMAND_ALIASES, FUN_COMMANDS, FUN_SOCIAL_MEDIA_COMMANDS } from '../constants.js';
 import { checkCommandAccess, COMMAND_DISABLED_MESSAGE } from './catalog.js';
 import { getReactionKind, normalizeReactionAction } from '../services/reactionMediaService.js';
 import { handleXpCommand } from './handlers/xp.js';
@@ -53,6 +53,8 @@ import {
 import { handleGroupScopeCommand } from './handlers/groupScope.js';
 import { handleStickerCommand } from './handlers/sticker.js';
 import { handleFigAudioCommand } from './handlers/figAudio.js';
+import { handleStickerPackCommand } from './handlers/stickerPack.js';
+import { handleSocialMediaCommand } from './handlers/socialMedia.js';
 import { handleReactionCommand } from './handlers/reaction.js';
 import { handleTarotCommand } from './handlers/tarot.js';
 import {
@@ -282,7 +284,10 @@ export async function routeFunCommand(ctx) {
   if (!parsed) return { handled: false };
 
   // Verifica permissões de comandos habilitados/desabilitados por grupo e regras NSFW
-  const disabledCommands = effectiveRates?.disabledCommands || funConfig?.disabledCommands || [];
+  const disabledCommands = [...(effectiveRates?.disabledCommands || funConfig?.disabledCommands || [])];
+  if (effectiveRates?.xpEnabled === false) {
+    disabledCommands.push(FUN_COMMANDS.XP, FUN_COMMANDS.PERFIL, FUN_COMMANDS.RANK);
+  }
   const permitirNsfw = Boolean(
     effectiveRates?.permitirNsfw ?? nsfwVoteRepository?.getPermitirNsfw?.(scopeKey)
   );
@@ -307,14 +312,19 @@ export async function routeFunCommand(ctx) {
     permitirNsfw,
   });
 
-  if (access.disabled) {
+  const allowStickerAudio = !checkCommandAccess({
+    command: FUN_COMMANDS.STICKER_AUDIO, disabledCommands,
+  }).disabled;
+  const playPackSound = parsed.command === FUN_COMMANDS.STICKER_PACK && parsed.args[0]?.toLowerCase() === 'tocar';
+  if (access.disabled || (playPackSound && !allowStickerAudio)) {
     if (access.reason === 'nsfw-not-forced') {
       await reply(
         'Comandos NSFW estão desabilitados neste grupo.\n' +
         'Use `/force_nsfw` para liberar o conteúdo adulto.'
       );
     } else {
-      await reply(COMMAND_DISABLED_MESSAGE);
+      const privateMedia = !isGroup && Object.hasOwn(FUN_SOCIAL_MEDIA_COMMANDS, parsed.command);
+      await reply(privateMedia ? 'Este comando está desabilitado no privado.' : COMMAND_DISABLED_MESSAGE);
     }
     return {
       handled: true,
@@ -331,7 +341,29 @@ export async function routeFunCommand(ctx) {
     // contador nunca pode derrubar o roteamento
   }
 
+  if (Object.hasOwn(FUN_SOCIAL_MEDIA_COMMANDS, parsed.command)) {
+    return handleSocialMediaCommand({
+      ...FUN_SOCIAL_MEDIA_COMMANDS[parsed.command],
+      command: parsed.command,
+      args: parsed.args,
+      funConfig,
+      socialMediaService: ctx.socialMediaService,
+      offerAudio: typeof sendAudioSticker === 'function' && allowStickerAudio,
+      openSocialAlbum: ctx.openSocialAlbum,
+      reply,
+      replySticker,
+      replyVideo: ctx.replyVideo,
+    });
+  }
+
   const base = {
+    replyActions: ctx.replyActions,
+    replyStickerPack: ctx.replyStickerPack,
+    armStickerSound: ctx.armStickerSound,
+    cancelStickerSound: ctx.cancelStickerSound,
+    replyAudioSticker: ctx.replyAudioSticker,
+    allowStickerAudio,
+    challengeId: ctx.challengeId,
     text,
     userJid,
     chatJid,
@@ -540,6 +572,8 @@ export async function routeFunCommand(ctx) {
       return handleRankCasinoCommand(base);
     case FUN_COMMANDS.GROUP_SCOPE:
       return handleGroupScopeCommand(base);
+    case FUN_COMMANDS.STICKER_PACK:
+      return handleStickerPackCommand(base);
     case FUN_COMMANDS.STICKER:
       return handleStickerCommand(base);
     case FUN_COMMANDS.STICKER_AUDIO:

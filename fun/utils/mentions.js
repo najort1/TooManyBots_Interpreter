@@ -120,7 +120,9 @@ export function resolveTwoTargets({
 
 export function parseAmountFromArgs(args = []) {
   for (const arg of args) {
-    const token = String(arg || '').trim().replace(/[^\d.-]/g, '');
+    const raw = String(arg || '').trim();
+    if (raw.includes('@')) continue;
+    const token = raw.replace(/[^\d.-]/g, '');
     // amount curto — evita interpretar telefone/LID como valor
     if (!token || token.length > 9) continue;
     const n = Number(token);

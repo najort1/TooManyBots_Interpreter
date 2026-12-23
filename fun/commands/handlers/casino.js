@@ -1,3 +1,4 @@
+import { replyChallenge } from './accept.js';
 import { parseAmountFromArgs, resolveUserTarget } from '../../utils/mentions.js';
 import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf, displayNameOnly } from '../../utils/userLabel.js';
@@ -330,6 +331,7 @@ export async function handleDiceDuelCommand({
   getContactDisplayName,
   listContacts,
   reply,
+  replyActions,
   args,
   mentionedJids,
   quotedParticipant,
@@ -388,14 +390,15 @@ export async function handleDiceDuelCommand({
     return { handled: true };
   }
 
-  await reply(
-    [
+  await replyChallenge({
+    result, reply, replyActions, prefix: p,
+    text: [
       '🎲 *Desafio de dados*',
       `*${nameOf(getContactDisplayName, userJid)}* desafiou *${nameOf(getContactDisplayName, target)}* por *${result.amount}* coins.`,
-      `*${nameOf(getContactDisplayName, target)}*: \`${p}aceitar\` ou \`${p}recusar\``,
+      `Por texto, \`${p}aceitar\` ou \`${p}recusar\` responde ao pedido mais recente.`,
       '_Expira em 5 minutos._',
-    ].join('\n')
-  );
+    ].join('\n'),
+  });
   return { handled: true, result };
 }
 

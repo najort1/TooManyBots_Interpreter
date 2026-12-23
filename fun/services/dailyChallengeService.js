@@ -1914,7 +1914,9 @@ export function createDailyChallengeService(deps = {}) {
     /* acertou — apenas primeiro ganha (conclusão + liquidação atômica) */
     const solveTimeMs = Math.max(0, ts - challenge.launchedAt);
     const solveTimeSec = Math.max(0, Math.round(solveTimeMs / 1000));
-    const rewardType = pickRewardType();
+    const picked = pickRewardType();
+    const rewardType = picked === 'boost_xp' && statsRepository?.isXpEnabled?.(scopeKey) === false
+      ? 'coins' : picked;
     const mult = computeSpeedMultiplier(solveTimeSec, c.dailyChallengeSpeedBonus);
     const rewardPlan = planReward(rewardType, mult);
 

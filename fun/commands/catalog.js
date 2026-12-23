@@ -6,7 +6,7 @@
  * - Observabilidade e listagem unificada
  */
 
-import { FUN_COMMANDS } from '../constants.js';
+import { FUN_COMMANDS, FUN_SOCIAL_MEDIA_COMMANDS } from '../constants.js';
 
 export const COMMAND_CATEGORIES = Object.freeze([
   {
@@ -291,7 +291,7 @@ export const COMMAND_CATALOG = Object.freeze([
     category: 'jogos',
     defaultEnabled: true,
     isNsfw: false,
-    examples: ['/bet @user 100', '/aposta @user 50'],
+    examples: ['/aposta @user 20 cara', '/bet @user 50 coroa'],
   },
   {
     id: FUN_COMMANDS.DESAFIO,
@@ -365,7 +365,7 @@ export const COMMAND_CATALOG = Object.freeze([
     category: 'cassino',
     defaultEnabled: true,
     isNsfw: false,
-    examples: ['/dados @user 100', '/dado @user 50'],
+    examples: ['/dados @user 30', '/d20 @user 50'],
   },
   {
     id: FUN_COMMANDS.CRASH,
@@ -893,6 +893,15 @@ export const COMMAND_CATALOG = Object.freeze([
     examples: ['/figurinha', '/s', '/fig'],
   },
   {
+    id: FUN_COMMANDS.STICKER_PACK,
+    name: 'Pacotes de Figurinhas',
+    description: 'Crie e envie até cinco pacotes pessoais com nomes distintos e até 60 figurinhas cada',
+    category: 'midia',
+    defaultEnabled: true,
+    isNsfw: false,
+    examples: ['/figpack criar Memes', '/figpack add', '/figpack add Memes', '/figpack cancelar', '/figpack tocar 1 Memes', '/figpack enviar Memes'],
+  },
+  {
     id: FUN_COMMANDS.STICKER_AUDIO,
     name: 'Figurinha com Áudio',
     description: 'Transforma o vídeo enviado em figurinha animada que toca o áudio do próprio vídeo',
@@ -901,6 +910,18 @@ export const COMMAND_CATALOG = Object.freeze([
     isNsfw: false,
     examples: ['/figaudio (legenda no vídeo)', '/figaudio (respondendo um vídeo)'],
   },
+  ...Object.entries(FUN_SOCIAL_MEDIA_COMMANDS).map(([id, { platform, name, asSticker }]) => {
+    const media = platform === 'youtube' ? 'vídeos públicos' : 'vídeos e fotos de publicações públicas';
+    return {
+      id,
+      name: asSticker ? `Figurinha do ${name}` : `Mídia do ${name}`,
+      description: asSticker ? `Cria figurinhas a partir de ${media} do ${name}` : `Baixa ${media} do ${name}`,
+      category: 'midia',
+      defaultEnabled: true,
+      isNsfw: false,
+      examples: [`/${id} <link>`],
+    };
+  }),
   {
     id: FUN_COMMANDS.REACTION,
     name: 'Reações Interativas (SFW)',

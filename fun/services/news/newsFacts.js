@@ -247,7 +247,8 @@ export function resolveEditorialQuotes(conversation) {
   return [];
 }
 
-const TRIVIAL_EDITORIAL_TEXT = /^(?:k{2,}(?:\s*k+)*|(?:sim|não|nao|ok|okay|blz|beleza|vlw|valeu|oi+|ol[aá]|bom dia|boa tarde|boa noite|boa|top|show|kkj?|rs+|ha(?:ha)+|he(?:he)+|e+|ah+|uh+)[.!?…\s]*)$/i;
+// Blocos separados por espaço evitam que a regex reparticione a mesma sequência de k's.
+const TRIVIAL_EDITORIAL_TEXT = /^(?:k{2,}(?:\s+k+)*|(?:sim|não|nao|ok|okay|blz|beleza|vlw|valeu|oi+|ol[aá]|bom dia|boa tarde|boa noite|boa|top|show|kkj?|rs+|ha(?:ha)+|he(?:he)+|e+|ah+|uh+)[.!?…\s]*)$/i;
 const LINK_PATTERN = /\bhttps?:\/\/[^\s]+/gi;
 const RAW_NUMBER_JID = /@\d{8,20}\b/;
 const RAW_JID_TEXT = /\b\d{8,20}@(?:s\.whatsapp\.net|lid|g\.us|c\.us)\b/i;

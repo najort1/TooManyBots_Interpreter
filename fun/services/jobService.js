@@ -463,6 +463,7 @@ export function createJobService({
       let firefighterRewards = null;
       if (job.game === 'fire' || job.id === 'bombeiro') {
         firefighterRewards = calculateFirefighterRewards({
+          xpEnabled: repository.isXpEnabled?.(attempt.scopeKey) !== false,
           score: check.score,
           metrics,
         });

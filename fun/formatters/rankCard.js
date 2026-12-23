@@ -443,7 +443,7 @@ export function formatQmpWeeklyLeaderboard({
   return lines.join('\n');
 }
 
-export function formatDailyResult(result) {
+export function formatDailyResult(result, xpEnabled = true) {
   if (!result?.claimed) {
     if (result?.reason === 'already-claimed') {
       const remaining = Math.max(0, (Number(result.nextClaimAt) || 0) - Date.now());
@@ -461,14 +461,15 @@ export function formatDailyResult(result) {
 
   const lines = [
     '🎁 *Daily resgatado!*',
-    `+*${result.xpGained}* XP${result.coinsGained ? ` · +*${result.coinsGained}* coins` : ''}`,
+    xpEnabled ? `+*${result.xpGained}* XP${result.coinsGained ? ` · +*${result.coinsGained}* coins` : ''}`
+      : `+*${result.coinsGained}* coins`,
     `Streak: *${result.dailyStreak}*`,
-    `Total: Lv *${result.level}* · *${result.xp}* XP`,
+    xpEnabled && `Total: Lv *${result.level}* · *${result.xp}* XP`,
   ];
-  if (result.leveledUp) {
+  if (xpEnabled && result.leveledUp) {
     lines.push(`⬆ Level up! *${result.previousLevel}* → *${result.level}*`);
   }
-  return lines.join('\n');
+  return lines.filter(Boolean).join('\n');
 }
 
 export function formatLevelUp({ displayName: name, userJid, previousLevel, level, xp }) {

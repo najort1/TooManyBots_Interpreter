@@ -9,6 +9,23 @@ function localPart(jid = '') {
   return at > 0 ? s.slice(0, at) : s;
 }
 
+function normalizeMemberJid(value = '') {
+  const match = /^(\d+)(?::\d+)?@(lid|s\.whatsapp\.net)$/.exec(String(value || '').trim());
+  return match ? `${match[1]}@${match[2]}` : '';
+}
+
+async function getCachedMemberAlias(sock, jid) {
+  const mapping = sock.signalRepository?.lidMapping;
+  try {
+    if (jid.endsWith('@lid')) {
+      return normalizeMemberJid(await mapping?.getPNForLID?.(jid));
+    }
+    return normalizeMemberJid(await mapping?.getLIDForPN?.(jid, { useUSync: false }));
+  } catch {
+    return '';
+  }
+}
+
 /**
  * @param {Set<string>} memberSet
  * @param {string} userJid
@@ -94,6 +111,47 @@ export async function isGroupAdmin(sock, groupJid, userJid) {
 export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
   /** @type {Map<string, { set: Set<string>, name: string, at: number }>} */
   const cache = new Map();
+  const sharedGroupRequests = new WeakMap();
+
+  async function verifySharedGroupMember({ sock, chatJid, messageKey }) {
+    const jid = normalizeMemberJid(chatJid);
+    if (!jid || typeof sock?.groupFetchAllParticipating !== 'function') {
+      return { ok: false, isMember: false };
+    }
+
+    const keyJid = normalizeMemberJid(messageKey?.remoteJid || messageKey?.remote_jid);
+    const alternateJid = keyJid === jid
+      ? normalizeMemberJid(messageKey?.remoteJidAlt || messageKey?.remote_jid_alt)
+      : '';
+    const userAliases = new Set([jid]);
+    const cachedJid = alternateJid || await getCachedMemberAlias(sock, jid);
+    if (cachedJid && cachedJid.endsWith('@lid') !== jid.endsWith('@lid')) userAliases.add(cachedJid);
+
+    try {
+      let request = sharedGroupRequests.get(sock);
+      if (!request) {
+        request = Promise.resolve().then(() => sock.groupFetchAllParticipating())
+          .finally(() => sharedGroupRequests.delete(sock));
+        sharedGroupRequests.set(sock, request);
+      }
+      const groups = await request;
+      if (!groups || typeof groups !== 'object') return { ok: false, isMember: false };
+      for (const [groupJid, group] of Object.entries(groups)) {
+        if (!String(group?.id || groupJid).endsWith('@g.us') || !Array.isArray(group?.participants)) continue;
+        for (const participant of group.participants) {
+          const jids = typeof participant === 'string' ? [participant] : [
+            participant?.id, participant?.jid, participant?.lid, participant?.phoneNumber,
+          ];
+          if (jids.some((value) => userAliases.has(normalizeMemberJid(value)))) {
+            return { ok: true, isMember: true };
+          }
+        }
+      }
+      return { ok: true, isMember: false };
+    } catch {
+      return { ok: false, isMember: false };
+    }
+  }
 
   function getTtl(funConfig) {
     const n = Number(funConfig?.dmMembershipCacheTtlMs);
@@ -305,6 +363,7 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
     verifyGroupMember,
     listUserMemberships,
     resolveDmScope,
+    verifySharedGroupMember,
     participantMatches,
     invalidate,
   };

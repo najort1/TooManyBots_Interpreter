@@ -191,7 +191,14 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
    * Award transacional de XP com cooldown.
    * @returns {{ applied: boolean, gained: number, xp: number, level: number, leveledUp: boolean, previousLevel: number, reason: string, messageCount: number, coins: number }}
    */
-  function awardXp({ userJid, scopeKey, amount, now = Date.now(), cooldownMs = 60_000 }) {
+  function isXpEnabled(scopeKey) {
+    ensureFunSchema();
+    return getDatabase().prepare(
+      `SELECT xp_enabled FROM ${ANALYTICS_SCHEMA}.fun_group_settings WHERE group_jid = ?`
+    ).get(scopeKey)?.xp_enabled !== 0;
+  }
+
+  function awardXp({ userJid, scopeKey, amount, countOnly = false, now = Date.now(), cooldownMs = 60_000 }) {
     ensureFunSchema();
     const db = getDatabase();
     const u = String(userJid || '').trim();
@@ -214,7 +221,8 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
       };
     }
 
-    if (gain <= 0) {
+    const xpDisabled = countOnly || !isXpEnabled(s);
+    if (!countOnly && (xpDisabled || gain <= 0)) {
       const stats = ensureUserRow(u, s, ts);
       return {
         applied: false,
@@ -223,7 +231,7 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
         level: stats.level,
         leveledUp: false,
         previousLevel: stats.level,
-        reason: 'zero-amount',
+        reason: xpDisabled ? 'xp-disabled' : 'zero-amount',
         messageCount: stats.messageCount,
         coins: stats.coins,
       };
@@ -247,7 +255,7 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
       }
 
       const lastXpAt = Number(row.last_xp_at) || 0;
-      if (cooldown > 0 && lastXpAt > 0 && ts - lastXpAt < cooldown) {
+      if (xpDisabled || (cooldown > 0 && lastXpAt > 0 && ts - lastXpAt < cooldown)) {
         // conta mensagem mesmo no cooldown de XP (rank de atividade)
         const nextMsg = (Number(row.message_count) || 0) + 1;
         db.prepare(
@@ -263,7 +271,7 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
           level: stats.level,
           leveledUp: false,
           previousLevel: stats.level,
-          reason: 'cooldown',
+          reason: xpDisabled ? 'xp-disabled' : 'cooldown',
           messageCount: nextMsg,
           coins: stats.coins,
         };
@@ -314,7 +322,7 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     const u = String(userJid || '').trim();
     const s = String(scopeKey || '').trim();
     const ts = Number(now) || Date.now();
-    const xpReward = Math.max(0, Math.floor(Number(rewardXp) || 0));
+    const xpReward = isXpEnabled(s) ? Math.max(0, Math.floor(Number(rewardXp) || 0)) : 0;
     const coinsReward = Math.max(0, Math.floor(Number(rewardCoins) || 0));
 
     if (!u || !s) {
@@ -376,7 +384,7 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
 
       const previousLevel = Number(row.level) || 1;
       const nextXp = (Number(row.xp) || 0) + xpReward;
-      const nextLevel = levelFromTotalXp(nextXp);
+      const nextLevel = xpReward ? levelFromTotalXp(nextXp) : previousLevel;
       const nextCoins = (Number(row.coins) || 0) + coinsReward;
 
       db.prepare(
@@ -1515,6 +1523,7 @@ export function createFunStatsRepository({ getDatabase = getDb } = {}) {
     ensureFunSchema,
     getUserStats,
     ensureUserRow,
+    isXpEnabled,
     awardXp,
     claimDaily,
     getLeaderboard,

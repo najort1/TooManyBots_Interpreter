@@ -409,7 +409,7 @@ export function createCasinoService({
     return { ok: true, action, amount: stake, expiresInMs: BET_TTL_MS };
   }
 
-  function acceptDiceDuel({ userJid, scopeKey, now = Date.now() }) {
+  function acceptDiceDuel({ userJid, scopeKey, actionId = null, now = Date.now() }) {
     const u = String(userJid || '').trim();
     const s = String(scopeKey || '').trim();
     return withDbTransaction(() => {
@@ -417,6 +417,7 @@ export function createCasinoService({
         scopeKey: s,
         toJid: u,
         actionType: ACTION_TYPE.BET_DICE,
+        actionId,
         now,
       });
       if (!pending) return { ok: false, reason: 'no-bet' };
@@ -528,15 +529,16 @@ export function createCasinoService({
     });
   }
 
-  function declineDiceDuel({ userJid, scopeKey, now = Date.now() }) {
+  function declineDiceDuel({ userJid, scopeKey, actionId = null, now = Date.now() }) {
     const pending = actionRepository.getLatestIncoming({
       scopeKey,
       toJid: userJid,
       actionType: ACTION_TYPE.BET_DICE,
+      actionId,
       now,
     });
     if (!pending) return { ok: false, reason: 'no-bet' };
-    actionRepository.deleteAction(pending.id);
+    if (!actionRepository.deleteAction(pending.id)) return { ok: false, reason: 'no-bet' };
     return {
       ok: true,
       fromJid: pending.fromJid,

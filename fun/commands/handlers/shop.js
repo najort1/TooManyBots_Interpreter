@@ -11,6 +11,7 @@ function formatDuration(ms) {
 }
 
 export async function handleShopCommand({
+  effectiveRates,
   reply,
   effectsRepository,
   userJid,
@@ -26,6 +27,7 @@ export async function handleShopCommand({
   ];
 
   for (const item of items) {
+    if (effectiveRates?.xpEnabled === false && item.effectKey === 'xp_boost') continue;
     const stock =
       item.id === 'crime_immunity_pass' && item.stockLabel
         ? ` · ${item.stockLabel}`
@@ -48,7 +50,8 @@ export async function handleShopCommand({
   lines.push('_Players:_ `/bazar` · farm: `/assaltar banco` · for fun: `/assaltar @user`');
 
   if (effectsRepository) {
-    const active = effectsRepository.listActiveEffects(userJid, scopeKey);
+    const active = effectsRepository.listActiveEffects(userJid, scopeKey)
+      .filter((e) => effectiveRates?.xpEnabled !== false || e.effectKey !== 'xp_boost');
     if (active.length) {
       lines.push('', '*Seus buffs ativos:*');
       for (const e of active) {
@@ -72,6 +75,7 @@ export async function handleShopCommand({
 }
 
 export async function handleBuyCommand({
+  effectiveRates,
   userJid,
   scopeKey,
   shopService,
@@ -82,8 +86,12 @@ export async function handleBuyCommand({
   args,
 }) {
   const itemId = String(args[0] || '').trim().toLowerCase();
+  if (effectiveRates?.xpEnabled === false && itemId === 'boost_xp') {
+    await reply('XP desativado neste grupo.');
+    return { handled: true };
+  }
   if (!itemId) {
-    await reply('Uso: `/comprar boost_xp` — veja a lista em `/loja`.');
+    await reply('Uso: `/comprar daily_plus` — veja a lista em `/loja`.');
     return { handled: true };
   }
 

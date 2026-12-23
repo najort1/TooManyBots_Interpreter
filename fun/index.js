@@ -115,11 +115,17 @@ import { createPersonaContextService } from './services/personaContextService.js
 import { createPersonaAutonomyPolicy } from './services/personaAutonomyPolicy.js';
 import { createPersonaOpportunityDetector } from './services/personaOpportunityDetector.js';
 import { createPersonaFollowupService } from './services/personaFollowupService.js';
+import { createPersonaReflectionService } from './services/personaReflectionService.js';
+import { createFunPersonaDecisionRepository } from './db/funPersonaDecisionRepository.js';
 import { createProfileService } from './services/profileService.js';
 import { createCardService } from './services/cardService.js';
 import { createQmpService } from './services/qmpService.js';
 import { createFunImageGenerationRepository } from './db/funImageGenerationRepository.js';
 import { createImageGenerationService } from './services/imageGenerationService.js';
+import { createSocialMediaService } from './services/socialMediaService.js';
+import { createSocialAlbumService, readSocialAlbumReply } from './services/socialAlbumService.js';
+import { createInteractionService, readFunAction } from './services/interactionService.js';
+import { createStickerSoundCapture } from './services/stickerSoundCapture.js';
 import { createFunFarewellRepository } from './db/funFarewellRepository.js';
 import { createFarewellService } from './services/farewellService.js';
 import { createFunBondRepository } from './db/funBondRepository.js';
@@ -132,7 +138,15 @@ import { createExtractionAdapters } from './services/extractionAdapters/index.js
 import { handleFunIncomingMessage } from './pipeline/onIncomingMessage.js';
 import { nameOf } from './utils/userLabel.js';
 import { getDb } from '../db/context.js';
-import { sendTextMessage as sendTextMessageOriginal, sendImageMessage as sendImageMessageOriginal, sendStickerMessage as sendStickerMessageOriginal, sendAudioStickerMessage as sendAudioStickerMessageOriginal } from '../engine/sender.js';
+import {
+  sendTextMessage as sendTextMessageOriginal,
+  sendImageMessage as sendImageMessageOriginal,
+  sendStickerMessage as sendStickerMessageOriginal,
+  sendAudioStickerMessage as sendAudioStickerMessageOriginal,
+  sendVideoMessage as sendVideoMessageOriginal,
+  sendSocialAlbumMenu as sendSocialAlbumMenuOriginal,
+  sendSocialPhotos as sendSocialPhotosOriginal,
+} from '../engine/sender.js';
 
 // Wrappers que desabilitam o rate limit para o bot fun
 async function sendTextMessage(sock, jid, text, options = {}) {
@@ -145,6 +159,10 @@ async function sendImageMessage(sock, jid, payload, options = {}) {
 
 async function sendStickerMessage(sock, jid, buffer, options = {}) {
   return sendStickerMessageOriginal(sock, jid, buffer, { ...options, skipGuard: true });
+}
+
+async function sendVideoMessage(sock, jid, buffer, options = {}) {
+  return sendVideoMessageOriginal(sock, jid, buffer, { ...options, skipGuard: true });
 }
 
 async function sendAudioStickerMessage(sock, jid, payload, options = {}) {
@@ -166,7 +184,16 @@ export function createFunModule(deps = {}) {
   const sendText = deps.sendText || sendTextMessage;
   const sendImage = deps.sendImage || sendImageMessage;
   const sendSticker = deps.sendSticker || sendStickerMessage;
+  const sendVideo = deps.sendVideo || sendVideoMessage;
   const sendAudioSticker = deps.sendAudioSticker || sendAudioStickerMessage;
+  const socialMediaService = deps.socialMediaService || createSocialMediaService();
+  const socialAlbumService = deps.socialAlbumService || createSocialAlbumService();
+  const interactionService = deps.interactionService || createInteractionService();
+  const stickerSoundCapture = createStickerSoundCapture();
+  const sendAlbumMenu = deps.sendAlbumMenu || ((sock, jid, payload, options) =>
+    sendSocialAlbumMenuOriginal(sock, jid, payload, { ...options, skipGuard: true }));
+  const sendSocialPhotos = deps.sendSocialPhotos || ((sock, jid, photos, options) =>
+    sendSocialPhotosOriginal(sock, jid, photos, { ...options, skipGuard: true }));
   const getSock = typeof deps.getSock === 'function' ? deps.getSock : () => null;
   const dispatchPersonaAutonomousAction = typeof deps.dispatchPersonaAutonomousAction === 'function'
     ? deps.dispatchPersonaAutonomousAction
@@ -678,9 +705,11 @@ export function createFunModule(deps = {}) {
       profileRepository,
     });
 
+  const personaDecisionRepository = deps.personaDecisionRepository || createFunPersonaDecisionRepository({ getDatabase });
   const personaToolExecutor =
     deps.personaToolExecutor ||
     createPersonaToolExecutor({
+      decisionRepository: personaDecisionRepository,
       chaosService,
       newsService,
       groupMemoryService,
@@ -708,6 +737,7 @@ export function createFunModule(deps = {}) {
       getLogger,
     });
     personaService = createPersonaService({
+      personaDecisionRepository,
       personaRepository,
       groupRepository,
       threadContextService,
@@ -724,8 +754,16 @@ export function createFunModule(deps = {}) {
       personaOpportunityDetector,
     });
   }
+  const personaReflectionService = deps.personaReflectionService || createPersonaReflectionService({
+    repo: personaDecisionRepository,
+    getDatabase,
+    groupRepository,
+    generateZen: effectiveGenerateZen,
+    getLogger,
+  });
   const personaFollowupService = deps.personaFollowupService || createPersonaFollowupService({
     followupRepository: personaFollowupRepository,
+    personaReflectionService,
     personaRecentMessageRepository,
     personaService,
     personaContextService,
@@ -809,6 +847,9 @@ export function createFunModule(deps = {}) {
     const funConfig = resolveFunConfig(funRuntimeConfig);
 
     if (!funConfig.enabled) {
+      if (readSocialAlbumReply(ctx.rawMessage || ctx.msg)?.id || readFunAction(ctx.rawMessage || ctx.msg)?.ours) {
+        return { handled: true, skipFlows: true, reason: 'disabled' };
+      }
       return { handled: false, skipFlows: false, reason: 'disabled' };
     }
 
@@ -860,6 +901,7 @@ export function createFunModule(deps = {}) {
         journalMessageRepository,
         personaRecentMessageRepository,
         personaFollowupService,
+        personaReflectionService,
         achievementService,
         cardService,
         qmpService,
@@ -887,7 +929,14 @@ export function createFunModule(deps = {}) {
         sendText,
         sendImage,
         sendSticker,
+        sendVideo,
         sendAudioSticker,
+        socialMediaService,
+        socialAlbumService,
+        interactionService,
+        stickerSoundCapture,
+        sendAlbumMenu,
+        sendSocialPhotos,
         getGroupWhitelistJids: resolveWhitelist,
         getLogger,
         identityMap,
@@ -965,6 +1014,7 @@ export function createFunModule(deps = {}) {
     }
 
     const groups = [...getFunGroupWhitelistSet(funConfig)];
+    personaReflectionService.schedule({ groups, funConfig, now });
     if (!groups.length) {
       return { ok: false, reason: 'no-whitelist', results: [] };
     }
@@ -1012,9 +1062,10 @@ export function createFunModule(deps = {}) {
       selfHealCursor = nextCursor;
       for (const scopeKey of selfHealTargets) {
         try {
-          results.push(await selfHealingService.runSweep({ scopeKey, now }));
+          const result = await selfHealingService.runSweep({ scopeKey, now });
+          results.push({ ...result, scopeKey, kind: 'self-heal' });
         } catch (error) {
-          results.push({ kind: 'self-heal', ok: false, reason: error?.message || 'self-heal-error' });
+          results.push({ scopeKey, kind: 'self-heal', ok: false, reason: error?.message || 'self-heal-error' });
         }
       }
     }
@@ -2018,7 +2069,9 @@ export function createFunModule(deps = {}) {
       personaRecentMessageRepository,
       personaFollowupRepository,
       personaAutonomyRepository,
+      personaDecisionRepository,
       personaFollowupService,
+      personaReflectionService,
       personaService,
       personaIdentityRepository,
       personaIdentityService,

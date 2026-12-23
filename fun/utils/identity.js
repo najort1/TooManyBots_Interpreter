@@ -5,6 +5,7 @@
  */
 
 import { isUserJid, isLidJid, isLikelyRealUserJid } from '../../runtime/contactUtils.js';
+import { resolveGroupHandle } from './personaMentions.js';
 
 export function jidLocalPart(jid = '') {
   const raw = String(jid || '').trim();
@@ -365,6 +366,15 @@ export async function resolveUserTarget({
       contacts,
     });
     if (resolved && resolved !== exclude) return { jid: resolved, via: 'jid' };
+  }
+
+  const handles = args.filter(arg => /^@(?=.*[a-z])[\w.]+$/i.test(arg));
+  if (handles.length && groupJid?.endsWith('@g.us')) {
+    const target = handles.length === 1 && await resolveGroupHandle(
+      { sock, groupJid, identityMap }, handles[0], nameQuery, contacts
+    );
+    return target && target.jid !== (identityMap?.resolve?.(exclude) || exclude)
+      ? target : { jid: '', via: 'none' };
   }
 
   // 2) nome (@Anjo Azul sem menção real, ou com menção lid falha)

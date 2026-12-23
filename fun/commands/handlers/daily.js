@@ -21,7 +21,8 @@ export async function handleDailyCommand({
 }) {
   const now = Date.now();
   let rewardCoins = effectiveRates?.dailyCoins ?? funConfig.dailyCoins;
-  let rewardXp = effectiveRates?.dailyXp ?? funConfig.dailyXp;
+  const xpEnabled = effectiveRates?.xpEnabled !== false;
+  let rewardXp = xpEnabled ? (effectiveRates?.dailyXp ?? funConfig.dailyXp) : 0;
   let doubled = false;
   let dailyBonusApplied = false;
   let dailyBonusMult = 0;
@@ -60,7 +61,7 @@ export async function handleDailyCommand({
     }
   }
 
-  if (bridgeService) {
+  if (xpEnabled && bridgeService) {
     const bridgeMult = bridgeService.getDailyXpMultiplier(scopeKey, userJid, funConfig, now);
     if (bridgeMult.debuff) {
       rewardXp = Math.max(1, Math.floor(Number(rewardXp) * bridgeMult.mult));
@@ -69,7 +70,7 @@ export async function handleDailyCommand({
   }
 
   let xpMorto = false;
-  if (effectsRepository?.isXpBlocked) {
+  if (xpEnabled && effectsRepository?.isXpBlocked) {
     const dead = effectsRepository.isXpBlocked(userJid, scopeKey, now);
     if (dead.blocked) {
       rewardXp = 0;
@@ -98,7 +99,7 @@ export async function handleDailyCommand({
     return claimResult;
   });
 
-  let text = formatDailyResult(result);
+  let text = formatDailyResult(result, xpEnabled);
   if (result.claimed && doubled) {
     text += '\n⚡ *Daily turbinado* da loja aplicado!';
   }

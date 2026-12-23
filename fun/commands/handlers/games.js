@@ -1,3 +1,4 @@
+import { replyChallenge } from './accept.js';
 import { parseAmountFromArgs, resolveUserTarget } from '../../utils/mentions.js';
 import { isCanonicalUserJid } from '../../utils/identity.js';
 import { nameOf } from '../../utils/userLabel.js';
@@ -225,6 +226,7 @@ export async function handleBetCommand({
   getContactDisplayName,
   listContacts,
   reply,
+  replyActions,
   args,
   mentionedJids,
   quotedParticipant,
@@ -232,19 +234,12 @@ export async function handleBetCommand({
   identityMap,
 }) {
   const amount = parseAmountFromArgs(args);
-  let choice = null;
-  for (const arg of args) {
-    const t = String(arg || '').trim();
-    if (!t || /^\d+$/.test(t)) continue;
-    if (gameService.parseCoinSide?.(t)) {
-      choice = t;
-      break;
-    }
-  }
+  const sideIndex = args.findLastIndex(arg => gameService.parseCoinSide?.(arg));
+  const choice = sideIndex >= 0 ? String(args[sideIndex]).trim() : null;
 
   const contacts = typeof listContacts === 'function' ? listContacts() : [];
   const resolved = await resolveUserTarget({
-    args,
+    args: args.filter((_, index) => index !== sideIndex),
     mentionedJids,
     quotedParticipant,
     excludeJid: userJid,
@@ -299,15 +294,16 @@ export async function handleBetCommand({
   }
 
   const oppSide = result.choice === 'cara' ? 'coroa' : 'cara';
-  await reply(
-    [
+  await replyChallenge({
+    result, reply, replyActions, prefix: p,
+    text: [
       '🪙 *Desafio: cara ou coroa*',
       `*${nameOf(getContactDisplayName, userJid)}* (*${result.choice}*) vs *${nameOf(getContactDisplayName, target)}* (*${oppSide}*)`,
       `Aposta: *${result.amount}* coins cada · pot *${result.amount * 2}*`,
       '',
-      `*${nameOf(getContactDisplayName, target)}*: \`${p}aceitar\` ou \`${p}recusar\``,
+      `Por texto, \`${p}aceitar\` ou \`${p}recusar\` responde ao pedido mais recente.`,
       '_Expira em 5 minutos._',
-    ].join('\n')
-  );
+    ].join('\n'),
+  });
   return { handled: true, result };
 }

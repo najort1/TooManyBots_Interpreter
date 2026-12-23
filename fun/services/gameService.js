@@ -269,7 +269,7 @@ export function createGameService({
     };
   }
 
-  function acceptBet({ userJid, scopeKey, now = Date.now() }) {
+  function acceptBet({ userJid, scopeKey, actionId = null, now = Date.now() }) {
     const u = String(userJid || '').trim();
     const s = String(scopeKey || '').trim();
     return runInTransaction([repository, actionRepository, effectsRepository], () => {
@@ -277,6 +277,7 @@ export function createGameService({
         scopeKey: s,
         toJid: u,
         actionType: ACTION_TYPE.BET_COINFLIP,
+        actionId,
         now,
       });
       if (!pending) return { ok: false, reason: 'no-bet' };
@@ -362,17 +363,18 @@ export function createGameService({
     });
   }
 
-  function declineBet({ userJid, scopeKey, now = Date.now() }) {
+  function declineBet({ userJid, scopeKey, actionId = null, now = Date.now() }) {
     const u = String(userJid || '').trim();
     const s = String(scopeKey || '').trim();
     const pending = actionRepository.getLatestIncoming({
       scopeKey: s,
       toJid: u,
       actionType: ACTION_TYPE.BET_COINFLIP,
+      actionId,
       now,
     });
     if (!pending) return { ok: false, reason: 'no-bet' };
-    actionRepository.deleteAction(pending.id);
+    if (!actionRepository.deleteAction(pending.id)) return { ok: false, reason: 'no-bet' };
     return {
       ok: true,
       reason: 'declined',
@@ -383,12 +385,14 @@ export function createGameService({
   }
 
   /**
-   * Aceita a pendência mais recente (marry ou bet).
+   * Procura a pendência indicada pelo botão ou a mais recente para comandos de texto.
    */
-  function peekIncoming(userJid, scopeKey, now = Date.now()) {
+  function peekIncoming(userJid, scopeKey, now = Date.now(), filter = {}) {
     return actionRepository.getLatestIncoming({
       scopeKey,
       toJid: userJid,
+      actionType: filter.actionType,
+      actionId: filter.actionId,
       now,
     });
   }

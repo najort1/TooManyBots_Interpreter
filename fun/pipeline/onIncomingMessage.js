@@ -1,8 +1,11 @@
 import { isFunCommandText, parseFunCommand, routeFunCommand } from '../commands/router.js';
+import { checkCommandAccess } from '../commands/catalog.js';
+import { readSocialAlbumReply } from '../services/socialAlbumService.js';
+import { readFunAction } from '../services/interactionService.js';
 import { formatLevelUp } from '../formatters/rankCard.js';
 import { isUserJid } from '../../runtime/contactUtils.js';
 import { getFunGroupWhitelistSet } from '../config.js';
-import { FUN_COMMANDS, FUN_PUBLIC_GROUP_COMMANDS } from '../constants.js';
+import { FUN_COMMANDS, FUN_PUBLIC_GROUP_COMMANDS, FUN_SOCIAL_MEDIA_COMMANDS } from '../constants.js';
 import { isWorldQuietHours } from '../utils/worldQuietHours.js';
 import {
   createUserFormatter,
@@ -292,6 +295,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
     journalMessageRepository,
     personaRecentMessageRepository,
     personaFollowupService,
+    personaReflectionService,
     achievementService,
     cardService,
     qmpService,
@@ -317,7 +321,14 @@ export async function handleFunIncomingMessage(deps, ctx) {
     sendText,
     sendImage,
     sendSticker,
+    sendVideo,
     sendAudioSticker,
+    socialMediaService,
+    socialAlbumService,
+    interactionService,
+    stickerSoundCapture,
+    sendAlbumMenu,
+    sendSocialPhotos,
     getGroupWhitelistJids,
     getLogger,
     identityMap,
@@ -340,7 +351,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
     chatJid,
     actorJid,
     isGroup,
-    text,
+    text: incomingText,
     messageType,
     mediaMimeType = '',
     appConfig,
@@ -350,6 +361,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
     quotedMessageId = '',
     quotedText = '',
     messageId = '',
+    messageKey,
     rawMessage = null,
   } = ctx;
 
@@ -375,6 +387,56 @@ export async function handleFunIncomingMessage(deps, ctx) {
     groupWhitelist,
   });
 
+  const socialTransport = () => {
+    const options = funConfig.replyQuoted !== false && rawMessage?.key ? { quoted: rawMessage } : undefined;
+    return {
+      canUsePrivately: (command) => isGroup && funConfig.allowDm !== false &&
+        !checkCommandAccess({ command, disabledCommands: funConfig.disabledCommands }).disabled,
+      sendMenu: (payload) => sendAlbumMenu(sock, chatJid, payload, options),
+      sendPhotos: (images) => sendSocialPhotos(sock, chatJid, images, options),
+      sendSticker: (buffer) => sendSticker(sock, chatJid, buffer, options),
+      sendVideo: (buffer) => sendVideo(sock, chatJid, buffer, options),
+      sendAudioSticker: (payload) => sendAudioSticker(sock, chatJid, payload, options),
+      sendText: (body) => sendText(sock, chatJid, body, options),
+      async fetchLinkedVideo(video, asSticker, allowAudio, sendVideoFile) {
+        const requestAudio = asSticker && allowAudio;
+        const result = await socialMediaService.fetchMedia({
+          ...video, asSticker, videoOnly: true, ffmpegPath: funConfig.stickerFfmpegPath,
+          ...(requestAudio ? { offerAudio: true } : {}),
+          ...(requestAudio && funConfig.stickerStrategy === 'adaptive-cbr' ? { stickerStrategy: funConfig.stickerStrategy } : {}),
+        }, sendVideoFile);
+        if (!result.ok) throw new Error('social-album-video-unavailable');
+        return result;
+      },
+    };
+  };
+  const albumReply = socialAlbumService && readSocialAlbumReply(rawMessage);
+  if (albumReply) {
+    const handled = await socialAlbumService.handle({
+      reply: albumReply,
+      chatJid,
+      messageKey: rawMessage.key,
+      transport: socialTransport(),
+      async authorize(command) {
+        if (!scope.eligible) return { allowed: false };
+        const rates = isGroup ? groupRepository?.resolveEffectiveRates?.(scope.scopeKey, funConfig) : null;
+        const disabledCommands = rates?.disabledCommands || funConfig.disabledCommands;
+        if (rates?.enabled === false || checkCommandAccess({ command, disabledCommands }).disabled) return { allowed: false };
+        if (!isGroup) {
+          const check = await membershipService?.verifySharedGroupMember?.({ sock, chatJid, messageKey: rawMessage.key });
+          if (check?.ok !== true || check.isMember !== true) return { allowed: false };
+        }
+        return {
+          allowed: true,
+          allowAudio: typeof sendAudioSticker === 'function' && !checkCommandAccess({
+            command: FUN_COMMANDS.STICKER_AUDIO, disabledCommands,
+          }).disabled,
+        };
+      },
+    });
+    if (handled) return { handled: true, skipFlows: true, reason: 'social-album-reply' };
+  }
+
   if (!scope.eligible) {
     return { handled: false, skipFlows: false, reason: scope.reason };
   }
@@ -394,9 +456,21 @@ export async function handleFunIncomingMessage(deps, ctx) {
   }
 
   const prefix = funConfig.prefix || '/';
+  const tap = readFunAction(rawMessage);
+  const action = tap
+    ? tap.ours && !rawMessage.key?.fromMe && interactionService?.consume({
+        ...tap, chatJid, actorJid: userJid, resolve: jid => identityMap?.resolve?.(jid) || jid,
+      })
+    : stickerSoundCapture?.consume(chatJid, userJid, rawMessage, prefix);
+  const text = action ? action.command : incomingText;
   const parsedCommand = parseFunCommand(text, prefix);
+  if (tap && (!action || !parsedCommand)) {
+    return { handled: tap.ours, skipFlows: tap.ours, reason: 'unknown-interaction' };
+  }
   const isCommand = parsedCommand != null;
   const isDm = Boolean(scope.isDm);
+  const isSocialMediaDm = isDm && (Object.hasOwn(FUN_SOCIAL_MEDIA_COMMANDS, parsedCommand?.command)
+    || parsedCommand?.command === FUN_COMMANDS.STICKER_PACK);
 
   // O jornal mantém sua própria fonte por grupo: texto bruto de retenção curta,
   // escrito de forma observacional para nunca atrasar o caminho crítico.
@@ -422,6 +496,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
   // Intercepta mensagens de cadastro em andamento no privado (usuário, senha, PIN, etc.)
   const nowMs = Date.now();
   if (isDm && registrationService?.hasActiveSession?.(userJid, nowMs)) {
+    if (action) return { handled: true, skipFlows: true, reason: 'dm-registration-session' };
     const sessionRes = await registrationService.handleIncomingMessage({
       userJid,
       text,
@@ -455,7 +530,19 @@ export async function handleFunIncomingMessage(deps, ctx) {
       await sendText(sock, userJid, content);
     };
 
-    if (parsedCommand?.command === 'group_scope' || parsedCommand?.command === 'cadastrar') {
+    if (isSocialMediaDm) {
+      const membership = await membershipService?.verifySharedGroupMember?.({
+        sock, chatJid, messageKey: messageKey || rawMessage?.key,
+      });
+      if (!membership?.ok || !membership.isMember) {
+        const reason = membership?.ok ? 'not-member' : 'membership-check-failed';
+        const body = membership?.ok
+          ? 'Para usar este comando no privado, você precisa estar em um grupo comigo.'
+          : 'Não consegui verificar se temos um grupo em comum. Tente novamente em instantes.';
+        if (isUserJid(chatJid) && typeof sendText === 'function') await sendText(sock, chatJid, body);
+        return { handled: true, skipFlows: true, reason, isDm: true };
+      }
+    } else if (parsedCommand?.command === 'group_scope' || parsedCommand?.command === 'cadastrar') {
       // /grupo e /cadastrar funcionam sem exigir preferred scope antecipado
       scope.scopeKey = '';
       scope.reason = `dm-${parsedCommand.command}`;
@@ -533,7 +620,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
     }
   }
 
-  if (!scope.scopeKey && parsedCommand?.command !== 'group_scope' && parsedCommand?.command !== 'cadastrar') {
+  if (!scope.scopeKey && !isSocialMediaDm && parsedCommand?.command !== 'group_scope' && parsedCommand?.command !== 'cadastrar') {
     return { handled: false, skipFlows: false, reason: 'no-scope' };
   }
 
@@ -664,6 +751,42 @@ export async function handleFunIncomingMessage(deps, ctx) {
     await replyToChat(body);
   };
 
+  // O transporte dos menus de álbum aceita payloads Baileys e já passa
+  // pela fila de saída do Fun, inclusive para envio de pacotes.
+  const replyActions = interactionService && (async ({
+    text: body, mentions = [], buttons, ttlMs, quoted = quoteSource,
+  }) => {
+    const content = isCommand ? withActorTag(body) : body;
+    // O corpo do cartão não renderiza @LID como o WhatsApp faz no texto
+    // comum. Mude só o prefixo automático, mantendo o texto nativo no fallback.
+    const plainBody = String(body || '').trim();
+    let menuBody = content;
+    if (isCommand && content !== plainBody) {
+      const label = [userFmt.resolveNickname(userJid), getContactDisplayName?.(userJid), rawMessage?.pushName]
+        .map(value => String(value || '').replace(/\s+/g, ' ').trim().replace(/^@+/, ''))
+        .find(value => /\p{L}/u.test(value) && !value.includes('@'));
+      menuBody = label ? `@${label}\n${plainBody}` : plainBody;
+    }
+    const tags = funConfig.mentionUsers === false
+      ? []
+      : [...new Set([...mentions, ...(isCommand ? userFmt.takeMentions() : [])])];
+    const options = funConfig.replyQuoted !== false && quoted?.key ? { quoted } : {};
+    const choices = buttons.map(button => {
+      const parsed = parseFunCommand(button.command, prefix);
+      if (!parsed) throw new Error('invalid-fun-action-command');
+      return { ...button, media: parsed.command === FUN_COMMANDS.STICKER_PACK };
+    });
+    const sent = await interactionService.send({
+      chatJid, actorJid: userJid, text: content, mentions: tags, buttons: choices, ttlMs,
+      sendMenu: payload => sendAlbumMenu(sock, chatJid, {
+        ...payload, interactive: { ...payload.interactive, body: menuBody },
+      }, options),
+      sendFallback: fallback => sendText(sock, chatJid, fallback, { ...options, mentions: tags }),
+    });
+    if (!sent?.skipped) recordJournalBotMessage(sent, content);
+    return sent;
+  });
+
   const replyImage = async (imageBuffer, caption = '') => {
     if (typeof sendImage !== 'function') return;
     // caption também identifica o autor no grupo
@@ -718,6 +841,11 @@ export async function handleFunIncomingMessage(deps, ctx) {
       throw new Error('sticker-sender-unavailable');
     }
     return sendSticker(sock, chatJid, stickerBuffer, useQuoted ? { quoted: quoteSource } : undefined);
+  };
+
+  const replyVideo = async (videoBuffer) => {
+    if (typeof sendVideo !== 'function') throw new Error('video-sender-unavailable');
+    return sendVideo(sock, chatJid, videoBuffer, useQuoted ? { quoted: quoteSource } : undefined);
   };
 
   const worldEventsOn = effectiveRates?.worldEventsEnabled !== false;
@@ -877,6 +1005,17 @@ export async function handleFunIncomingMessage(deps, ctx) {
       loreTaskRoute = { type: 'ignored' };
       getLogger?.()?.warn?.('[persona] falha ao classificar pedido de lore: %s', String(err?.name || 'error'));
     }
+  }
+
+  // Apenas respostas a envios confirmados da própria persona contam como evidência.
+  if (isGroup && !isCommand && !loreTaskRoute && quotedMessageId && !rawMessage?.key?.fromMe) {
+    personaReflectionService?.observeOutcome({
+      scopeKey: scope.scopeKey, quotedMessageId, messageId, memberJid: userJid, text,
+      funConfig, now: Date.now(),
+    });
+  }
+  if (isGroup && funConfig.worldAutonomous === false && scope.scopeKey) {
+    personaReflectionService?.schedule({ groups: [scope.scopeKey], funConfig, now: Date.now() });
   }
 
   // Buffer próprio da persona: contexto conversacional curto e persistente.
@@ -1040,8 +1179,13 @@ export async function handleFunIncomingMessage(deps, ctx) {
         // Deriva/persiste o perfil de voz do grupo com debounce interno (não grava a cada msg).
         personaService.maybeDeriveProfile?.(scope.scopeKey, funConfig, Date.now());
       }
+      const quotedRaw = normalizeJid(quotedParticipant);
+      const quotedJid = resolveJid(quotedRaw, identityMap) || quotedRaw;
+      const botJids = quotedJid ? collectBotJids(sock, identityMap) : new Set();
+      const quotedParticipantIsBot = botJids.has(quotedJid) || botJids.has(quotedRaw);
       const memoryEvent = {
         scopeKey: scope.scopeKey, authorJid: userJid, text, messageId, quotedMessageId,
+        quotedText, quotedParticipant: quotedJid, quotedParticipantIsBot,
         mentionedJids, occurredAt: msgTimeMs, threadTtlMs: funConfig.personaThreadTtlMs,
         maxContextItems: funConfig.personaMemoryMaxContextItems, funConfig,
       };
@@ -1094,6 +1238,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
           );
         }
         void personaService.tryRespond({
+          replyActions,
           scopeKey: scope.scopeKey,
           text,
           mentionedJids,
@@ -1117,6 +1262,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
           dispatchAutonomousAction: dispatchPersonaAutonomousAction
             ? (action, targetMeta) => dispatchPersonaAutonomousAction({
                 sock,
+                mentionUsers: funConfig.mentionUsers,
                 scopeKey: scope.scopeKey,
                 action,
                 quoteSource: targetMeta?.targetQuoteSource || action?.targetQuoteSource || quoteSource,
@@ -1263,6 +1409,14 @@ export async function handleFunIncomingMessage(deps, ctx) {
 
         const result = await routeFunCommand({
           text,
+          replyActions,
+          replyStickerPack: payload => sendAlbumMenu(sock, chatJid, payload, buildSendOpts()),
+          armStickerSound: target => stickerSoundCapture?.arm(chatJid, userJid, target) ?? false,
+          cancelStickerSound: () => stickerSoundCapture?.cancel(chatJid, userJid) ?? false,
+          replyAudioSticker: typeof sendAudioSticker === 'function'
+            ? payload => sendAudioSticker(sock, chatJid, payload, buildSendOpts())
+            : undefined,
+          challengeId: action?.challengeId,
           funConfig,
           userJid,
           chatJid,
@@ -1318,9 +1472,14 @@ export async function handleFunIncomingMessage(deps, ctx) {
           replyImage,
           replyImageUrl,
           replySticker,
+          replyVideo,
+          socialMediaService,
+          openSocialAlbum: socialAlbumService ? (params) => socialAlbumService.open({
+            ...params, chatJid, messageKey: rawMessage?.key || messageKey, transport: socialTransport(),
+          }) : null,
           sendAudioSticker,
-          mentionedJids,
-          quotedParticipant,
+          mentionedJids: action ? [] : mentionedJids,
+          quotedParticipant: action ? '' : quotedParticipant,
           effectiveRates,
           sock,
           identityMap,
@@ -1410,7 +1569,8 @@ export async function handleFunIncomingMessage(deps, ctx) {
   try {
     const now = Date.now();
     // Roleta russa: morto virtualmente não ganha XP passivo
-    if (effectsRepository?.isXpBlocked) {
+    const xpEnabled = effectiveRates.xpEnabled !== false;
+    if (xpEnabled && effectsRepository?.isXpBlocked) {
       const dead = effectsRepository.isXpBlocked(userJid, scope.scopeKey, now);
       if (dead.blocked) {
         return {
@@ -1424,7 +1584,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
 
     let xpMin = effectiveRates.xpMin;
     let xpMax = effectiveRates.xpMax;
-    if (effectsRepository) {
+    if (xpEnabled && effectsRepository) {
       const boost = effectsRepository.isXpBoostActive(userJid, scope.scopeKey, now);
       if (boost.active) {
         const m = Number(boost.multiplier) || 2;
@@ -1433,14 +1593,10 @@ export async function handleFunIncomingMessage(deps, ctx) {
       }
     }
 
-    const award = xpService.awardXp({
-      userJid,
-      scopeKey: scope.scopeKey,
-      now,
-      cooldownMs: effectiveRates.cooldownMs,
-      xpMin,
-      xpMax,
-    });
+    const message = { userJid, scopeKey: scope.scopeKey, now };
+    const award = xpEnabled
+      ? xpService.awardXp({ ...message, cooldownMs: effectiveRates.cooldownMs, xpMin, xpMax })
+      : xpService.countMessage(message);
 
     if (award.applied && award.leveledUp && effectiveRates.levelUpAnnounce) {
       await runWithUserLabels(userFmt, async () => {
@@ -1570,7 +1726,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
     }
 
     // evento surpresa + mercado + QMP em mensagem normal do grupo
-    if (award.applied) {
+    if (award.applied || award.reason === 'xp-disabled') {
       await runWithUserLabels(userFmt, async () => {
         await maybeAutoEvent(now);
         await maybeAutoMarket(now);

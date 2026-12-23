@@ -1,4 +1,6 @@
-export const FUN_SCHEMA_VERSION = '38';
+import { DEFAULT_PERSONA_EFFORT } from './llm/personaEffort.js';
+
+export const FUN_SCHEMA_VERSION = '39';
 
 // Known Gemini speech-generation models, in preferred order for news and persona audio.
 export const GEMINI_TTS_MODELS = Object.freeze([
@@ -108,8 +110,17 @@ export const FUN_COMMANDS = Object.freeze({
   GROUP_SCOPE: 'group_scope',
   // Mídia
   STICKER: 'sticker',
+  STICKER_PACK: 'sticker_pack',
   /** Figurinha com áudio — /figaudio */
   STICKER_AUDIO: 'sticker_audio',
+  TOK: 'tok',
+  INSTA: 'insta',
+  X: 'x',
+  YT: 'yt',
+  FIGTOK: 'figtok',
+  FIGINSTA: 'figinsta',
+  FIGX: 'figx',
+  FIGYT: 'figyt',
   REACTION: 'reaction',
   // NSFW
   NSFW_ENABLE: 'nsfw_enable',
@@ -153,6 +164,17 @@ export const FUN_COMMANDS = Object.freeze({
   GROUP_UNLOCK: 'group_unlock',
   // Correio dos Leitores — /carta (carta pra redação do jornal The Group Times)
   CARTA: 'carta',
+});
+
+export const FUN_SOCIAL_MEDIA_COMMANDS = Object.freeze({
+  [FUN_COMMANDS.TOK]: { platform: 'tiktok', name: 'TikTok', asSticker: false },
+  [FUN_COMMANDS.INSTA]: { platform: 'instagram', name: 'Instagram', asSticker: false },
+  [FUN_COMMANDS.X]: { platform: 'x', name: 'X', asSticker: false },
+  [FUN_COMMANDS.YT]: { platform: 'youtube', name: 'YouTube', asSticker: false },
+  [FUN_COMMANDS.FIGTOK]: { platform: 'tiktok', name: 'TikTok', asSticker: true },
+  [FUN_COMMANDS.FIGINSTA]: { platform: 'instagram', name: 'Instagram', asSticker: true },
+  [FUN_COMMANDS.FIGX]: { platform: 'x', name: 'X', asSticker: true },
+  [FUN_COMMANDS.FIGYT]: { platform: 'youtube', name: 'YouTube', asSticker: true },
 });
 
 /**
@@ -387,12 +409,21 @@ export const FUN_COMMAND_ALIASES = Object.freeze({
   grupos: FUN_COMMANDS.GROUP_SCOPE,
   meugrupo: FUN_COMMANDS.GROUP_SCOPE,
   fig: FUN_COMMANDS.STICKER,
+  figpack: FUN_COMMANDS.STICKER_PACK,
   figurinha: FUN_COMMANDS.STICKER,
   sticker: FUN_COMMANDS.STICKER,
   s: FUN_COMMANDS.STICKER,
   figaudio: FUN_COMMANDS.STICKER_AUDIO,
   figsom: FUN_COMMANDS.STICKER_AUDIO,
   audiofig: FUN_COMMANDS.STICKER_AUDIO,
+  tok: FUN_COMMANDS.TOK,
+  insta: FUN_COMMANDS.INSTA,
+  x: FUN_COMMANDS.X,
+  yt: FUN_COMMANDS.YT,
+  figtok: FUN_COMMANDS.FIGTOK,
+  figinsta: FUN_COMMANDS.FIGINSTA,
+  figx: FUN_COMMANDS.FIGX,
+  figyt: FUN_COMMANDS.FIGYT,
   kiss: FUN_COMMANDS.REACTION,
   beijo: FUN_COMMANDS.REACTION,
   beijar: FUN_COMMANDS.REACTION,
@@ -892,6 +923,7 @@ export const DEFAULT_FUN_CONFIG = Object.freeze({
   zenEnabled: true,
   llmFeatures: DEFAULT_LLM_FEATURES,
   llmModels: DEFAULT_LLM_MODELS,
+  personaReasoningEffort: DEFAULT_PERSONA_EFFORT,
   /** Proxy OpenAI-compatible Zen padronizado para todas as tarefas de chat. */
   zenBaseUrl: 'http://localhost:20128/v1',
   zenModel: 'bot-zap',
@@ -1399,12 +1431,16 @@ export const DEFAULT_FUN_CONFIG = Object.freeze({
    * instalações conhecidas).
    */
   stickerFfmpegPath: '',
+  /** Estratégia para /figaudio com mídia animada. */
+  stickerStrategy: 'ladder',
   // Geração de imagens (/gerar e /imaginar) — Zen/9Router via OpenAI-compat.
   imageGenEnabled: true,
   /** Provedor: 'openai' (Zen/9Router) ou 'gemini' direto. */
   imageGenProvider: 'openai',
   /** Base URL de imagens do Zen/9Router. */
   imageGenBaseUrl: 'http://localhost:20128/v1',
+  /** Envia autenticação nas chamadas de imagem compatíveis com OpenAI. */
+  imageGenAuthEnabled: true,
   /** API key da imagem; vazia reutiliza zenApiKey. */
   imageGenApiKey: '',
   /** Modelo principal de geração de imagens no Zen/9Router. */

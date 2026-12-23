@@ -89,13 +89,21 @@ export function createFunActionRepository({ getDatabase = getDb } = {}) {
   /**
    * Ação pendente mais recente dirigida ao user (qualquer tipo ou filtrada).
    */
-  function getLatestIncoming({ scopeKey, toJid, actionType = null, now = Date.now() }) {
+  function getLatestIncoming({ scopeKey, toJid, actionType = null, actionId = null, now = Date.now() }) {
     ensureSchema();
     purgeExpired(now);
     const db = getDatabase();
     const s = String(scopeKey || '');
     const t = String(toJid || '');
     const ts = Number(now) || Date.now();
+
+    // Uma resposta de botão é vinculada à proposta original, inclusive na transação.
+    if (actionId != null) {
+      return mapAction(db.prepare(
+        `SELECT * FROM ${ANALYTICS_SCHEMA}.fun_pending_actions
+         WHERE id = ? AND scope_key = ? AND to_jid = ? AND action_type = ? AND expires_at > ?`
+      ).get(String(actionId), s, t, String(actionType), ts));
+    }
 
     if (actionType) {
       const row = db

@@ -64,6 +64,7 @@ export function createXpService({
   }
 
   return {
+    countMessage: (input) => repository.awardXp({ ...input, countOnly: true }),
     rollXpAmount,
     awardXp,
   };

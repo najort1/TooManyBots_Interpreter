@@ -1,4 +1,5 @@
-import { ACTION_TYPE } from '../../constants.js';
+import { checkCommandAccess, COMMAND_DISABLED_MESSAGE } from '../catalog.js';
+import { ACTION_TYPE, FUN_COMMANDS } from '../../constants.js';
 import { nameOf } from '../../utils/userLabel.js';
 import { flavorWithLore } from '../../utils/flavorLore.js';
 import { fmt } from '../../messages/index.js';
@@ -14,9 +15,38 @@ async function flavorItalic(flavorService, scenario, vars) {
   }
 }
 
+const challengeCommands = new Map([
+  [ACTION_TYPE.BET_COINFLIP, FUN_COMMANDS.BET],
+  [ACTION_TYPE.BET_DICE, FUN_COMMANDS.DICE_DUEL],
+]);
+
+export function replyChallenge({ result, reply, replyActions, prefix, text }) {
+  const action = result.action;
+  if (!replyActions || !action?.id || !challengeCommands.has(action.actionType)) return reply(text);
+  const challengeId = `${action.actionType}:${action.id}`;
+  const actorJid = action.toJid;
+  return replyActions({
+    text,
+    mentions: [actorJid],
+    buttons: [
+      { title: 'Aceitar', command: `${prefix}aceitar`, actorJid, challengeId },
+      { title: 'Recusar', command: `${prefix}recusar`, actorJid, challengeId },
+    ],
+    ttlMs: result.expiresInMs,
+  });
+}
+
+function findPending(gameService, userJid, scopeKey, challengeId) {
+  if (challengeId == null) return gameService.peekIncoming(userJid, scopeKey);
+  const [actionType, actionId, extra] = String(challengeId).split(':');
+  if (!challengeCommands.has(actionType) || !actionId || extra !== undefined) return null;
+  return gameService.peekIncoming(userJid, scopeKey, Date.now(), { actionType, actionId });
+}
+
 export async function handleAcceptCommand({
   userJid,
   scopeKey,
+  challengeId,
   relationshipService,
   gameService,
   casinoService,
@@ -25,15 +55,23 @@ export async function handleAcceptCommand({
   reply,
   socialHooks,
   funConfig,
+  effectiveRates,
   flavorService,
   groupMemoryService,
   profileService,
   achievementService = null,
   newsService = null,
 }) {
-  const pending = gameService.peekIncoming(userJid, scopeKey);
+  const pending = findPending(gameService, userJid, scopeKey, challengeId);
   if (!pending) {
-    await reply('Não há pedido ou aposta esperando você.');
+    await reply(challengeId ? 'Esse desafio expirou ou já foi resolvido.' : 'Não há pedido ou aposta esperando você.');
+    return { handled: true };
+  }
+
+  const command = challengeCommands.get(pending.actionType);
+  const disabledCommands = effectiveRates?.disabledCommands || funConfig?.disabledCommands;
+  if (command && checkCommandAccess({ command, disabledCommands }).disabled) {
+    await reply(COMMAND_DISABLED_MESSAGE);
     return { handled: true };
   }
 
@@ -101,7 +139,7 @@ export async function handleAcceptCommand({
   }
 
   if (pending.actionType === ACTION_TYPE.BET_COINFLIP) {
-    const result = gameService.acceptBet({ userJid, scopeKey });
+    const result = gameService.acceptBet({ userJid, scopeKey, actionId: pending.id });
     if (!result.ok) {
       if (result.reason === 'a-insufficient') {
         await reply('Quem desafiou não tem coins suficientes agora.');
@@ -197,7 +235,7 @@ export async function handleAcceptCommand({
       await reply('Duelo de dados indisponível.');
       return { handled: true };
     }
-    const result = casinoService.acceptDiceDuel({ userJid, scopeKey });
+    const result = casinoService.acceptDiceDuel({ userJid, scopeKey, actionId: pending.id });
     if (!result.ok) {
       if (result.reason === 'a-insufficient') {
         await reply('Quem desafiou não tem coins suficientes agora.');
@@ -272,6 +310,7 @@ export async function handleAcceptCommand({
 export async function handleDeclineCommand({
   userJid,
   scopeKey,
+  challengeId,
   relationshipService,
   gameService,
   casinoService,
@@ -279,9 +318,9 @@ export async function handleDeclineCommand({
   getContactDisplayName,
   reply,
 }) {
-  const pending = gameService.peekIncoming(userJid, scopeKey);
+  const pending = findPending(gameService, userJid, scopeKey, challengeId);
   if (!pending) {
-    await reply('Não há pedido ou aposta esperando você.');
+    await reply(challengeId ? 'Esse desafio expirou ou já foi resolvido.' : 'Não há pedido ou aposta esperando você.');
     return { handled: true };
   }
 
@@ -298,7 +337,7 @@ export async function handleDeclineCommand({
   }
 
   if (pending.actionType === ACTION_TYPE.BET_COINFLIP) {
-    const result = gameService.declineBet({ userJid, scopeKey });
+    const result = gameService.declineBet({ userJid, scopeKey, actionId: pending.id });
     if (!result.ok) {
       await reply('Aposta expirada ou inválida.');
       return { handled: true };
@@ -310,7 +349,7 @@ export async function handleDeclineCommand({
   }
 
   if (pending.actionType === ACTION_TYPE.BET_DICE) {
-    const result = casinoService?.declineDiceDuel?.({ userJid, scopeKey }) || {
+    const result = casinoService?.declineDiceDuel?.({ userJid, scopeKey, actionId: pending.id }) || {
       ok: false,
     };
     if (!result.ok) {

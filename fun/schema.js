@@ -3,6 +3,14 @@ import { FUN_SCHEMA_VERSION } from './constants.js';
 
 const ANALYTICS_SCHEMA = 'analytics';
 
+// Colunas opcionais para manter intactas as figurinhas salvas antes do suporte a som.
+const PACK_AUDIO_COLUMNS = {
+  audio_digest: 'TEXT',
+  audio_data: 'BLOB CHECK(length(audio_data) BETWEEN 1 AND 1048576)',
+  audio_mimetype: 'TEXT',
+  audio_waveform: 'BLOB CHECK(length(audio_waveform) <= 1024)',
+};
+
 // Schema de desafio diário (tabelas fun_daily_challenges e derivadas).
 // Centralizado aqui para garantir create-if-not-exists no boot do módulo fun.
 const DAILY_CHALLENGE_SCHEMA_BLOCKS = `
@@ -127,6 +135,7 @@ export function buildFunSchemaSql() {
       daily_coins            INTEGER NOT NULL DEFAULT 50,
       rank_limit             INTEGER NOT NULL DEFAULT 10,
       world_events_enabled   INTEGER NOT NULL DEFAULT 1,
+      xp_enabled             INTEGER NOT NULL DEFAULT 1,
       persona_enabled        INTEGER NOT NULL DEFAULT 1,
       permitir_nsfw          INTEGER NOT NULL DEFAULT 0,
       disabled_commands      TEXT NOT NULL DEFAULT '[]',
@@ -1014,6 +1023,27 @@ export function buildFunSchemaSql() {
     -- Desafio diário (Daily Challenge) — schema v24
     ${DAILY_CHALLENGE_SCHEMA_BLOCKS}
 
+    -- Coleções pessoais do Fun, por LID (compartilhadas entre os chats do dono).
+    CREATE TABLE IF NOT EXISTS ${ANALYTICS_SCHEMA}.fun_sticker_packs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner_lid TEXT NOT NULL,
+      name TEXT NOT NULL,
+      name_key TEXT NOT NULL,
+      delete_token TEXT UNIQUE,
+      delete_chat TEXT,
+      delete_until INTEGER,
+      UNIQUE(owner_lid, name_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS ${ANALYTICS_SCHEMA}.fun_pack_stickers (
+      id INTEGER PRIMARY KEY,
+      pack_id INTEGER NOT NULL REFERENCES fun_sticker_packs(id) ON DELETE CASCADE,
+      digest TEXT NOT NULL,
+      data BLOB NOT NULL CHECK(length(data) BETWEEN 1 AND 1048576),
+      ${Object.entries(PACK_AUDIO_COLUMNS).map(([name, type]) => `${name} ${type}`).join(',\n      ')},
+      UNIQUE(pack_id, digest)
+    );
+
     -- Ranking de despedidas (/despedir) — contador por usuário+grupo
     CREATE TABLE IF NOT EXISTS ${ANALYTICS_SCHEMA}.fun_farewells (
       scope_key  TEXT    NOT NULL,
@@ -1484,6 +1514,13 @@ export function ensureFunSchema(db) {
 
   db.exec(buildFunSchemaSql());
 
+  const packColumns = db.prepare(`PRAGMA ${ANALYTICS_SCHEMA}.table_info(fun_pack_stickers)`).all();
+  for (const [name, type] of Object.entries(PACK_AUDIO_COLUMNS)) {
+    if (!packColumns.some(column => column.name === name)) {
+      db.exec(`ALTER TABLE ${ANALYTICS_SCHEMA}.fun_pack_stickers ADD COLUMN ${name} ${type}`);
+    }
+  }
+
   try {
     const houseCols = db.prepare(`PRAGMA ${ANALYTICS_SCHEMA}.table_info(fun_houses)`).all();
     const houseNames = new Set(houseCols.map((column) => String(column.name || '')));
@@ -1899,6 +1936,7 @@ export function ensureFunSchema(db) {
     { name: 'daily_challenge_auto_enabled', defaultVal: 1 },
     { name: 'crime_challenge_expiry_auto_enabled', defaultVal: 1 },
     { name: 'event_reminder_auto_enabled', defaultVal: 1 },
+    { name: 'xp_enabled', defaultVal: 1 },
     { name: 'persona_followup_auto_enabled', defaultVal: 1 },
   ];
   try {

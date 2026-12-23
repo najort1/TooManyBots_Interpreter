@@ -25,7 +25,7 @@ const GRANULAR_EVENTS_ENGAGE = [
   'persona_followup_auto_enabled',
 ];
 
-const GRANULAR_EVENTS = [...GRANULAR_EVENTS_WORLD, ...GRANULAR_EVENTS_ENGAGE];
+const GRANULAR_SETTINGS = ['xp_enabled', ...GRANULAR_EVENTS_WORLD, ...GRANULAR_EVENTS_ENGAGE];
 
 const GRANULAR_INHERITS_WORLD = new Set(GRANULAR_EVENTS_WORLD);
 
@@ -77,7 +77,7 @@ function mapGroupRow(row) {
     disabledCommands: Array.isArray(disabledCommands) ? disabledCommands : null,
     updatedAt: Number(row.updated_at) || 0,
   };
-  for (const col of GRANULAR_EVENTS) {
+  for (const col of GRANULAR_SETTINGS) {
     const fallback = GRANULAR_INHERITS_WORLD.has(col) ? worldEventsEnabled : true;
     base[granularKey(col)] = resolveGranular(row[col], fallback);
   }
@@ -218,7 +218,7 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
     }
 
     const granularCols = {};
-    for (const col of GRANULAR_EVENTS) {
+    for (const col of GRANULAR_SETTINGS) {
       const key = granularKey(col);
       const fallback = GRANULAR_INHERITS_WORLD.has(col) ? worldEventsEnabled : 1;
       let val = fallback;
@@ -238,7 +238,7 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
       'group_jid', 'enabled', 'xp_min', 'xp_max', 'cooldown_ms', 'level_up_announce',
       'daily_xp', 'daily_coins', 'rank_limit', 'world_events_enabled', 'persona_enabled',
       'permitir_nsfw', 'disabled_commands',
-      ...GRANULAR_EVENTS,
+      ...GRANULAR_SETTINGS,
       'updated_at',
     ];
     const placeholders = columns.map(() => '?').join(', ');
@@ -264,7 +264,7 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
       personaEnabled,
       permitirNsfw,
       disabledCommandsJson,
-      ...GRANULAR_EVENTS.map((col) => granularCols[col]),
+      ...GRANULAR_SETTINGS.map((col) => granularCols[col]),
       updatedAt
     );
 
@@ -287,6 +287,7 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
     if (!saved) {
       return {
         enabled: true,
+        xpEnabled: true,
         xpMin: funConfig.xpMin ?? 15,
         xpMax: funConfig.xpMax ?? 25,
         cooldownMs: funConfig.cooldownMs ?? 60_000,
@@ -315,6 +316,7 @@ export function createFunGroupRepository({ getDatabase = getDb } = {}) {
     }
     return {
       enabled: saved.enabled,
+      xpEnabled: saved.xpEnabled,
       xpMin: saved.xpMin,
       xpMax: saved.xpMax,
       cooldownMs: saved.cooldownMs,
