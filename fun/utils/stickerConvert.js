@@ -18,11 +18,40 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { resolveFfmpegBinary, FFMPEG_NOT_FOUND } from '../../utils/ffmpegBinary.js';
+import { runAnalysisProcess } from './stickerAnalysisProcess.js';
+import { localVideoInputArgs } from './videoAudioTrack.js';
+import { stickerInputArgs } from './stickerInput.js';
+import { BORDER_FILTER, createBorderDetector, cropFilters } from './stickerCrop.js';
 
 const STICKER_SIZE = 512;
 const MAX_ANIM_SECONDS = 6;
 const MAX_INPUT_BYTES = 12 * 1024 * 1024;
 const MAX_STICKER_BYTES = 900 * 1024;
+
+/** Duração da animação conforme os tempos de exibição dos quadros WebP (ANMF). */
+export function measureWebpAnimationDuration(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12 || buffer.toString('ascii', 0, 4) !== 'RIFF'
+    || buffer.toString('ascii', 8, 12) !== 'WEBP') return null;
+  const end = buffer.readUInt32LE(4) + 8;
+  if (end !== buffer.length) return null;
+
+  let offset = 12;
+  let frames = 0;
+  let durationMs = 0;
+  while (offset + 8 <= end) {
+    const name = buffer.toString('ascii', offset, offset + 4);
+    const size = buffer.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    offset = dataStart + size + (size & 1);
+    if (offset > end) return null;
+    if (name === 'ANMF') {
+      if (size < 16) return null;
+      frames += 1;
+      durationMs += buffer.readUIntLE(dataStart + 12, 3);
+    }
+  }
+  return offset === end && frames > 0 && durationMs > 0 ? durationMs / 1000 : null;
+}
 
 export function isStickerMediaType(messageType = '', mimeType = '') {
   const t = String(messageType || '').toLowerCase();
@@ -101,6 +130,23 @@ export function getFfmpegDiagnosticHint() {
   return lastFfmpegHint;
 }
 
+async function detectBorders(input, ffmpegPath, inputArgs) {
+  const detector = createBorderDetector();
+  let pending = '';
+  const { code } = await runAnalysisProcess(await resolveFfmpeg(ffmpegPath), [
+    '-hide_banner', '-nostats', '-nostdin', '-t', String(MAX_ANIM_SECONDS), ...inputArgs, '-i', input,
+    '-map', '0:v:0', '-an', '-vf', `showinfo=checksum=0,${BORDER_FILTER}`, '-f', 'null', '-',
+  ], {
+    deadline: Date.now() + 3000,
+    onStderr(chunk) {
+      const lines = (pending + chunk.toString()).split('\n');
+      pending = lines.pop().slice(-65536);
+      for (const line of lines) detector.read(line);
+    },
+  });
+  return code === 0 ? detector.result() : null;
+}
+
 function runFfmpeg(args, { timeoutMs = 60_000, ffmpegPath = '' } = {}) {
   return new Promise(async (resolve, reject) => {
     let binary;
@@ -146,8 +192,8 @@ function runFfmpeg(args, { timeoutMs = 60_000, ffmpegPath = '' } = {}) {
 /**
  * Converte animado via ffmpeg. Requer um binário resolvido.
  */
-async function convertAnimatedWithFfmpeg(inputBuffer, { mimeType = '', ffmpegPath = '', runFfmpegImpl = runFfmpeg } = {}) {
-  const tmpDir = path.join(os.tmpdir(), 'fun-stickers');
+async function convertAnimatedWithFfmpeg(inputBuffer, { mimeType = '', ffmpegPath = '', runFfmpegImpl = runFfmpeg, tempDir } = {}) {
+  const tmpDir = tempDir || path.join(os.tmpdir(), 'fun-stickers');
   fs.mkdirSync(tmpDir, { recursive: true });
   const id = randomUUID();
   const ext = String(mimeType).includes('gif')
@@ -160,80 +206,44 @@ async function convertAnimatedWithFfmpeg(inputBuffer, { mimeType = '', ffmpegPat
 
   try {
     fs.writeFileSync(inPath, inputBuffer);
+    // Social downloads use a custom encoder runner. Inspect the media independently
+    // with the same local-only demuxer restrictions as the download service.
+    const inputArgs = localVideoInputArgs(inputBuffer) ?? stickerInputArgs();
+    const crop = ext !== '.gif'
+      ? await detectBorders(inPath, ffmpegPath, inputArgs).catch(() => null) : null;
 
-    // scale + pad transparente; corta em MAX_ANIM_SECONDS
-    const vf = [
-      `scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=decrease:flags=lanczos`,
-      `pad=${STICKER_SIZE}:${STICKER_SIZE}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
-      'fps=15',
-      'format=yuva420p',
-    ].join(',');
-
-    await runFfmpegImpl(
-      [
-        '-y',
-        '-i',
-        inPath,
-        '-t',
-        String(MAX_ANIM_SECONDS),
-        '-an',
-        '-vf',
-        vf,
-        '-loop',
-        '0',
-        '-c:v',
-        'libwebp',
-        '-quality',
-        '55',
-        '-compression_level',
-        '4',
-        '-preset',
-        'default',
-        outPath,
-      ],
-      { ffmpegPath }
-    );
-
-    const out = fs.readFileSync(outPath);
-    if (!out?.length) throw new Error('convert-failed');
-    // WhatsApp costuma recusar stickers animados muito grandes
-    if (out.length > MAX_STICKER_BYTES) {
-      // segunda passada mais agressiva
+    const encode = async ({ size = STICKER_SIZE, seconds, fps, quality, compression, lanczos = false }) => {
+      const filters = [
+        ...cropFilters(crop),
+        `scale=${size}:${size}:force_original_aspect_ratio=decrease${lanczos ? ':flags=lanczos' : ''}`,
+        'format=yuva420p',
+        `pad=${STICKER_SIZE}:${STICKER_SIZE}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+        `fps=${fps}`,
+      ].join(',');
       await runFfmpegImpl(
         [
-          '-y',
-          '-i',
-          inPath,
-          '-t',
-          '4',
-          '-an',
-          '-vf',
-          [
-            `scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=decrease`,
-            `pad=${STICKER_SIZE}:${STICKER_SIZE}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
-            'fps=12',
-            'format=yuva420p',
-          ].join(','),
-          '-loop',
-          '0',
-          '-c:v',
-          'libwebp',
-          '-quality',
-          '40',
-          '-compression_level',
-          '6',
+          '-y', '-i', inPath, '-map', '0:v:0', '-t', String(seconds), '-an', '-vf', filters,
+          '-loop', '0', '-c:v', 'libwebp', '-quality', String(quality), '-compression_level', String(compression),
+          ...(lanczos ? ['-preset', 'default'] : []),
           outPath,
         ],
         { ffmpegPath }
       );
-      const out2 = fs.readFileSync(outPath);
-      if (!out2?.length) throw new Error('convert-failed');
-      if (out2.length > MAX_STICKER_BYTES) {
-        throw new Error('sticker-too-large');
-      }
-      return out2;
+      const output = fs.readFileSync(outPath);
+      if (!output.length) throw new Error('convert-failed');
+      return output;
+    };
+
+    const passes = [
+      { seconds: MAX_ANIM_SECONDS, fps: 15, quality: 55, compression: 4, lanczos: true },
+      { seconds: 4, fps: 12, quality: 40, compression: 6 },
+      { size: 320, seconds: 4, fps: 8, quality: 30, compression: 6 },
+    ];
+    for (const pass of passes) {
+      const output = await encode(pass);
+      if (output.length <= MAX_STICKER_BYTES) return output;
     }
-    return out;
+    throw new Error('sticker-too-large');
   } finally {
     try {
       fs.unlinkSync(inPath);
@@ -312,7 +322,7 @@ async function convertAnimatedWithSharp(inputBuffer) {
  */
 export async function videoBufferToAnimatedSticker(
   inputBuffer,
-  { mimeType = '', ffmpegPath = '', runFfmpegImpl = runFfmpeg } = {}
+  { mimeType = '', ffmpegPath = '', runFfmpegImpl = runFfmpeg, tempDir } = {}
 ) {
   if (!Buffer.isBuffer(inputBuffer) || inputBuffer.length === 0) {
     throw new Error('empty-buffer');
@@ -323,7 +333,7 @@ export async function videoBufferToAnimatedSticker(
 
   let ffmpegError = null;
   try {
-    return await convertAnimatedWithFfmpeg(inputBuffer, { mimeType, ffmpegPath, runFfmpegImpl });
+    return await convertAnimatedWithFfmpeg(inputBuffer, { mimeType, ffmpegPath, runFfmpegImpl, tempDir });
   } catch (err) {
     if (String(err?.message || '').includes('sticker-too-large')) {
       throw err;
@@ -347,7 +357,7 @@ export async function videoBufferToAnimatedSticker(
 
 /**
  * @param {Buffer} buffer
- * @param {{ messageType?: string, mimeType?: string, ffmpegPath?: string }} meta
+ * @param {{ messageType?: string, mimeType?: string, ffmpegPath?: string, tempDir?: string }} meta
  */
 export async function convertToSticker(buffer, meta = {}) {
   const animated = isAnimatedMediaType(meta.messageType, meta.mimeType);
@@ -357,6 +367,7 @@ export async function convertToSticker(buffer, meta = {}) {
         mimeType: meta.mimeType,
         ffmpegPath: meta.ffmpegPath,
         runFfmpegImpl: meta.runFfmpegImpl,
+        tempDir: meta.tempDir,
       }),
       animated: true,
     };

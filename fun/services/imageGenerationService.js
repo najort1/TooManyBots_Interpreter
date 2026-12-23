@@ -315,12 +315,19 @@ export function createImageGenerationService(deps = {}) {
     ].filter(Boolean);
     const headers = { 'Content-Type': 'application/json' };
     const key = String(c.imageGenApiKey || c.zenApiKey || '').trim();
-    if (key) headers.Authorization = `Bearer ${key}`;
+    if (c.imageGenAuthEnabled !== false && key) headers.Authorization = `Bearer ${key}`;
     const timeoutMs = Math.max(1000, Math.floor(Number(c.imageGenTimeoutMs) || 60_000));
     const useBinaryResponse = /localhost:20128/i.test(baseUrl);
     const emptyResponses = [];
 
+    const usesGeminiPayload = model => ['gemini-web/gemini-image', 'ag/gemini-3.1-flash-image'].includes(model);
     const buildBody = (model) => {
+      if (usesGeminiPayload(model)) {
+        return {
+          model, prompt, n: 1, size: 'auto', quality: 'auto', background: 'auto',
+          image_detail: 'high', output_format: 'png', watermark: true, prompt_extend: true,
+        };
+      }
       const body = { prompt, model };
       if (String(c.imageGenSize || '').trim()) body.size = String(c.imageGenSize).trim();
       if (String(c.imageGenQuality || '').trim()) body.quality = String(c.imageGenQuality).trim();
@@ -336,7 +343,7 @@ export function createImageGenerationService(deps = {}) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const requestUrl = useBinaryResponse
+        const requestUrl = useBinaryResponse && !usesGeminiPayload(model)
           ? `${url}?response_format=binary`
           : url;
         const response = await fetchFn(requestUrl, {

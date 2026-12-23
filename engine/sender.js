@@ -279,6 +279,70 @@ export async function sendStickerMessage(sock, jid, stickerBuffer, options = und
   return { skipped: false };
 }
 
+/** Envia um vídeo MP4. */
+export async function sendVideoMessage(sock, jid, videoBuffer, options = {}) {
+  const localFile = typeof videoBuffer?.url === 'string' && path.isAbsolute(videoBuffer.url);
+  if (!localFile && (!Buffer.isBuffer(videoBuffer) || videoBuffer.length === 0)) {
+    throw new Error('video-buffer-invalid');
+  }
+  const text = '[video]';
+  const skipGuard = Boolean(options.skipGuard);
+  const guard = options.guard;
+  const slot = await beforeSend(sock, jid, { text, skipGuard, skipTyping: true, guard });
+  if (!slot.ok) return { skipped: true, reason: slot.reason };
+
+  const sendOpts = { __sendSource: options.__sendSource || 'service' };
+  if (options.quoted && typeof options.quoted === 'object') sendOpts.quoted = options.quoted;
+  await sock.sendMessage(jid, { video: videoBuffer, mimetype: 'video/mp4' }, sendOpts);
+  afterSend(jid, { text, skipGuard, guard });
+  return { skipped: false };
+}
+
+export async function sendSocialAlbumMenu(sock, jid, payload, options = {}) {
+  const text = '[social-album-menu]';
+  const skipGuard = Boolean(options.skipGuard);
+  const guard = options.guard;
+  const slot = await beforeSend(sock, jid, { text, skipGuard, skipTyping: true, guard });
+  if (!slot.ok) return { skipped: true, reason: slot.reason };
+
+  const sendOpts = withSendSource({ quoted: options.quoted }, options.__sendSource || 'service');
+  const hasSound = payload?.stickerPack?.stickers?.some(sticker => sticker.audio);
+  const sent = hasSound
+    ? await (await import('../utils/audioStickerPack.js')).relayAudioStickerPack(sock, jid, payload.stickerPack, sendOpts)
+    : await sock.sendMessage(jid, payload, sendOpts);
+  afterSend(jid, { text, skipGuard, guard });
+  return sent;
+}
+
+export async function sendSocialPhotos(sock, jid, photos, options = {}) {
+  if (!Array.isArray(photos) || !photos.length || photos.length > 20 ||
+      photos.some((photo) => !Buffer.isBuffer(photo) || !photo.length)) {
+    throw new Error('social-photo-buffers-invalid');
+  }
+  const text = '[social-photos]';
+  const skipGuard = Boolean(options.skipGuard);
+  const guard = options.guard;
+  const slot = await beforeSend(sock, jid, { text, skipGuard, skipTyping: true, guard });
+  if (!slot.ok) return { skipped: true, reason: slot.reason };
+
+  const sendOpts = withSendSource({ quoted: options.quoted }, options.__sendSource || 'service');
+  if (photos.length === 1) {
+    await sock.sendMessage(jid, { image: photos[0], mimetype: 'image/jpeg' }, sendOpts);
+  } else {
+    const parent = await sock.sendMessage(jid, { album: { expectedImageCount: photos.length, expectedVideoCount: 0 } }, sendOpts);
+    if (!parent?.key?.id) throw new Error('social-album-parent-not-sent');
+    for (const photo of photos) {
+      await sock.sendMessage(jid, {
+        image: photo,
+        mimetype: 'image/jpeg',
+        association: { type: 'MEDIA_ALBUM', parent },
+      }, withSendSource(undefined, sendOpts.__sendSource));
+    }
+  }
+  afterSend(jid, { text, skipGuard, guard });
+  return { skipped: false };
+}
+
 /**
  * Envia figurinha com áudio (audio sticker).
  *
@@ -375,14 +439,11 @@ export async function sendButtons(sock, jid, { text, footer = '', buttons }) {
       if (!slot.ok) return { skipped: true, reason: slot.reason };
 
       await sock.sendMessage(jid, {
-        text,
-        footer,
-        buttons: buttons.map((btn) => ({
-          buttonId: btn.id,
-          buttonText: { displayText: btn.text },
-          type: 1,
-        })),
-        headerType: 1,
+        replyButtons: {
+          body,
+          footer,
+          buttons: buttons.map(({ id, text }) => ({ id, text })),
+        },
       });
       afterSend(jid, { text: body });
       console.log(`✅ Botões enviados para ${jid}`);

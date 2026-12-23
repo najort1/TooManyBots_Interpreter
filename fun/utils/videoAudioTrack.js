@@ -55,6 +55,17 @@ const MAX_INPUT_BYTES = 40 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const OGG_OPUS_SAMPLE_RATE = 48_000;
 
+export function localVideoInputArgs(buffer) {
+  if (!Buffer.isBuffer(buffer)) return null;
+  if (buffer.toString('ascii', 4, 8) === 'ftyp') {
+    return ['-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0', '-use_absolute_path', '0'];
+  }
+  if (buffer[0] === 0x47 && buffer[188] === 0x47 && buffer[376] === 0x47) {
+    return ['-protocol_whitelist', 'file', '-f', 'mpegts'];
+  }
+  return null;
+}
+
 function extensionFromMimeType(mimeType = '') {
   const mime = String(mimeType || '').toLowerCase();
   if (mime.includes('gif')) return '.gif';
@@ -182,13 +193,14 @@ function runFfmpeg(args, { ffmpegPath = '', timeoutMs = DEFAULT_TIMEOUT_MS } = {
     });
 
     let stderr = '';
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       try {
         proc.kill('SIGKILL');
       } catch {
         // corrida de terminação: o resultado já foi decidido
       }
-      reject(new Error('ffmpeg-timeout'));
     }, timeoutMs);
 
     proc.stderr?.on('data', (chunk) => {
@@ -197,11 +209,13 @@ function runFfmpeg(args, { ffmpegPath = '', timeoutMs = DEFAULT_TIMEOUT_MS } = {
     });
     proc.once('error', (err) => {
       clearTimeout(timer);
-      reject(new Error(err?.code === 'ENOENT' ? FFMPEG_NOT_FOUND : err?.message || 'ffmpeg-error'));
+      if (timedOut) reject(new Error('ffmpeg-timeout'));
+      else reject(new Error(err?.code === 'ENOENT' ? FFMPEG_NOT_FOUND : err?.message || 'ffmpeg-error'));
     });
     proc.once('close', (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve(stderr);
+      if (timedOut) reject(new Error('ffmpeg-timeout'));
+      else if (code === 0) resolve(stderr);
       else reject(classifyFailure(stderr, code));
     });
   });
@@ -216,6 +230,8 @@ function runFfmpeg(args, { ffmpegPath = '', timeoutMs = DEFAULT_TIMEOUT_MS } = {
  * @param {string} [options.ffmpegPath] caminho explícito do ffmpeg
  * @param {number} [options.maxSeconds] corte do áudio (padrão: 6s)
  * @param {number} [options.timeoutMs]
+ * @param {string} [options.tempDir] diretório temporário do trabalho atual
+ * @param {boolean} [options.localVideoOnly] restringe mídia externa a MP4/MPEG-TS local
  * @returns {Promise<{ buffer: Buffer, seconds: number, durationSeconds: number, truncated: boolean, mimetype: string }>}
  * @throws {Error} `ffmpeg-not-found`, `no-audio-track`, `ffmpeg-timeout`, ...
  */
@@ -225,6 +241,9 @@ export async function extractAudioTrack(inputBuffer, options = {}) {
     ffmpegPath = '',
     maxSeconds = MAX_AUDIO_STICKER_SECONDS,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    tempDir = path.join(os.tmpdir(), 'fun-audio-sticker'),
+    localVideoOnly = false,
+    alignToStart = false,
   } = options;
 
   if (!Buffer.isBuffer(inputBuffer) || inputBuffer.length === 0) {
@@ -234,13 +253,15 @@ export async function extractAudioTrack(inputBuffer, options = {}) {
     throw new Error(AUDIO_TRACK_ERRORS.INPUT_TOO_LARGE);
   }
 
-  const tempDir = path.join(os.tmpdir(), 'fun-audio-sticker');
+  const inputArgs = localVideoOnly ? localVideoInputArgs(inputBuffer) : [];
+  if (!inputArgs) throw new Error(AUDIO_TRACK_ERRORS.INPUT_INVALID);
   fs.mkdirSync(tempDir, { recursive: true });
 
   const id = randomUUID();
   const inputPath = path.join(tempDir, `${id}-input${extensionFromMimeType(mimeType)}`);
   const outputPath = path.join(tempDir, `${id}-output.ogg`);
-  const cap = Math.max(1, Number(maxSeconds) || MAX_AUDIO_STICKER_SECONDS);
+  const minimumCap = localVideoOnly ? MIN_AUDIO_STICKER_SECONDS : 1;
+  const cap = Math.max(minimumCap, Number(maxSeconds) || MAX_AUDIO_STICKER_SECONDS);
 
   try {
     fs.writeFileSync(inputPath, inputBuffer);
@@ -248,6 +269,7 @@ export async function extractAudioTrack(inputBuffer, options = {}) {
     const stderr = await runFfmpeg(
       [
         '-y',
+        ...inputArgs,
         '-i',
         inputPath,
         // primeira faixa de áudio, explicitamente (evita stream secundária)
@@ -265,7 +287,7 @@ export async function extractAudioTrack(inputBuffer, options = {}) {
         '+genpts',
         // `volumedetect` roda no mesmo passe: detecta microfone mudo sem custo extra
         '-af',
-        'aresample=async=1,volumedetect',
+        alignToStart ? 'aresample=async=1:first_pts=0,volumedetect' : 'aresample=async=1,volumedetect',
         '-ac',
         '1',
         '-ar',
@@ -302,7 +324,11 @@ export async function extractAudioTrack(inputBuffer, options = {}) {
       throw new Error(AUDIO_TRACK_ERRORS.TOO_SHORT);
     }
 
-    const maxVolumeDb = parseMaxVolumeDb(stderr);
+    const volumeLog = localVideoOnly
+      ? [...stderr.matchAll(/^\[Parsed_volumedetect_\d+ @ [^\]\r\n]+\]\s+max_volume:.*$/gmu)].at(-1)?.[0]
+      : stderr;
+    const maxVolumeDb = parseMaxVolumeDb(volumeLog);
+    if (localVideoOnly && maxVolumeDb === null) throw new Error(AUDIO_TRACK_ERRORS.NO_AUDIO);
     if (maxVolumeDb !== null && maxVolumeDb <= SILENT_AUDIO_MAX_DB) {
       throw new Error(AUDIO_TRACK_ERRORS.SILENT);
     }
