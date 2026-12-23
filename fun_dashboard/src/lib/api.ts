@@ -88,6 +88,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const funApi = {
+  personaMemory: <T>(scope: string, op: string, payload: Record<string, unknown> = {}, signal?: AbortSignal) =>
+    request<T>("/api/fun/persona/memory", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, scope, op }),
+      signal,
+    }),
+
   health: () => request<{ ok: boolean }>("/api/fun/health"),
 
   config: () => request<FunConfig>("/api/fun/config"),

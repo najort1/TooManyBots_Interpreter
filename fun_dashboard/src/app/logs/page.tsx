@@ -21,6 +21,7 @@ import {
   Gamepad2,
   MessageSquare,
   Sparkles,
+  Sticker,
   Users,
 } from "lucide-react";
 import { AppShell, useDashboardScope } from "@/components/layout/AppShell";
@@ -118,6 +119,11 @@ const DOMAIN_CONFIG: Record<
     icon: Users,
     tagClass: "text-cyan-300 border-cyan-800/60 bg-cyan-950/40",
   },
+  "adaptive-cbr": {
+    label: "Figurinhas CBR",
+    icon: Sticker,
+    tagClass: "text-violet-300 border-violet-800/60 bg-violet-950/40",
+  },
 };
 
 const DOMAIN_OPTIONS: Array<{ value: DomainFilter; label: string }> = [
@@ -129,6 +135,7 @@ const DOMAIN_OPTIONS: Array<{ value: DomainFilter; label: string }> = [
   { value: "whatsapp", label: "WhatsApp" },
   { value: "llm", label: "LLM" },
   { value: "social", label: "Social" },
+  { value: "adaptive-cbr", label: DOMAIN_CONFIG["adaptive-cbr"].label },
 ];
 
 function formatTime(timestamp: number): string {

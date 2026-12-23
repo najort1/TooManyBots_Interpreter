@@ -4,10 +4,12 @@
  */
 
 import crypto from 'node:crypto';
+import { normalizePersonaEffort, validEffortPatch } from '../llm/personaEffort.js';
 import http from 'http';
 import { URL } from 'url';
 import { getDefaultOutboundGuard } from '../../engine/outboundGuard.js';
-import { normalizeFunConfig, saveFunUserConfig } from '../config.js';
+import { normalizeFunConfig, resolveFunConfig, saveFunUserConfig } from '../config.js';
+import { patchFunUserConfigAtomic, RESTART_REQUIRED_FIELDS } from '../configStore.js';
 import { resolveZenEndpoint } from '../llm/zenEndpoint.js';
 import { getLlmFeaturesStatus, normalizeLlmFeatures, normalizeLlmModels, resolveLlmModel, DEFAULT_LLM_MODELS } from '../llm/llmGovernance.js';
 import { listProviders, detectProviderFromUrl } from '../llm/providers.js';
@@ -142,11 +144,120 @@ function withDisplayName(getContactDisplayName, entry) {
  */
 export function startFunDashboardServer(deps = {}) {
   const getConfig = deps.getConfig || (() => ({}));
-  const updateConfig = typeof deps.updateConfig === 'function' ? deps.updateConfig : null;
-  const saveConfig = typeof deps.saveConfig === 'function' ? deps.saveConfig : saveFunUserConfig;
+  const applyConfig =
+    typeof deps.applyConfig === 'function'
+      ? deps.applyConfig
+      : typeof deps.updateConfig === 'function'
+        ? deps.updateConfig
+        : null;
+  const hasCustomSaveConfig = typeof deps.saveConfig === 'function';
+  const saveConfig = hasCustomSaveConfig ? deps.saveConfig : saveFunUserConfig;
   const funModule = deps.funModule;
   const getContactDisplayName = deps.getContactDisplayName || (() => '');
   const getLogger = deps.getLogger || (() => null);
+
+  function extractRevisionAndFlags(req, body) {
+    const ifMatch = req.headers['if-match'];
+    const headerRevision = typeof ifMatch === 'string' && ifMatch.trim()
+      ? ifMatch.trim().replace(/^"|"$/g, '')
+      : undefined;
+    const expectedRevision = Object.hasOwn(body || {}, 'expectedRevision')
+      ? body.expectedRevision
+      : headerRevision;
+    const confirmEmptyWhitelist = body?.confirmEmptyWhitelist === true;
+    return { expectedRevision, confirmEmptyWhitelist };
+  }
+
+  function sendConfigPatchError(res, patchResult) {
+    if (patchResult.reason === 'CONFIG_LOCK_BUSY' || patchResult.code === 'CONFIG_LOCK_BUSY') {
+      sendJson(res, 503, {
+        ok: false,
+        error: 'config_lock_busy',
+        reason: 'CONFIG_LOCK_BUSY',
+        message: 'Arquivo de configuração ocupado por outra escrita concorrente. Tente novamente.',
+      });
+      return;
+    }
+    if (patchResult.reason === 'CONFIG_CONFLICT') {
+      sendJson(res, 409, {
+        ok: false,
+        error: 'config_conflict',
+        reason: patchResult.reason,
+        currentRevision: patchResult.currentRevision,
+      });
+      return;
+    }
+    if (patchResult.reason === 'MALFORMED_CONFIG') {
+      sendJson(res, 409, {
+        ok: false,
+        error: 'malformed_config',
+        reason: patchResult.reason,
+        message: patchResult.error,
+      });
+      return;
+    }
+    if (patchResult.reason === 'WHITELIST_EMPTY_CONFIRM_REQUIRED') {
+      sendJson(res, 409, {
+        ok: false,
+        error: 'whitelist_empty_confirm_required',
+        reason: patchResult.reason,
+      });
+      return;
+    }
+    sendJson(res, 400, {
+      ok: false,
+      error: 'validation_error',
+      reason: patchResult.reason || 'VALIDATION_ERROR',
+      fieldErrors: patchResult.fieldErrors || {},
+      rejectedFields: patchResult.rejectedFields || [],
+    });
+  }
+
+  const IN_MEMORY_SECRET_FIELDS = [
+    'zenApiKey',
+    'geminiApiKey',
+    'imageGenApiKey',
+    'meteredApiKey',
+    'youtubeApiKey',
+    'tenorApiKey',
+    'jobTokenSecret',
+  ];
+
+  function resolvePersistedEffectiveConfig(persistedRaw, current, requestPatch = null) {
+    const effectiveInput = {
+      ...(persistedRaw && typeof persistedRaw === 'object' ? persistedRaw : {}),
+    };
+    for (const secretField of IN_MEMORY_SECRET_FIELDS) {
+      const patchTouched = Boolean(requestPatch && Object.hasOwn(requestPatch, secretField));
+      if (!patchTouched && current?.[secretField]) {
+        effectiveInput[secretField] = current[secretField];
+      }
+    }
+    const effective = resolveFunConfig(effectiveInput);
+    for (const secretField of IN_MEMORY_SECRET_FIELDS) {
+      const patchTouched = Boolean(requestPatch && Object.hasOwn(requestPatch, secretField));
+      if (!patchTouched && !effective[secretField] && current?.[secretField]) {
+        effective[secretField] = current[secretField];
+      }
+    }
+    return effective;
+  }
+
+  function sanitizeConfigForHttp(cfg) {
+    if (!cfg || typeof cfg !== 'object') return cfg;
+    const copy = { ...cfg };
+    delete copy.zenApiKey;
+    delete copy.geminiApiKey;
+    delete copy.imageGenApiKey;
+    delete copy.meteredApiKey;
+    delete copy.youtubeApiKey;
+    delete copy.tenorApiKey;
+    delete copy.jobTokenSecret;
+    delete copy.dashboardApiKey;
+    delete copy.funDashboardApiKey;
+    delete copy.FUN_DASHBOARD_API_KEY;
+    return copy;
+  }
   const getSock =
     typeof deps.getSock === 'function'
       ? deps.getSock
@@ -220,6 +331,7 @@ export function startFunDashboardServer(deps = {}) {
       activeProvider,
       llmFeatures: status.features,
       llmModels: status.llmModels,
+      personaReasoningEffort: normalizePersonaEffort(cfg),
       items: status.items,
       suggestedModels,
       masterEnabled: status.masterEnabled,
@@ -630,6 +742,43 @@ export function startFunDashboardServer(deps = {}) {
 
       const url = new URL(req.url || '/', `http://${host}:${port}`);
       const path = url.pathname;
+
+      // Somente o painel autenticado. O corpo mantém IDs, consultas e correções fora da URL.
+      if (path === '/api/fun/persona/memory') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        if (!requireAdmin(req, res)) return;
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method-not-allowed' });
+        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+          return sendJson(res, 415, { error: 'json-required' });
+        }
+        if (req.headers['sec-fetch-site'] === 'cross-site') {
+          return sendJson(res, 403, { error: 'origin-not-allowed' });
+        }
+        const { scope, op, ...payload } = (await readBody(req, 16_384)) || {};
+        if (typeof scope !== 'string' || !scope.endsWith('@g.us') || !getGroupWhitelistJids().includes(scope)) {
+          return sendJson(res, 403, { error: 'scope-not-allowed' });
+        }
+        const allowed = ['list', 'export', 'settings', 'global', 'correct', 'delete', 'invalidate', 'restore', 'resetMember', 'resetGroup', 'reflect'];
+        if (!allowed.includes(op)) return sendJson(res, 400, { error: 'invalid-operation' });
+        if ((op === 'resetGroup' && payload.confirm !== scope) ||
+            (op === 'resetMember' && (!payload.memberJid || payload.confirm !== payload.memberJid))) {
+          return sendJson(res, 400, { error: 'confirmation-required' });
+        }
+        try {
+          if (op === 'reflect') {
+            const reflect = deps.reflectNow || (await import('../services/personaReflectionService.js')).reflectNow;
+            const result = await reflect(scope, { funConfig: getConfig(), groupRepository });
+            if (!result.ok) return sendJson(res, 409, { error: result.reason || 'generation-failed' });
+            return sendJson(res, 200, { lessons: result.lessons || 0, reviews: result.reviews || 0 });
+          }
+          const repo = deps.decisionRepo || (await import('../db/funPersonaDecisionRepository.js')).decisionRepo;
+          return sendJson(res, 200, repo.admin(scope, op, payload));
+        } catch (error) {
+          if (error?.message === 'not-found') return sendJson(res, 404, { error: 'not-found' });
+          if (/^invalid-/.test(error?.message)) return sendJson(res, 400, { error: 'invalid-input' });
+          return sendJson(res, 500, { error: 'memory-unavailable' });
+        }
+      }
 
       // UI vive no Next — API só aponta o endereço
       if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
@@ -1572,6 +1721,8 @@ export function startFunDashboardServer(deps = {}) {
         if (!requireAdmin(req, res)) return;
         const body = await readBody(req);
         const current = getConfig();
+        const { expectedRevision } = extractRevisionAndFlags(req, body);
+
         const nextFeatures = body.llmFeatures && typeof body.llmFeatures === 'object'
           ? { ...(current.llmFeatures || {}), ...body.llmFeatures }
           : current.llmFeatures;
@@ -1581,29 +1732,76 @@ export function startFunDashboardServer(deps = {}) {
           body.llmModels
         );
 
-        const payload = {
-          ...current,
-          ...(Object.hasOwn(body, 'zenEnabled') ? { zenEnabled: Boolean(body.zenEnabled) } : {}),
-          llmFeatures: nextFeatures,
-          llmModels: nextModels,
-        };
-
+        const patch = {};
+        if (Object.hasOwn(body, 'personaReasoningEffort')) {
+          if (!validEffortPatch(body.personaReasoningEffort)) {
+            return sendJson(res, 400, { error: 'Operação ou nível de esforço inválido' });
+          }
+          patch.personaReasoningEffort = body.personaReasoningEffort;
+        }
+        if (Object.hasOwn(body, 'zenEnabled')) {
+          patch.zenEnabled = Boolean(body.zenEnabled);
+        }
+        if (body.llmFeatures && typeof body.llmFeatures === 'object' && !Array.isArray(body.llmFeatures)) {
+          patch.llmFeatures = body.llmFeatures;
+        }
+        if (body.llmModels && typeof body.llmModels === 'object' && !Array.isArray(body.llmModels)) {
+          patch.llmModels = body.llmModels;
+        }
         if (typeof body.zenModel === 'string' && body.zenModel.trim()) {
-          payload.zenModel = body.zenModel.trim().slice(0, 160);
+          patch.zenModel = body.zenModel.trim().slice(0, 160);
         }
 
         // Limpar o override do QMP também zera o legado `qmpZenModel`,
         // senão o valor antigo continuaria vencendo a herança do `zenModel`.
         if (Object.hasOwn(body.llmModels || {}, 'qmp') && !String(nextModels?.qmp || '').trim()) {
-          payload.qmpZenModel = '';
+          patch.qmpZenModel = '';
         }
 
-        const next = normalizeFunConfig(payload);
+        const payload = {
+          ...current,
+          ...(Object.hasOwn(patch, 'zenEnabled') ? { zenEnabled: patch.zenEnabled } : {}),
+          llmFeatures: nextFeatures,
+          llmModels: nextModels,
+          personaReasoningEffort: { ...current.personaReasoningEffort, ...patch.personaReasoningEffort },
+          ...(Object.hasOwn(patch, 'zenModel') ? { zenModel: patch.zenModel } : {}),
+          ...(Object.hasOwn(patch, 'qmpZenModel') ? { qmpZenModel: patch.qmpZenModel } : {}),
+        };
 
-        saveConfig(next);
-        if (typeof updateConfig === 'function') {
-          updateConfig(next);
+        let next;
+        let patchResult = null;
+        let restartRequiredFields = [];
+        if (hasCustomSaveConfig) {
+          next = normalizeFunConfig(payload);
+          try {
+            await saveConfig(next);
+          } catch (saveErr) {
+            if (saveErr?.code === 'CONFIG_LOCK_BUSY' || saveErr?.reason === 'CONFIG_LOCK_BUSY') {
+              sendConfigPatchError(res, { reason: 'CONFIG_LOCK_BUSY', code: 'CONFIG_LOCK_BUSY' });
+              return;
+            }
+            throw saveErr;
+          }
+          restartRequiredFields = Object.keys(patch).filter((field) => RESTART_REQUIRED_FIELDS.has(field));
+        } else {
+          patchResult = patchFunUserConfigAtomic({
+            patch,
+            expectedRevision,
+            allowAllKnown: true,
+          });
+          if (!patchResult.ok) {
+            sendConfigPatchError(res, patchResult);
+            return;
+          }
+          next = resolvePersistedEffectiveConfig(patchResult.persistedRaw, current, patch);
+          restartRequiredFields = patchResult.restartRequiredFields || [];
         }
+        if (typeof applyConfig === 'function') {
+          applyConfig(next);
+        }
+
+        const restartRequired = Boolean(restartRequiredFields.length);
+        const appliedImmediately = Boolean(applyConfig) && !restartRequired;
 
         getLogBuffer().add({
           level: 'info',
@@ -1615,7 +1813,10 @@ export function startFunDashboardServer(deps = {}) {
         sendJson(res, 200, {
           ...buildLlmConfigPayload(next),
           persisted: true,
-          appliedImmediately: true,
+          appliedImmediately,
+          restartRequired,
+          restartRequiredFields,
+          ...(patchResult ? { revision: patchResult.revision, savedFields: patchResult.savedFields } : {}),
         });
         return;
       }
@@ -1624,38 +1825,88 @@ export function startFunDashboardServer(deps = {}) {
         if (!requireAdmin(req, res)) return;
         const body = await readBody(req);
         const current = getConfig();
-        const payload = {
-          ...current,
-          ...body,
-          ...(body.llmFeatures && typeof body.llmFeatures === 'object'
-            ? { llmFeatures: { ...(current.llmFeatures || {}), ...body.llmFeatures } }
-            : {}),
-          ...(body.llmModels && typeof body.llmModels === 'object' && !Array.isArray(body.llmModels)
-            ? { llmModels: mergeLlmModels(normalizeLlmModels(current.llmModels), body.llmModels) }
-            : {}),
-        };
+        const { expectedRevision, confirmEmptyWhitelist } = extractRevisionAndFlags(req, body);
+
+        const rawPatch = body && typeof body === 'object' && !Array.isArray(body) ? { ...body } : {};
+        delete rawPatch.expectedRevision;
+        delete rawPatch.confirmEmptyWhitelist;
+
+        const mergedModels =
+          rawPatch.llmModels && typeof rawPatch.llmModels === 'object' && !Array.isArray(rawPatch.llmModels)
+            ? mergeLlmModels(normalizeLlmModels(current.llmModels), rawPatch.llmModels)
+            : null;
 
         // Mesma regra da rota /api/fun/llm/config: limpar o override do QMP
         // também zera o legado `qmpZenModel`, senão ele continuaria vencendo
         // a herança do `zenModel` global.
         if (
-          Object.hasOwn(body.llmModels || {}, 'qmp') &&
-          !String(payload.llmModels?.qmp || '').trim()
+          Object.hasOwn(rawPatch.llmModels || {}, 'qmp') &&
+          !String(mergedModels?.qmp || '').trim()
         ) {
-          payload.qmpZenModel = '';
+          rawPatch.qmpZenModel = '';
         }
 
-        const next = normalizeFunConfig(payload);
-        saveConfig(next);
-        if (typeof updateConfig === 'function') {
-          updateConfig(next);
+        const payload = {
+          ...current,
+          ...rawPatch,
+          ...(rawPatch.llmFeatures && typeof rawPatch.llmFeatures === 'object'
+            ? { llmFeatures: { ...(current.llmFeatures || {}), ...rawPatch.llmFeatures } }
+            : {}),
+          ...(mergedModels ? { llmModels: mergedModels } : {}),
+        };
+
+        let next;
+        let patchResult = null;
+        let restartRequiredFields = [];
+        if (hasCustomSaveConfig) {
+          next = normalizeFunConfig(payload);
+          try {
+            await saveConfig(next);
+          } catch (saveErr) {
+            if (saveErr?.code === 'CONFIG_LOCK_BUSY' || saveErr?.reason === 'CONFIG_LOCK_BUSY') {
+              sendConfigPatchError(res, { reason: 'CONFIG_LOCK_BUSY', code: 'CONFIG_LOCK_BUSY' });
+              return;
+            }
+            throw saveErr;
+          }
+          restartRequiredFields = Object.keys(rawPatch).filter((field) => RESTART_REQUIRED_FIELDS.has(field));
+        } else {
+          patchResult = patchFunUserConfigAtomic({
+            patch: rawPatch,
+            expectedRevision,
+            allowAllKnown: true,
+            confirmEmptyWhitelist,
+          });
+          if (!patchResult.ok) {
+            sendConfigPatchError(res, patchResult);
+            return;
+          }
+          next = resolvePersistedEffectiveConfig(patchResult.persistedRaw, current, rawPatch);
+          restartRequiredFields = patchResult.restartRequiredFields || [];
         }
+        if (typeof applyConfig === 'function') {
+          applyConfig(next);
+        }
+        const restartRequired = Boolean(restartRequiredFields.length);
+        const appliedImmediately = Boolean(applyConfig) && !restartRequired;
+
         getLogBuffer().add({
           level: 'info',
           domain: 'system',
           message: 'Configuração geral do bot atualizada via dashboard',
         });
-        sendJson(res, 200, { ok: true, config: next, persisted: true, appliedImmediately: true });
+        sendJson(res, 200, {
+          ok: true,
+          config: sanitizeConfigForHttp(next),
+          persisted: true,
+          appliedImmediately,
+          restartRequired,
+          restartRequiredFields,
+          ...(patchResult ? {
+            revision: patchResult.revision,
+            savedFields: patchResult.savedFields,
+          } : {}),
+        });
         return;
       }
 
@@ -3048,20 +3299,64 @@ export function startFunDashboardServer(deps = {}) {
         sendJson(res, 200, selfHealConfig());
         return;
       }
-      if (req.method === 'POST' && path === '/api/fun/selfheal/config') {
+      if ((req.method === 'POST' || req.method === 'PUT') && path === '/api/fun/selfheal/config') {
         const body = await readBody(req);
         const current = getConfig();
-        const next = normalizeFunConfig({
-          ...current,
+        const { expectedRevision } = extractRevisionAndFlags(req, body);
+        const patch = {
           ...(Object.hasOwn(body, 'enabled') ? { selfHealEnabled: body.enabled } : {}),
           ...(Object.hasOwn(body, 'dryRun') ? { selfHealDryRun: body.dryRun } : {}),
           ...(Object.hasOwn(body, 'intervalMs') ? { selfHealIntervalMs: body.intervalMs } : {}),
           ...(Object.hasOwn(body, 'evidenceRetentionDays') ? { selfHealEvidenceRetentionDays: body.evidenceRetentionDays } : {}),
           ...(Object.hasOwn(body, 'maxItemsPerRun') ? { selfHealMaxItemsPerRun: body.maxItemsPerRun } : {}),
           ...(Object.hasOwn(body, 'maxCallsPerRun') ? { selfHealMaxCallsPerRun: body.maxCallsPerRun } : {}),
+        };
+        let next;
+        let patchResult = null;
+        let restartRequiredFields = [];
+        if (hasCustomSaveConfig) {
+          next = normalizeFunConfig({
+            ...current,
+            ...patch,
+          });
+          try {
+            await saveConfig(next);
+          } catch (saveErr) {
+            if (saveErr?.code === 'CONFIG_LOCK_BUSY' || saveErr?.reason === 'CONFIG_LOCK_BUSY') {
+              sendConfigPatchError(res, { reason: 'CONFIG_LOCK_BUSY', code: 'CONFIG_LOCK_BUSY' });
+              return;
+            }
+            throw saveErr;
+          }
+          restartRequiredFields = Object.keys(patch).filter((field) => RESTART_REQUIRED_FIELDS.has(field));
+        } else {
+          patchResult = patchFunUserConfigAtomic({
+            patch,
+            expectedRevision,
+            allowAllKnown: true,
+          });
+          if (!patchResult.ok) {
+            sendConfigPatchError(res, patchResult);
+            return;
+          }
+          next = resolvePersistedEffectiveConfig(patchResult.persistedRaw, current, patch);
+          restartRequiredFields = patchResult.restartRequiredFields || [];
+        }
+        if (typeof applyConfig === 'function') {
+          applyConfig(next);
+        }
+        const restartRequired = Boolean(restartRequiredFields.length);
+        const appliedImmediately = Boolean(applyConfig) && !restartRequired;
+        sendJson(res, 200, {
+          ok: true,
+          config: selfHealConfig(next),
+          persisted: true,
+          appliedImmediately,
+          restartRequired,
+          restartRequiredFields,
+          appliesAfterConfigReload: !appliedImmediately,
+          ...(patchResult ? { revision: patchResult.revision, savedFields: patchResult.savedFields } : {}),
         });
-        saveConfig(next);
-        sendJson(res, 200, { ok: true, config: selfHealConfig(next), persisted: true, appliesAfterConfigReload: true });
         return;
       }
       if (req.method === 'POST' && path === '/api/fun/selfheal/run') {

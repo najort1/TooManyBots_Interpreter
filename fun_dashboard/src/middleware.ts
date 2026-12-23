@@ -233,6 +233,8 @@ export const config = {
     "/selfheal/:path*",
     "/llm",
     "/llm/:path*",
+    "/persona",
+    "/persona/:path*",
     "/modelos",
     "/modelos/:path*",
     "/api/fun/:path*",

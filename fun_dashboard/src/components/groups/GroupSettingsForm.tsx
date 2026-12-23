@@ -36,6 +36,7 @@ export function GroupSettingsForm({ groupJid }: Props) {
     rankLimit: 10,
     dailyXp: 150,
     dailyCoins: 50,
+    xpEnabled: true,
     levelUpAnnounce: true,
     personaEnabled: true,
     worldEventsEnabled: true,
@@ -106,6 +107,7 @@ export function GroupSettingsForm({ groupJid }: Props) {
       rankLimit: Number(base.rankLimit ?? 10),
       dailyXp: Number(base.dailyXp ?? 150),
       dailyCoins: Number(base.dailyCoins ?? 50),
+      xpEnabled: base.xpEnabled !== false,
       levelUpAnnounce: base.levelUpAnnounce !== false,
       personaEnabled: base.personaEnabled !== false,
       worldEventsEnabled: base.worldEventsEnabled !== false,
@@ -138,6 +140,7 @@ export function GroupSettingsForm({ groupJid }: Props) {
     try {
       await funApi.saveGroupSettings(groupJid, {
         ...form,
+        xpEnabled: form.xpEnabled !== false,
         levelUpAnnounce: form.levelUpAnnounce !== false,
         personaEnabled: form.personaEnabled !== false,
         worldEventsEnabled: form.worldEventsEnabled !== false,
@@ -316,6 +319,23 @@ export function GroupSettingsForm({ groupJid }: Props) {
         </Badge>
       </div>
 
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <label htmlFor="group-xp" className="text-sm font-medium">XP e níveis</label>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            Desligar pausa ganhos, avisos de nível, /xp, /perfil e /rank neste grupo.
+            O progresso fica salvo e o /daily continua pagando moedas.
+          </p>
+        </div>
+        <Switch
+          id="group-xp"
+          aria-label="XP e níveis"
+          checked={form.xpEnabled !== false}
+          onCheckedChange={(value) => field("xpEnabled", value)}
+          disabled={loading}
+        />
+      </div>
+
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="block text-xs text-zinc-500 dark:text-zinc-400">
           Ativo
@@ -376,7 +396,7 @@ export function GroupSettingsForm({ groupJid }: Props) {
             type="number"
             value={form.xpMin ?? 15}
             onChange={(e) => field("xpMin", Number(e.target.value))}
-            disabled={loading}
+            disabled={loading || form.xpEnabled === false}
           />
         </label>
         <label className="block text-xs text-zinc-500 dark:text-zinc-400">
@@ -386,7 +406,7 @@ export function GroupSettingsForm({ groupJid }: Props) {
             type="number"
             value={form.xpMax ?? 25}
             onChange={(e) => field("xpMax", Number(e.target.value))}
-            disabled={loading}
+            disabled={loading || form.xpEnabled === false}
           />
         </label>
         <label className="block text-xs text-zinc-500 dark:text-zinc-400">
@@ -396,7 +416,7 @@ export function GroupSettingsForm({ groupJid }: Props) {
             type="number"
             value={form.cooldownMs ?? 60000}
             onChange={(e) => field("cooldownMs", Number(e.target.value))}
-            disabled={loading}
+            disabled={loading || form.xpEnabled === false}
           />
         </label>
         <label className="block text-xs text-zinc-500 dark:text-zinc-400">
@@ -406,7 +426,7 @@ export function GroupSettingsForm({ groupJid }: Props) {
             type="number"
             value={form.dailyXp ?? 150}
             onChange={(e) => field("dailyXp", Number(e.target.value))}
-            disabled={loading}
+            disabled={loading || form.xpEnabled === false}
           />
         </label>
         <label className="block text-xs text-zinc-500 dark:text-zinc-400">

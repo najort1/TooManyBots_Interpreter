@@ -229,7 +229,10 @@ export type LlmSuggestedModel = {
   source?: string;
 };
 
+export type PersonaEffort = Record<"direct" | "opportunity" | "followup" | "reflection", string>;
+
 export type LlmConfigResponse = {
+  personaReasoningEffort?: PersonaEffort;
   ok: boolean;
   zenEnabled: boolean;
   zenBaseUrl: string;
@@ -245,6 +248,7 @@ export type LlmConfigResponse = {
 };
 
 export type LlmConfigUpdatePayload = {
+  personaReasoningEffort?: Partial<PersonaEffort>;
   zenEnabled?: boolean;
   zenModel?: string;
   llmFeatures?: Record<string, boolean>;
@@ -381,6 +385,7 @@ export type GroupSettings = {
   rankLimit?: number;
   dailyXp?: number;
   dailyCoins?: number;
+  xpEnabled?: boolean;
   levelUpAnnounce?: boolean;
   /** Persona (membro vivo) por grupo. Default true. */
   personaEnabled?: boolean;
@@ -963,7 +968,7 @@ export type EconomyInterventionResult = {
 // ==========================================
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
-export type LogDomain = "economy" | "casino" | "games" | "whatsapp" | "system" | "llm" | "social";
+export type LogDomain = "economy" | "casino" | "games" | "whatsapp" | "system" | "llm" | "social" | "adaptive-cbr";
 
 export type SystemLogEntry = {
   id: string;

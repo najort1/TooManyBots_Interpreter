@@ -26,6 +26,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { funApi } from "@/lib/api";
 import type {
   LlmConfigResponse,
+  LlmConfigUpdatePayload,
   LlmFeatureItem,
   LlmSuggestedModel,
 } from "@/lib/types";
@@ -46,6 +47,23 @@ const CATEGORY_ORDER = [
 ];
 
 type ModeFilter = "all" | "specific" | "inherited";
+
+const effortFields = [
+  ["direct", "Respostas diretas"],
+  ["opportunity", "Oportunidades autônomas"],
+  ["followup", "Follow-ups"],
+  ["reflection", "Reflexão e personalidade"],
+] as const;
+
+const effortOptions = [
+  ["default", "Padrão do provedor"],
+  ["none", "Desligado (none)"],
+  ["minimal", "Mínimo (minimal)"],
+  ["low", "Baixo (low)"],
+  ["medium", "Médio (medium)"],
+  ["high", "Alto (high)"],
+  ["xhigh", "Muito alto (xhigh)"],
+] as const;
 
 export default function ModelosPage() {
   const [config, setConfig] = useState<LlmConfigResponse | null>(null);
@@ -106,17 +124,14 @@ export default function ModelosPage() {
    * ou rejeitar um modelo inexistente).
    */
   const persist = useCallback(
-    async (payload: {
-      zenModel?: string;
-      llmModels?: Record<string, string>;
-    }) => {
+    async (payload: LlmConfigUpdatePayload) => {
       setSaving(true);
       setError(null);
       setSuccess(false);
       try {
         const res = await funApi.updateLlmConfig(payload);
         setConfig(res);
-        setGlobalDraft(res.zenModel || "");
+        if (payload.zenModel !== undefined) setGlobalDraft(res.zenModel || "");
         // Chaves enviadas no payload pegam o valor canônico do servidor (já com
         // trim); as demais preservam o rascunho local ainda não enviado.
         const sentKeys = new Set(Object.keys(payload.llmModels ?? {}));
@@ -427,6 +442,37 @@ export default function ModelosPage() {
                 </p>
               </form>
             </Card>
+
+            {config.personaReasoningEffort && (
+              <Card className="space-y-4 p-6 shadow-sm">
+                <div>
+                  <h2 className="flex items-center gap-2 text-lg font-semibold">
+                    <Brain className="h-5 w-5" /> Esforço de raciocínio da persona
+                  </h2>
+                  <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
+                    Cada alteração é salva automaticamente para todos os grupos. A reflexão também atualiza a autobiografia.
+                  </p>
+                </div>
+                <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  {effortFields.map(([key, label]) => (
+                    <label key={key} className="grid gap-1.5 text-sm font-medium">
+                      {label}
+                      <Select
+                        value={config.personaReasoningEffort?.[key]}
+                        disabled={saving || loading}
+                        onChange={e => void persist({ personaReasoningEffort: { [key]: e.target.value } })}
+                      >
+                        {effortOptions.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+                      </Select>
+                    </label>
+                  ))}
+                </div>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Os níveis disponíveis dependem do modelo. “Padrão do provedor” omite o parâmetro reasoning_effort.
+                  Se o provedor rejeitar explicitamente esse parâmetro, o bot tenta novamente sem ele.
+                </p>
+              </Card>
+            )}
 
             {/* Bloco 2 — Ação Rápida em Lote */}
             <Card className="p-5">
