@@ -5,6 +5,8 @@
  * Manipula text, listResponseMessage, buttonsResponseMessage, extendedTextMessage, etc.
  */
 
+import { getInteractiveResponse, isGroupStatusMessage } from 'baileys';
+
 function unwrapMessageContent(msgContent) {
   let content = msgContent;
   let depth = 0;
@@ -68,7 +70,7 @@ export function parseMessage(msg) {
   // Ignorar transmissões de status
   const messageKey = msg.key ?? {};
   const remoteJid = messageKey.remoteJid ?? messageKey.remote_jid ?? '';
-  if (remoteJid === 'status@broadcast') return null;
+  if (remoteJid === 'status@broadcast' || msg.statusKind || isGroupStatusMessage(msg)) return null;
   if (!remoteJid) return null;
   // Baileys v7 usa o JID primário (LID) em remoteJid. remoteJidAlt é PN
   // legado e só deve servir à migração de dados, nunca substituir a identidade.
@@ -79,8 +81,13 @@ export function parseMessage(msg) {
   if (!content) return null;
 
   // ── Resposta de botões ─────────────────────────────────────────────────────
-  if (content.buttonsResponseMessage) {
-    const br = content.buttonsResponseMessage;
+  const reply = content.interactiveResponseMessage ? getInteractiveResponse(content) : null;
+  const br = content.buttonsResponseMessage ?? (
+    reply?.name === 'quick_reply' && reply.id
+      ? { selectedButtonId: reply.id, selectedDisplayText: reply.text || reply.id }
+      : null
+  );
+  if (br) {
     return {
       id: msg.key.id,
       jid,

@@ -159,6 +159,7 @@ export function getAuthStateStorageStats() {
 export function useSqliteAuthState() {
   const db = getDb();
   const { getAuthState, setAuthState, deleteAuthState } = getStmts();
+  const listAuthKeys = db.prepare('SELECT key FROM auth_state WHERE key GLOB ?').pluck();
 
   const readData = (key) => {
     const row = getAuthState.get(key);
@@ -173,7 +174,8 @@ export function useSqliteAuthState() {
   const writeData = (key, value) => {
     let normalizedValue = value;
 
-    if (String(key).startsWith(SESSION_KEY_PREFIX)) {
+    // O libsignal atual grava sessões binárias. A poda vale para o formato legado.
+    if (key.startsWith(SESSION_KEY_PREFIX) && !(value instanceof Uint8Array)) {
       const pruned = pruneSignalSessionRecord(value);
       normalizedValue = pruned.record;
 
@@ -229,6 +231,14 @@ export function useSqliteAuthState() {
         }
         if (entries.length > 0) {
           batchWrite(entries);
+        }
+      },
+      async *listIds(type) {
+        const prefix = `${type}-`;
+        // Carrega só as chaves para liberar o cursor SQLite antes de cada yield.
+        for (const key of listAuthKeys.all(`${prefix}*`)) {
+          if (type === 'sender-key' && key.startsWith('sender-key-memory-')) continue;
+          yield key.slice(prefix.length);
         }
       },
     },
