@@ -25,6 +25,7 @@ import { formatDatedFact } from '../../utils/factTemporalContext.js';
  * @param {string} [params.activePersonaSummary] Clima ativo derivado pelo refreshPersona
  * @param {Array<string>} [params.recentTopics=[]] Tópicos ou palavras-chave frequentes recentes
  * @param {Array<string>} [params.confirmedFacts=[]] Fatos confirmados recentes
+ * @param {boolean} [params.includeSharedContext=true] Inclui lore e fatos globais quando o chamador ainda não os incluiu
  * @returns {string} Bloco textual formatado para injeção no styleBlock/system prompt
  */
 export function buildExpandedPromptContext({
@@ -41,6 +42,7 @@ export function buildExpandedPromptContext({
   loreFacts = [],
   timeZone = 'America/Sao_Paulo',
   excludeJids = [],
+  includeSharedContext = true,
 } = {}) {
   const sections = [];
 
@@ -76,7 +78,7 @@ export function buildExpandedPromptContext({
 
   // 2. Clima ativo e lore consolidada
   const activeClima = String(activePersonaSummary || groupIdentity?.groupLoreSummary || '').trim();
-  if (activeClima) {
+  if (includeSharedContext && activeClima) {
     sections.push(`Clima e Lore ativa do grupo:\n${activeClima}`);
   }
 
@@ -89,7 +91,7 @@ export function buildExpandedPromptContext({
   }
 
   // 4. Fatos confirmados adicionais de lore recente
-  if (Array.isArray(confirmedFacts) && confirmedFacts.length) {
+  if (includeSharedContext && Array.isArray(confirmedFacts) && confirmedFacts.length) {
     const usable = confirmedFacts
       .map((fact) => {
         const text = typeof fact === 'string' ? fact : fact?.summary || fact?.factText;

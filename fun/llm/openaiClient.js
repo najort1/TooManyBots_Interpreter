@@ -4,6 +4,7 @@
  */
 
 import { DEFAULT_FUN_CONFIG } from '../constants.js';
+import { sendsEffort } from './personaEffort.js';
 import {
   isLlmDebugActive,
   logLlmCallStart,
@@ -356,7 +357,7 @@ export function extractChatText(data, options = {}) {
  */
 /**
  * Proxies com modelo pré-configurado podem ignorar sampling.
- * sendSamplingParams=false → body só model+messages (+ response_format se jsonMode).
+ * O esforço de raciocínio é independente dos parâmetros de amostragem.
  */
 export async function openaiChatComplete({
   baseUrl = DEFAULT_FUN_CONFIG.zenBaseUrl,
@@ -384,10 +385,11 @@ export async function openaiChatComplete({
   allowShortText = false,
   /**
    * false = não envia temperature/top_p (proxy com knobs fixos).
-   * max_tokens ainda é enviado (orçamento de saída da completion, não “criatividade”).
+   * Também omite max_tokens para proxies que gerenciam o orçamento.
    * default true; Fun passa false via config.zenSendSamplingParams.
    */
   sendSamplingParams = true,
+  reasoningEffort = 'default',
   fetchImpl,
   signal = null,
   task = '',
@@ -520,7 +522,8 @@ export async function openaiChatComplete({
       body.response_format = { type: 'json_object' };
     }
 
-    const res = await fetchFn(requestUrl, {
+    if (sendsEffort(reasoningEffort)) body.reasoning_effort = reasoningEffort;
+    const send = () => fetchFn(requestUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -532,8 +535,18 @@ export async function openaiChatComplete({
         : {}),
     });
 
+    let res = await send();
+    let errBody = res.ok ? '' : await res.text().catch(() => '');
+    // Uma única repetição no mesmo prazo quando o proxy recusa explicitamente o parâmetro.
+    if (body.reasoning_effort && [400, 422].includes(res.status) &&
+        /\breasoning_effort\b/i.test(errBody) &&
+        /unsupported|not supported|does not support|unknown|unrecognized|not permitted|extra_forbidden|invalid[_ ](?:value|parameter)|not allowed|unexpected keyword|not a valid/i.test(errBody) &&
+        !controller.signal.aborted) {
+      delete body.reasoning_effort;
+      res = await send();
+      errBody = res.ok ? '' : await res.text().catch(() => '');
+    }
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
       throw new Error(`openai-http-${res.status}${errBody ? `: ${errBody.slice(0, 160)}` : ''}`);
     }
 

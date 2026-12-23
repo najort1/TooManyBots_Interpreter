@@ -1,4 +1,6 @@
+import { DEFAULT_FUN_CONFIG } from '../constants.js';
 import { cleanPromptText } from './personaPromptBuilder.js';
+import { extractTokens } from './personaStyleDeriver.js';
 
 function selectImmediateContext({ repository, event, funConfig }) {
   if (!repository?.listRecentBefore || funConfig?.personaImmediateContextEnabled === false) return [];
@@ -9,21 +11,35 @@ function selectImmediateContext({ repository, event, funConfig }) {
     windowMs: funConfig?.personaImmediateContextWindowMs,
     limit: funConfig?.personaImmediateContextMessages,
   });
-  const maxChars = Math.max(1_000, Number(funConfig?.personaImmediateContextMaxChars) || 16_000);
-  const selected = [];
-  let chars = 0;
-
-  for (const message of [...messages].reverse()) {
+  const maxChars = Math.max(1_000, Number(funConfig?.personaImmediateContextMaxChars) || DEFAULT_FUN_CONFIG.personaImmediateContextMaxChars);
+  const terms = new Set(extractTokens([event.text, event.quotedText].filter(Boolean).join(' ')));
+  const candidates = messages.flatMap((message, index) => {
     const text = cleanPromptText(message.text, 4_000);
-    if (!text) continue;
+    if (!text) return [];
     const quotedText = cleanPromptText(message.quotedText, 800);
-    const itemChars = text.length + quotedText.length;
-    if (selected.length && chars + itemChars > maxChars) break;
-    selected.push({ ...message, text, quotedText });
-    chars += itemChars;
+    const words = new Set(extractTokens(`${text} ${quotedText}`));
+    const relevance = [...terms].filter((term) => words.has(term)).length;
+    return [{ message, text, quotedText, relevance, index }];
+  });
+  // As últimas falas mantêm replies curtos inteligíveis. O resto do orçamento
+  // favorece o assunto do pedido e da citação, com recência como desempate.
+  const latest = candidates.slice(-3).reverse();
+  const older = candidates.slice(0, -3);
+  const relevant = older.filter((item) => item.relevance > 0)
+    .sort((a, b) => b.relevance - a.relevance || b.index - a.index);
+  const nearby = older.slice(-3).filter((item) => item.relevance === 0).reverse();
+  const selected = [];
+  let remaining = maxChars;
+  for (const item of [...latest, ...relevant, ...nearby]) {
+    if (remaining <= 0) break;
+    if (selected.length && item.text.length + item.quotedText.length > remaining) continue;
+    const text = item.text.slice(0, remaining);
+    const quotedText = item.quotedText.slice(0, remaining - text.length);
+    selected.push({ index: item.index, message: { ...item.message, text, quotedText } });
+    remaining -= text.length + quotedText.length;
   }
 
-  return selected.reverse();
+  return selected.sort((a, b) => a.index - b.index).map(({ message }) => message);
 }
 
 export function createPersonaContextService({
@@ -44,9 +60,9 @@ export function createPersonaContextService({
       const resolved = threadContextService.resolve(event);
       const result = memoryRetrievalService.retrieve({
         scopeKey: event.scopeKey,
-        text: event.text,
+        text: [event.text, event.quotedText].filter(Boolean).join(' '),
         threadContext: resolved.thread,
-        participants: [event.authorJid, ...(event.mentionedJids || [])].filter(Boolean),
+        participants: [event.authorJid, event.quotedParticipantIsBot ? '' : event.quotedParticipant, ...(event.mentionedJids || [])].filter(Boolean),
         now: event.occurredAt,
         limit: event.maxContextItems,
       });

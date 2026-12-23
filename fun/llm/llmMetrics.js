@@ -8,6 +8,7 @@ const lastByTask = new Map(); // task → { provider, at, detail }
 const lastHttpErrorByTask = new Map(); // task → timestamp ms do último erro HTTP
 const MAX_RECENT = 40;
 const recentEvents = [];
+const callListeners = new Set();
 
 let _llmRepository = null;
 
@@ -17,6 +18,11 @@ export function setLlmMetricsRepository(repo) {
 
 export function getLlmMetricsRepository() {
   return _llmRepository;
+}
+
+export function subscribeLlmCalls(listener) {
+  callListeners.add(listener);
+  return () => callListeners.delete(listener);
 }
 
 function key(task, provider) {
@@ -91,6 +97,14 @@ export function recordLlmCall({
       });
     } catch {
       // Falha de telemetria não pode derrubar o fluxo principal
+    }
+  }
+
+  for (const listener of callListeners) {
+    try {
+      listener(row);
+    } catch {
+      // Um consumidor de telemetria não deve afetar a chamada ao modelo.
     }
   }
 

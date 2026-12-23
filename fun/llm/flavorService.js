@@ -666,8 +666,6 @@ function looksLikeMetaReasoning(s) {
   if (/^(contexto|regras?|passo|thinking|racioc|a frase|vou |algo que|preciso |- |mas |assim|então|entao)/i.test(t) && t.length < 60) {
     return true;
   }
-  // fragmento incompleto (DeepSeek)
-  if (t.length < 18) return true;
   if (/\b(pode ser|seria|talvez)\s*$/i.test(t)) return true;
   const quotes = (t.match(/["“”']/g) || []).length;
   if (quotes % 2 === 1) return true;
@@ -705,10 +703,10 @@ export function sanitizeFlavor(raw, maxLen = 160, { maxLines = 3 } = {}) {
       .replace(/^(narrador|bot|assistente|resposta|final)\s*:\s*/i, '')
       .trim();
     // meta/preâmbulo no original → descarta (não “salva” só tirando "aqui vai")
-    if (cand.length < 12 || looksLikeMetaReasoning(cand)) continue;
+    if (!cand || looksLikeMetaReasoning(cand)) continue;
     if (looksLikeScoreboardEcho(cand)) continue;
     cand = cand.replace(/^(aqui vai[:\s]*|segue[:\s]*|claro[!.,]?\s*)/i, '').trim();
-    if (cand.length < 12 || looksLikeMetaReasoning(cand)) continue;
+    if (!cand || looksLikeMetaReasoning(cand)) continue;
     good.push(cand);
     if (good.length >= maxLines) break;
   }

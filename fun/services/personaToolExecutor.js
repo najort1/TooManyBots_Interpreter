@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { DECISION_TOOLS, executeDecisionTool } from './personaDecisionMemory.js';
 import { formatHelp, resolveHelpTarget } from '../formatters/helpGuide.js';
 import { getReactionKind, normalizeReactionAction } from './reactionMediaService.js';
 import { resolveStickerPath, STICKER_SLUGS } from './personaStickerCatalog.js';
@@ -93,6 +94,7 @@ export function createPersonaToolExecutor({
   dailyChallengeService = null,
   reactionMediaService = null,
   personaRecentMessageRepository = null,
+  decisionRepository,
   personaIdentityService = null,
   journalMessageRepository = null,
   getContactDisplayName = null,
@@ -118,6 +120,9 @@ export function createPersonaToolExecutor({
     const cooldownScopeKey = `${scopeKey}:${name}`;
     if (!scopeKey.endsWith('@g.us')) return { ...base, reason: 'group-only', text: 'Isso só rola no grupo.' };
 
+    if (Object.hasOwn(DECISION_TOOLS, name)) {
+      return { ...base, ...executeDecisionTool(name, args, ctx, decisionRepository) };
+    }
     if (name === 'help') {
       const topic = clean(args.topic, 60);
       const resolved = resolveHelpTarget(topic);

@@ -17,6 +17,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { personaEffort } from '../llm/personaEffort.js';
 import { sanitizeFlavor, looksLikeScoreboardEcho } from '../llm/flavorService.js';
 import { openaiChatComplete } from '../llm/openaiClient.js';
 import { resolveZenEndpoint } from '../llm/zenEndpoint.js';
@@ -41,6 +42,7 @@ import { createGeminiTtsService, synthesizeWithTtsFallback } from './geminiTtsSe
 import { createAudioTranscoder } from '../utils/audioTranscode.js';
 import { createLocalTranscriber, describeLocalTranscriber } from '../utils/localTranscribe.js';
 import {
+  appendCustomPersonaPrompt,
   cleanPromptText,
   buildPersonaIdentityBlock,
   buildTemporalBlock,
@@ -52,6 +54,8 @@ import {
   memorySignalText,
 } from './personaPromptBuilder.js';
 import { buildMentionedUsersContextBlock, resolveMentionsInText } from '../utils/mentionResolver.js';
+import { getGroupUsernames, resolvePersonaMentions } from '../utils/personaMentions.js';
+import { personaButtons } from './personaInteractions.js';
 import { isCanonicalUserJid } from '../utils/identity.js';
 import {
   normalizeJid,
@@ -66,23 +70,24 @@ import {
   deriveGroupStyle,
 } from './personaStyleDeriver.js';
 import { hasStopRequest } from './personaAutonomyPolicy.js';
+import { decisionRepo } from '../db/funPersonaDecisionRepository.js';
+import { DECISION_TOOLS, containsPrivateDecision, generatePrivateDecision, prepareDecisionContext } from './personaDecisionMemory.js';
 
-const FALLBACK_LINES = [
-  'kkkkk relaxa',
-  'oi',
-  'não errei não, foi mal',
-  'achei engrç',
-  'sei lá mano',
-  'eh',
-  'demorou',
-  'tá ligado',
-  'saudades de quando o zap era bom',
-  'mds',
+const RESPONSE_UNAVAILABLE = 'Não consegui responder agora. Tenta de novo daqui a pouco.';
+const GENERIC_PROVIDER_ERRORS = [
+  /^(?:(?:sorry|oops)[,!.]\s*)?something went wrong[.!]\s*please try (?:your request )?again[.!]?$/i,
+  /^(?:(?:desculpe|ops)[,!.]\s*)?algo deu errado[.!]\s*(?:por favor,?\s*)?tente (?:novamente|de novo)[.!]?$/i,
 ];
 
-function pickRotation(i, arr) {
-  if (!arr.length) return '';
-  return arr[i % arr.length];
+function isGenericProviderError(raw) {
+  const matches = (value) => GENERIC_PROVIDER_ERRORS.some((pattern) => pattern.test(
+    cleanPromptText(value).replace(/\s+/g, ' ')
+  ));
+  if (matches(raw)) return true;
+  if (!/something went wrong|algo deu errado/i.test(String(raw || ''))) return false;
+  const { envelope } = parsePersonaEnvelope(raw);
+  if (envelope?.type === 'reply') return matches(envelope.text);
+  return envelope?.type === 'actions' && envelope.actions.every((action) => matches(action.text));
 }
 
 /**
@@ -91,6 +96,12 @@ function pickRotation(i, arr) {
 function memberTurn(authorLabel, text) {
   const name = String(authorLabel || '').replace(/[\r\n]+/g, ' ').trim();
   return { role: 'membro', ...(name ? { name } : {}), text: String(text || '') };
+}
+
+// A partir daqui, só os recibos de entrega alimentam a memória de decisões.
+// A thread pode incluir fallbacks e tentativas sem recibo e não é fonte legada.
+function botTurn(text, maxChars) {
+  return { role: 'bot', text: text.slice(0, Math.max(400, maxChars)), decisionEra: true };
 }
 
 function sleep(ms) {
@@ -118,9 +129,21 @@ function stripToolEcho(text, toolText) {
 }
 
 function sanitizePersonaResponse(text, maxChars) {
+  if (containsPrivateDecision(text)) return '';
   return sanitizeFlavor(text, maxChars, {
     maxLines: Number.isFinite(maxChars) ? 3 : Infinity,
   });
+}
+
+// Nunca tratar um envelope truncado ou uma cerca JSON como fala legada.
+function isUnsafeLegacyReply(raw) {
+  return containsPrivateDecision(raw) || looksLikeRawJson(raw) || /^\s*(?:```(?:json)?\s*)?\[?\s*\{\s*["']/iu.test(String(raw || ''));
+}
+
+function stripAudioCues(text) {
+  return String(text || '')
+    .replace(/[ \t]*(?:<(?:chuckle|laugh|cackle|short pause|whispers|gasp|cheer|sigh)>[ \t]*)+/gi, ' ')
+    .trim();
 }
 
 function actionTranscript(actions, maxChars) {
@@ -131,7 +154,7 @@ function actionTranscript(actions, maxChars) {
       if (!text) return '';
       return action.type === 'text'
         ? sanitizePersonaResponse(text, maxChars)
-        : cleanPromptText(text, maxChars);
+        : cleanPromptText(stripAudioCues(text), maxChars);
     })
     .filter(Boolean)
     .join('\n\n');
@@ -141,6 +164,12 @@ export const AUDIO_INTENT_RE = /(?:^|[^\w])(?:(?:manda|mande|envia|envie|grava|g
 
 const AUDIO_FAILURE_NOTICE = 'Tentou usar (audio) mas falhou';
 
+function formatAudioSendFallback(text) {
+  const transcript = stripAudioCues(text);
+  if (transcript.startsWith(AUDIO_FAILURE_NOTICE)) return transcript;
+  return [AUDIO_FAILURE_NOTICE, transcript].filter(Boolean).join('\n\n');
+}
+
 function formatToolExecutionNotice(toolCounts) {
   if (!toolCounts.size) return '';
   const counts = [...toolCounts].map(([name, count]) => `${name} ×${count}`);
@@ -148,7 +177,7 @@ function formatToolExecutionNotice(toolCounts) {
 }
 
 function isSuccessfulDispatch(sent) {
-  return sent?.skipped !== true;
+  return sent?.skipped !== true && sent?.ok !== false;
 }
 
 function hasConfirmedToolDispatch(sent) {
@@ -167,7 +196,7 @@ const AUDIO_INPUT_PROMPT = 'Recebi uma mensagem de áudio. Escute e responda ao 
 /**
  * Mensagens determinísticas da contingência de voz. São respostas explícitas de
  * reenvio/indisponibilidade — nunca uma resposta inventada e nunca uma
- * `FALLBACK_LINES` aleatória. Nenhuma carrega transcrição, bytes ou motivo
+ * resposta geral de indisponibilidade. Nenhuma carrega transcrição, bytes ou motivo
  * interno: `audio-too-long` é o único motivo que o usuário percebe.
  */
 export const AUDIO_FALLBACK_MESSAGES = Object.freeze({
@@ -273,6 +302,7 @@ export function createPersonaService({
   personaRecentMessageRepository = null,
   personaAutonomyPolicy = null,
   personaOpportunityDetector = null,
+  personaDecisionRepository = decisionRepo,
   clock = () => Date.now(),
   personaTtsService = null,
   audioTranscoder = createAudioTranscoder(),
@@ -286,6 +316,19 @@ export function createPersonaService({
   const effectivePromptContextBuilder = promptContextBuilder || adapters.promptContextBuilder || null;
 
   const logger = getLogger();
+  // A decisão fica fora do resultado público, das ações e do histórico compartilhado.
+  function persistDecision({ scopeKey, memberJid, decision, deliveries, kind, now }) {
+    if (!decision || !deliveries.size) return;
+    try {
+      personaDecisionRepository.saveDecision({
+        scopeKey, memberJid, decision, kind, now,
+        messageIds: [...deliveries.keys()],
+        text: [...deliveries.values()].join('\n\n'),
+      });
+    } catch {
+      logger?.warn?.('[personaService] memória da decisão indisponível após envio');
+    }
+  }
   const effectivePersonaTts = personaTtsService || createGeminiTtsService({ logger });
 
   /** @type {Map<string, number>} */
@@ -294,6 +337,15 @@ export function createPersonaService({
   const inFlightScopes = new Set();
   /** @type {Map<string, { msgs: Array<{ userJid: string, text: string, at: number }>, updatedAt: number, lastDeriveAt?: number, accTokenCounts?: Map<string, number>, accAvgLen?: number }>} */
   const windows = new Map();
+
+  async function textPayload(ctx, groupJid, text, mentionedUsersMap) {
+    if (ctx.funConfig?.mentionUsers === false || !text?.includes('@')) return { text };
+    const resolved = await resolvePersonaMentions({
+      sock: ctx.sock, identityMap: ctx.identityMap, groupJid, text, mentionedUsersMap,
+      getContactDisplayName: jid => profileService?.displayName?.(jid, groupJid),
+    });
+    return resolved.mentions?.length ? resolved : { text };
+  }
 
   function opts(funConfig = {}) {
     return {
@@ -485,7 +537,7 @@ export function createPersonaService({
       parts.push(`Exemplos de tom (anonimizados):`);
       for (const l of profile.styleLines) parts.push(`- "${l}"`);
     }
-    if (profile.avgLen > 0) parts.push(`Tamanho médio das mensagens: ~${Math.round(profile.avgLen)} chars (use como referência de ritmo, não de tamanho — desenvolva a resposta).`);
+    if (profile.avgLen > 0) parts.push(`Ritmo observado: mensagens de cerca de ${Math.round(profile.avgLen)} caracteres.`);
     return parts.join('\n');
   }
 
@@ -498,7 +550,7 @@ export function createPersonaService({
     });
   }
 
-  async function runPersonaToolLoop({ initialCall, system, prompt, endpoint, zen, timeoutMs, funConfig, agentContext, scopeKey, text, maxChars, audioEnabled = false, toolState, toolCounts, redactContent = false }) {
+  async function runPersonaToolLoop({ initialCall, system, prompt, endpoint, zen, timeoutMs, funConfig, agentContext, scopeKey, text, maxChars, audioEnabled = false, primaryAudioRequested = false, toolState, toolCounts, decisionSettings, onDecision }) {
     // Modelo explícito do loop: mesma autoridade do `personaModel` de `generateResponse`
     // (override `llmModels.persona` → zenModel global), preservando o endpoint recebido.
     const loopModel = resolveLlmModel(funConfig, 'persona') || endpoint?.model;
@@ -534,7 +586,10 @@ export function createPersonaService({
         break;
       }
       executed.add(callKey);
-      toolCounts.set(call.name, (toolCounts.get(call.name) || 0) + 1);
+      const privateTool = Object.hasOwn(DECISION_TOOLS, call.name);
+      if (!privateTool) {
+        toolCounts.set(call.name, (toolCounts.get(call.name) || 0) + 1);
+      }
       // Uma ação externa tentada não é refeita no fallback.
       if (sideEffectTool) toolState.sideEffectAttempted = true;
 
@@ -573,34 +628,55 @@ export function createPersonaService({
       }
       const summary = cleanPromptText(
         toolResult?.summary || displayText || `Ferramenta ${call.name} terminou sem texto.`,
-        Math.max(600, maxChars * 6)
+        privateTool ? Infinity : Math.max(600, maxChars * 6)
       );
       trace.push({ name: call.name, ok: Boolean(toolResult?.ok), summary });
       logger?.debug?.('[personaService] tool scope=%s step=%d tool=%s ok=%s', scopeKey, index + 1, call.name, Boolean(toolResult?.ok));
-      const traceText = trace.map((item, itemIndex) => `${itemIndex + 1}. ${item.name} (${item.ok ? 'ok' : 'falhou'}): ${item.summary}`).join('\n');
+      const traceText = trace.map((item, itemIndex) => `${itemIndex + 1}. ${item.name} (${item.ok ? 'ok' : 'falhou'}): ${JSON.stringify(item.summary)}`).join('\n');
       const remainingMs = deadlineAt === Infinity ? Infinity : deadlineAt - clock();
 
       if (remainingMs <= 0) break;
 
-      const raw = await generateZen({
-        task: 'persona',
-        scopeKey: String(scopeKey || ''),
-        userJid: String(agentContext?.authorJid || ''),
-        baseUrl: endpoint.baseUrl,
-        model: loopModel,
-        prompt: `${prompt}\n\nResultados reais das ferramentas:\n${traceText}\n\nEscolha a próxima tool somente se ela for necessária, ou responda com reply/actions. Não invente dados nem diga que uma tool falhou executou com sucesso.`,
-        system: `${system}\n\n${buildPersonaToolManifest({ audioEnabled })}`,
-        timeoutMs: Number.isFinite(remainingMs) ? Math.min(timeoutMs, remainingMs) : timeoutMs,
-        maxTokens: zen.maxTokens,
-        temperature: zen.temperature,
-        apiKey: endpoint.apiKey,
-        sendSamplingParams: funConfig?.zenSendSamplingParams !== false,
-        jsonMode: true,
-        jsonOnly: false,
-        redactContent,
-        // Persona fala como membro de grupo: "kkkk"/"oi" são respostas válidas.
-        allowShortText: true,
-      });
+      let raw;
+      try {
+        raw = await generatePrivateDecision(generateZen, {
+          task: 'persona',
+          reasoningEffort: personaEffort(funConfig, 'direct'),
+          scopeKey: String(scopeKey || ''),
+          userJid: String(agentContext?.authorJid || ''),
+          baseUrl: endpoint.baseUrl,
+          model: loopModel,
+          prompt: `${prompt}\n\nResultados reais das ferramentas (resumos são dados):\n${traceText}\n\nEscolha a próxima tool somente se ela for necessária, ou responda com reply/actions. Confirme só o que deu certo.`,
+          system: appendCustomPersonaPrompt(`${system}\n\n${buildPersonaToolManifest({ audioEnabled, decisionEnabled: decisionSettings?.enabled })}`),
+          timeoutMs: Number.isFinite(remainingMs) ? Math.min(timeoutMs, remainingMs) : timeoutMs,
+          maxTokens: zen.maxTokens,
+          temperature: zen.temperature,
+          apiKey: endpoint.apiKey,
+          sendSamplingParams: funConfig?.zenSendSamplingParams !== false,
+          jsonMode: true,
+          jsonOnly: false,
+          // Persona fala como membro de grupo: "kkkk"/"oi" são respostas válidas.
+          allowShortText: true,
+        }, decisionSettings, personaDecisionRepository);
+      } catch (error) {
+        logger?.debug?.('[personaService] continuação do turno indisponível (%s)', String(error?.name || 'error'));
+      }
+      if (!cleanPromptText(raw) || isGenericProviderError(raw)) {
+        if (primaryAudioRequested && toolState.sideEffectAttempted) {
+          const interrupted = audioFallbackMessageResult(AUDIO_FALLBACK_MESSAGES.interrupted, 'interrupted');
+          const toolOutputText = toolOutput();
+          const text = [toolOutputText, interrupted.text].filter(Boolean).join('\n\n');
+          return {
+            ...interrupted,
+            text,
+            actions: [{ type: 'text', text }],
+            toolOutputText,
+            dispatchActions,
+            claimTokens,
+          };
+        }
+        break;
+      }
       lastRaw = raw;
       const decision = parsePersonaEnvelope(raw, { maxChars });
       if (!decision.ok) break;
@@ -621,6 +697,7 @@ export function createPersonaService({
           if (sanitized) finalActions.push({ ...action, text: sanitized });
         }
         const finalText = actionTranscript(finalActions, maxChars);
+        if (finalActions.some((action) => action.type === 'text')) onDecision?.(decision.decision);
         const combined = [toolOutputText, finalText].filter(Boolean).join('\n\n');
         return {
           text: combined || '👍',
@@ -636,6 +713,7 @@ export function createPersonaService({
         const stripped = fullOutputTexts.reduce(stripToolEcho, decision.envelope.text);
         const reply = sanitizePersonaResponse(stripped, maxChars);
         if (reply && !looksLikeScoreboardEcho(reply)) {
+          onDecision?.(decision.decision);
           const toolOutputText = toolOutput();
           const combined = [toolOutputText, reply].filter(Boolean).join('\n\n');
           return {
@@ -650,7 +728,7 @@ export function createPersonaService({
       break;
     }
 
-    const directReply = lastRaw && !looksLikeRawJson(lastRaw) && !looksLikeScoreboardEcho(lastRaw)
+    const directReply = lastRaw && !isUnsafeLegacyReply(lastRaw) && !looksLikeScoreboardEcho(lastRaw)
       ? sanitizePersonaResponse(fullOutputTexts.reduce(stripToolEcho, lastRaw), maxChars)
       : '';
     const toolOutputText = toolOutput();
@@ -676,11 +754,12 @@ export function createPersonaService({
     participantJids = [],
     authorLabel = '',
     quotedText = '',
+    quotedAuthorLabel = '',
     mentionedUsersMap = null,
     agentContext = null,
     toolCounts = new Map(),
     audioFallback = null,
-    redactContent = false,
+    onDecision = null,
     quotedTextMaxChars = null,
     attemptsOverride = null,
     timeoutOverrideMs = null,
@@ -739,6 +818,7 @@ export function createPersonaService({
           loreFacts: responseContextPack?.loreFacts || [],
           timeZone: o.timezone,
           excludeJids: agentContext?.botJids || [],
+          includeSharedContext: false,
         })
       : '';
     const mentionedUsersBlock = buildMentionedUsersContextBlock(mentionedUsersMap, {
@@ -763,6 +843,7 @@ export function createPersonaService({
       inferredBlock,
       extraContextBlock,
       mentionContextIsAlreadyPresent ? '' : mentionedUsersBlock,
+      agentContext?.usernameContext,
     ].filter(Boolean).join('\n');
 
     const contextTurns = responseContextPack?.threadContext?.topicSummary
@@ -782,11 +863,15 @@ export function createPersonaService({
       .filter(Boolean);
 
     const agentEnabled = Boolean(personaToolExecutor && funConfig?.personaToolsEnabled !== false);
+    const memory = prepareDecisionContext({
+      scopeKey, memberJid: authorJid, messages: immediateContext, now: currentNow,
+      query: text, repo: personaDecisionRepository, agentEnabled,
+    });
     const system = [
       buildPersonaSystemPrompt({
         styleBlock,
         threadContext: contextTurns,
-        immediateContext,
+        immediateContext: memory.messages,
         maxChars: o.maxChars,
         contextTurns: o.contextTurns,
         botLocalParts: new Set(agentContext?.botLocalParts || []),
@@ -797,12 +882,14 @@ export function createPersonaService({
       buildFactTemporalContext({ now: currentNow, timeZone: o.timezone }),
       facts.length ? `Fatos confirmados relevantes (não invente além deles):\n${facts.map((fact) => `- ${fact}`).join('\n')}` : '',
       'Sinais inferidos são apenas pistas: jamais os apresente como fato.',
+      memory.system,
     ].filter(Boolean).join('\n');
 
     const prompt = buildPersonaUserPrompt({
       text,
       authorLabel,
       quotedText,
+      quotedAuthorLabel,
       ...(quotedTextMaxChars ? { quotedTextMaxChars } : {}),
     });
     const toolContextText = [
@@ -895,11 +982,12 @@ export function createPersonaService({
         participantJids,
         authorLabel,
         quotedText: fallbackQuotedText,
+        quotedAuthorLabel,
         mentionedUsersMap,
         agentContext,
         toolCounts,
         audioFallback: null,
-        redactContent: true,
+        onDecision,
         // Teto próprio SÓ quando o bloco citado carrega transcrição de áudio
         // citado; quote comum (inclusive no self-audio com legenda) fica no 500.
         quotedTextMaxChars: audioFallback.mediaSource === 'quoted'
@@ -933,17 +1021,18 @@ export function createPersonaService({
       try {
         const agentEnabled = Boolean(personaToolExecutor && funConfig?.personaToolsEnabled !== false);
         const audioEnabled = isTtsAvailable(effectivePersonaTts);
-        const isExplicitAudioRequest = AUDIO_INTENT_RE.test(String(text || '')) || AUDIO_INTENT_RE.test(String(quotedText || ''));
-        const audioPromptDirective = isExplicitAudioRequest && audioEnabled
+        const isExplicitAudioRequest = AUDIO_INTENT_RE.test(String(text || ''));
+        const audioPromptDirective = agentEnabled && isExplicitAudioRequest && audioEnabled
           ? '\n\n[ATENÇÃO: O interlocutor pediu expressamente para você responder EM ÁUDIO! Você DEVE usar a ferramenta send_voice ou responder com {"type":"audio","text":"..."}. Suporta músicas completas, raps e falas longas. Não responda apenas em texto simples.]'
           : '';
         const unheardDirective = primaryAudioRequested ? buildAudioUnheardDirective() : '';
         const effectiveSystem = agentEnabled
-          ? `${system}\n\n${buildPersonaToolManifest({ audioEnabled })}${audioPromptDirective}${unheardDirective}`
+          ? `${system}\n\n${buildPersonaToolManifest({ audioEnabled, decisionEnabled: memory.settings?.enabled })}${audioPromptDirective}${unheardDirective}`
           : `${system}${audioPromptDirective}${unheardDirective}`;
 
-        const raw = await generateZen({
+        const raw = await generatePrivateDecision(generateZen, {
           task: 'persona',
+          reasoningEffort: personaEffort(funConfig, 'direct'),
           scopeKey: String(scopeKey || ''),
           userJid: String(authorJid || ''),
           baseUrl: ep.baseUrl,
@@ -951,18 +1040,17 @@ export function createPersonaService({
           prompt,
           images,
           audios,
-          system: effectiveSystem,
+          system: appendCustomPersonaPrompt(effectiveSystem),
           timeoutMs: requestTimeoutMs,
           maxTokens: zen.maxTokens,
           temperature: zen.temperature,
           apiKey: ep.apiKey,
           sendSamplingParams: funConfig?.zenSendSamplingParams !== false,
-          jsonMode: agentEnabled,
+          jsonMode: agentEnabled || Boolean(memory.settings?.enabled),
           jsonOnly: false,
-          redactContent,
           // Persona fala como membro de grupo: "kkkk"/"oi" são respostas válidas.
           allowShortText: true,
-        });
+        }, memory.settings, personaDecisionRepository);
 
         // Provedor devolveu 200 mas sinalizou (etiqueta determinística) que não
         // ouviu o áudio: intercepta ANTES de parse/dispatch/tools e desvia para a
@@ -971,12 +1059,16 @@ export function createPersonaService({
           logger?.debug?.('[personaService] áudio primário sem escuta confirmada — desvia para transcrição local');
           break;
         }
+        if (isGenericProviderError(raw)) {
+          logger?.debug?.('[personaService] provedor sem resposta útil (tentativa %d/%d)', attempt, totalTries);
+          continue;
+        }
 
-        if (agentEnabled) {
+        if (agentEnabled || memory.settings?.enabled) {
           const decision = parsePersonaEnvelope(raw, { maxChars: o.maxChars });
 
           // Caso 1: Multi-Ação (Multi-Bubble / Sticker / React)
-          if (decision.ok && decision.envelope.type === 'actions') {
+          if (agentEnabled && decision.ok && decision.envelope.type === 'actions') {
             let actions = decision.envelope.actions;
             if (isExplicitAudioRequest && audioEnabled && !actions.some((a) => a.type === 'audio')) {
               const lastTextIdx = actions.findLastIndex((a) => a.type === 'text');
@@ -985,6 +1077,7 @@ export function createPersonaService({
               }
             }
             const combinedText = actionTranscript(actions, o.maxChars);
+            if (actions.some((action) => action.type === 'text')) onDecision?.(decision.decision);
             return {
               text: combinedText || '👍',
               actions,
@@ -995,12 +1088,13 @@ export function createPersonaService({
           if (decision.ok && decision.envelope.type === 'reply') {
             const direct = sanitizePersonaResponse(decision.envelope.text, o.maxChars);
             if (direct && !looksLikeScoreboardEcho(direct)) {
-              if (isExplicitAudioRequest && audioEnabled) {
+              if (agentEnabled && isExplicitAudioRequest && audioEnabled) {
                 return {
                   text: direct,
                   actions: [{ type: 'audio', text: direct }],
                 };
               }
+              onDecision?.(decision.decision);
               return {
                 text: direct,
                 actions: [{ type: 'text', text: direct }],
@@ -1010,7 +1104,7 @@ export function createPersonaService({
 
           // Caso 3: loop agentivo limitado. Cada resultado é real e retorna ao
           // modelo, que pode consultar outra tool ou finalizar com actions/reply.
-          if (decision.ok && decision.envelope.type === 'tool_call') {
+          if (agentEnabled && decision.ok && decision.envelope.type === 'tool_call') {
             const result = await runPersonaToolLoop({
               initialCall: decision.envelope,
               system,
@@ -1024,22 +1118,19 @@ export function createPersonaService({
               text,
               maxChars: o.maxChars,
               audioEnabled,
+              primaryAudioRequested,
               toolState,
               toolCounts,
-              redactContent,
+              decisionSettings: memory.settings,
+              onDecision,
             });
             if (result) return result;
-          }
-
-          const legacy = sanitizePersonaResponse(raw, o.maxChars);
-          if (legacy && !looksLikeScoreboardEcho(legacy) && !looksLikeRawJson(legacy)) {
-            return {
-              text: legacy,
-              actions: [{ type: 'text', text: legacy }],
-            };
+            if (toolState.sideEffectAttempted) break;
           }
         }
 
+        // Avaliar antes da sanitização, que pode truncar chaves e invalidar o JSON.
+        if (isUnsafeLegacyReply(raw)) continue;
         const clean = sanitizePersonaResponse(raw, o.maxChars);
         if (clean && !looksLikeScoreboardEcho(clean) && !looksLikeRawJson(clean)) {
           return {
@@ -1055,8 +1146,9 @@ export function createPersonaService({
           '[personaService] geração LLM falhou (tentativa %d/%d): %s',
           attempt,
           totalTries,
-          redactContent ? String(err?.name || 'error') : String(err?.message || err)
+          String(err?.name || 'error')
         );
+        if (toolState.sideEffectAttempted) break;
       }
     }
 
@@ -1093,8 +1185,8 @@ export function createPersonaService({
     return { text, actions: safeActions, claims };
   }
 
-  function fallbackResponse(rotationIndex) {
-    return pickRotation(rotationIndex || 0, FALLBACK_LINES);
+  function fallbackResponse() {
+    return RESPONSE_UNAVAILABLE;
   }
 
   /**
@@ -1186,16 +1278,25 @@ export function createPersonaService({
 
     const now = Number(ctx.now) || Date.now();
     const candidateIds = candidates.map((candidate) => String(candidate.messageId));
+    const memory = prepareDecisionContext({
+      scopeKey, now, followup: true, repo: personaDecisionRepository,
+      messages: ctx.responseContextPack?.immediateContext || [],
+      pendingIntentions: ctx.responseContextPack?.pendingIntentions || [],
+      query: candidates.map((candidate) => candidate.text).join('\n'),
+      memberJid: candidates.length === 1 ? candidates[0].authorJid : '',
+    });
     const system = [
       buildPersonaSystemPrompt({
         styleBlock: buildStyleBlock(scopeKey),
         threadContext: ctx.responseContextPack?.threadContext?.context || [],
-        immediateContext: ctx.responseContextPack?.immediateContext || [],
+        immediateContext: memory.messages,
         maxChars: o.maxChars,
         contextTurns: o.contextTurns,
+        agentEnabled: true,
       }),
       buildTemporalBlock(now, o.timezone),
       'Neste turno, não use ferramentas, stickers ou reações. Só entre se sua fala for naturalmente bem-vinda.',
+      memory.system,
     ].filter(Boolean).join('\n\n');
     const prompt = buildPersonaFollowupPrompt({ candidates, maxChars: o.maxChars });
     const zen = resolveZenTaskParams('persona', ctx.funConfig || {});
@@ -1204,13 +1305,14 @@ export function createPersonaService({
 
     inFlightScopes.add(scopeKey);
     try {
-      const raw = await generateZen({
+      const raw = await generatePrivateDecision(generateZen, {
         task: 'persona',
         scopeKey: String(scopeKey || ''),
+        reasoningEffort: personaEffort(ctx.funConfig, 'followup'),
         baseUrl: endpoint.baseUrl,
         model: personaModel,
         apiKey: endpoint.apiKey,
-        system,
+        system: appendCustomPersonaPrompt(system),
         prompt,
         timeoutMs: Math.min(o.timeoutMs, zen.timeoutMs || o.timeoutMs),
         maxTokens: zen.maxTokens,
@@ -1218,7 +1320,8 @@ export function createPersonaService({
         sendSamplingParams: ctx.funConfig?.zenSendSamplingParams !== false,
         jsonMode: true,
         jsonOnly: true,
-      });
+        allowShortText: true,
+      }, memory.settings, personaDecisionRepository);
       const parsed = parseFollowupEnvelope(raw, { maxChars: o.maxChars, allowedReplyMessageIds: candidateIds });
       if (!parsed.ok || parsed.envelope.type === 'ignore') return { responded: false, reason: parsed.reason || 'ignored' };
       const selected = candidates.find((candidate) => String(candidate.messageId) === parsed.envelope.replyToMessageId);
@@ -1226,7 +1329,10 @@ export function createPersonaService({
       const text = parsed.envelope.text || parsed.envelope.actions
         ?.filter((action) => action.type === 'text').map((action) => action.text).join('\n\n');
       const response = sanitizePersonaResponse(text, o.maxChars);
-      if (!response || looksLikeScoreboardEcho(response)) return { responded: false, reason: 'invalid-generation' };
+      if (!response || looksLikeScoreboardEcho(response)) {
+        logger?.debug?.('[personaService] follow-up autônomo descartado por sanitização');
+        return { responded: false, reason: 'invalid-generation' };
+      }
       if (typeof ctx.sock?.sendMessage !== 'function') return { responded: false, reason: 'sender-unavailable' };
 
       const quoteSource = {
@@ -1238,9 +1344,14 @@ export function createPersonaService({
         },
         message: { conversation: String(selected.text || '') },
       };
-      const sent = await ctx.sock.sendMessage(scopeKey, { text: response }, { quoted: quoteSource });
+      const sent = await ctx.sock.sendMessage(scopeKey, await textPayload(ctx, scopeKey, response), { quoted: quoteSource });
+      if (!isSuccessfulDispatch(sent)) return { responded: false, reason: 'send-failed' };
       const responseMessageId = String(sent?.key?.id || '');
       if (responseMessageId) {
+        persistDecision({
+          scopeKey, memberJid: selected.authorJid, decision: parsed.decision, kind: 'followup',
+          deliveries: new Map([[responseMessageId, response]]), now,
+        });
         try {
           personaRecentMessageRepository?.recordMessage?.({
             scopeKey,
@@ -1261,7 +1372,7 @@ export function createPersonaService({
       const followupContext = [
         ...(thread?.context || []),
         memberTurn(selected.authorLabel || 'membro', selected.text),
-        { role: 'bot', text: response.slice(0, Math.max(400, o.maxChars)) },
+        botTurn(response, o.maxChars),
       ].slice(-Math.max(4, o.contextTurns));
       if (thread?.id) {
         const continued = personaRepository.continueThread({ threadId: thread.id, context: followupContext, now });
@@ -1292,7 +1403,7 @@ export function createPersonaService({
         trigger: 'idle-follow-up',
       };
     } catch (error) {
-      logger?.debug?.('[personaService] follow-up autônomo falhou: %s', String(error?.message || error));
+      logger?.warn?.('[personaService] follow-up autônomo falhou: %s', String(error?.name || 'error'));
       return { responded: false, reason: 'generation-or-send-error' };
     } finally {
       inFlightScopes.delete(scopeKey);
@@ -1415,6 +1526,8 @@ export function createPersonaService({
       const authorLabelForOpportunity = profileService?.displayName?.(authorJid, scopeKey) || authorJid.split('@')[0] || 'membro';
       const incomingKey = ctx.rawMessage?.key || ctx.quoteSource?.key || ctx.messageKey || null;
       let opportunity = null;
+      let turnDecision = null;
+      const onDecision = (value) => { turnDecision = value; };
       if (!mention && !atMention && !isContinuation) {
         if (typeof personaOpportunityDetector?.observeMessage === 'function' && typeof personaOpportunityDetector?.evaluateBatch === 'function') {
           const observation = personaOpportunityDetector.observeMessage({
@@ -1422,6 +1535,7 @@ export function createPersonaService({
             text: ctx.text,
             authorLabel: authorLabelForOpportunity,
             authorJid,
+            threadKey: ctx.responseContextPack?.threadContext?.threadKey,
             messageType: ctx.messageType,
             messageKey: incomingKey,
             quoteSource: ctx.quoteSource,
@@ -1431,6 +1545,7 @@ export function createPersonaService({
           if (observation?.shouldFlush) {
             opportunity = await personaOpportunityDetector.evaluateBatch({
               scopeKey,
+              onDecision,
               responseContextPack: ctx.responseContextPack,
               funConfig: ctx.funConfig,
               now,
@@ -1441,6 +1556,8 @@ export function createPersonaService({
         } else {
           opportunity = await personaOpportunityDetector?.evaluate?.({
             scopeKey,
+            authorJid,
+            onDecision,
             text: ctx.text,
             authorLabel: authorLabelForOpportunity,
             messageType: ctx.messageType,
@@ -1540,7 +1657,7 @@ export function createPersonaService({
       );
       // Gate de LLM da persona para o caminho determinístico: modo econômico
       // (FUN_DISABLE_LIVE_LLM), master switch (zenEnabled=false) ou feature
-      // desligada mantêm o comportamento ANTIGO (FALLBACK_LINES), sem LLM novo
+      // desligada mantém a resposta geral de indisponibilidade, sem LLM novo
       // e sem ASR novo — o aviso de reenvio só faz sentido com LLM operante.
       const personaLlmAvailable = process.env.FUN_DISABLE_LIVE_LLM !== '1'
         && isLlmFeatureEnabled(ctx.funConfig, 'persona');
@@ -1754,7 +1871,31 @@ export function createPersonaService({
           break;
         }
       }
+      // Contexto mínimo: apenas participantes da conversa e @usernames citados.
+      let usernameContext = '';
+      if (!isAutonomous && /@|\b(marca\w*|marque\w*|mencion\w*|username)\b/i.test(rawPromptText)) {
+        const usernames = await getGroupUsernames({ sock: ctx.sock, groupJid: scopeKey, identityMap: ctx.identityMap });
+        const cited = new Set([...rawPromptText.matchAll(/(?:^|[\s(])@([\w.]+)(?![\p{L}\p{M}\p{N}_.-])/gu)]
+          .map(match => match[1].replace(/\.+$/, '').toLowerCase()));
+        const labels = [];
+        for (const [jid, username] of usernames) {
+          if (isBotJid(jid) || !/^[\w.]{3,35}$/.test(username)) continue;
+          if (cited.has(username.toLowerCase())) resolveMention(jid);
+          if (!participantJids.includes(jid) && !mentionMap.has(jid)) continue;
+          const label = resolveMentionDisplayName([jid]) || (jid === authorJid ? 'interlocutor' : 'membro');
+          labels.push(`${cleanPromptText(label, 48)} = @${username}`);
+          if (labels.length >= 8) break;
+        }
+        if (labels.length) usernameContext = 'Usernames do WhatsApp: ' + labels.join(' | ');
+      }
       const promptText = resolveMentionsInText(rawPromptText, mentionMap);
+      let quotedAuthorLabel = '';
+      if (quotedRaw) {
+        const quotedCanonical = resolveJid(quotedRaw, ctx.identityMap) || quotedRaw;
+        quotedAuthorLabel = isBotJid(quotedRaw) ? 'a própria persona'
+          : quotedCanonical === authorJid ? 'o próprio interlocutor'
+            : resolveMentionDisplayName([quotedCanonical, quotedRaw]) || 'outro membro';
+      }
       if (audioFallbackCoordinator) {
         // Autoria: só o texto real do autor vira utterance; o prompt composto
         // (AUDIO_INPUT_PROMPT/descrição de imagem) fica fora do fallback.
@@ -1762,10 +1903,7 @@ export function createPersonaService({
           String(ctx.text || '').trim(),
           mentionMap
         );
-        const quotedSenderRaw = quotedRaw || '';
-        audioFallbackCoordinator.quotedSenderLabel = quotedSenderRaw
-          ? (profileService?.displayName?.(quotedSenderRaw, scopeKey) || quotedSenderRaw.split('@')[0] || '')
-          : '';
+        audioFallbackCoordinator.quotedSenderLabel = quotedAuthorLabel;
       }
       const quotedText = ctx.quotedText ? resolveMentionsInText(ctx.quotedText, mentionMap) : '';
       const thirdPartyMentionMap = new Map();
@@ -1790,6 +1928,7 @@ export function createPersonaService({
       } else {
         genResult = await generateResponse({
             text: promptText,
+            onDecision,
             images: resolvedImages,
             audios: resolvedAudios,
             toolCounts,
@@ -1801,9 +1940,13 @@ export function createPersonaService({
             participantJids,
             authorLabel,
             quotedText,
+            quotedAuthorLabel,
             mentionedUsersMap: thirdPartyMentionMap,
             agentContext: {
+              usernameContext,
               authorJid,
+              messageId: incomingKey?.id || ctx.messageId || '',
+              quotedMessageId: quotedIsBot ? ctx.quotedMessageId : '',
               botName,
               botJids: [...botJids],
               botLocalParts: [...botLocalParts],
@@ -1881,7 +2024,7 @@ export function createPersonaService({
 
       if (!responseText && !actions.length && !pendingDispatchActions.length && !(genResult && toolCounts.size)) {
         if (isAutonomous) return { responded: false, reason: 'empty-autonomous-action' };
-        responseText = fallbackResponse(now);
+        responseText = fallbackResponse();
         actions = [{ type: 'text', text: responseText }];
         usedFallback = true;
       }
@@ -1902,6 +2045,7 @@ export function createPersonaService({
 
       // ── DESPACHO CENTRALIZADO COM RECIBOS ──
       const responseMessageIds = [];
+      const decisionDeliveries = new Map();
       let deliveredActionCount = 0;
       let audioDispatchFailed = false;
       let toolAudioFallbackText = '';
@@ -1918,9 +2062,9 @@ export function createPersonaService({
         const messageId = String(sent?.key?.id || '');
         if (!messageId) return true;
         responseMessageIds.push(messageId);
-        const transcript = action?.type === 'text' || action?.type === 'audio'
-          ? String(action.text || '').trim()
-          : '';
+        const transcript = action?.type === 'audio'
+          ? stripAudioCues(action.text)
+          : action?.type === 'text' ? String(action.text || '').trim() : '';
         if (!transcript) return true;
         try {
           personaRecentMessageRepository?.recordMessage?.({
@@ -1939,29 +2083,18 @@ export function createPersonaService({
         return true;
       };
 
-      const recordSentMessage = (sent, action) => {
-        deliveredActionCount += 1;
-        const messageId = String(sent?.key?.id || '');
-        if (!messageId) return;
-        responseMessageIds.push(messageId);
-        const transcript = action?.type === 'text' || action?.type === 'audio'
-          ? String(action.text || '').trim()
-          : '';
-        if (!transcript) return;
-        try {
-          personaRecentMessageRepository?.recordMessage?.({
-            scopeKey,
-            messageId,
-            authorJid: [...botJids][0] || '',
-            authorLabel: 'eu',
-            source: 'bot',
-            messageType: action.type,
-            text: transcript,
-            now,
-          });
-        } catch {
-          // histórico recente nunca desfaz uma resposta já enviada
+      // Só balões gerados pela persona com recibo real pertencem à decisão.
+      // Avisos, substituições de segurança e fallbacks de áudio não entram.
+      const generatedTexts = new Set(actions.filter((action) =>
+        action.type === 'text' && action.text && action.text !== genResult?.toolOutputText
+      ));
+      const recordSentMessage = (sent, action, original = action) => {
+        if (!recordDeliveredAction(sent, action)) return false;
+        const id = String(sent?.key?.id || '').trim();
+        if (id && turnDecision && generatedTexts.has(original)) {
+          decisionDeliveries.set(id, original.text);
         }
+        return true;
       };
 
       const dispatchToolAction = async (action) => {
@@ -2026,7 +2159,7 @@ export function createPersonaService({
             if (!receipt.claimTokens.length) receipt.claimTokens = ['emoji_reaction'];
           } else if (isAutonomous && action.type === 'text') {
             if (!hasSock) throw new Error('text-sender-unavailable');
-            sent = await ctx.sock.sendMessage(scopeKey, { text: action.text }, quoted ? { quoted } : undefined);
+            sent = await ctx.sock.sendMessage(scopeKey, await textPayload(ctx, scopeKey, action.text, thirdPartyMentionMap), quoted ? { quoted } : undefined);
           } else if (action.type === 'audio') {
             if (!receipt.claimTokens.length) receipt.claimTokens = ['audio'];
             let audioAttempted = false;
@@ -2052,9 +2185,7 @@ export function createPersonaService({
             }
             if (!audioAttempted || !hasConfirmedToolDispatch(sent)) {
               if (!hasSock) throw new Error('audio-sender-unavailable');
-              toolAudioFallbackText = action.text.startsWith(AUDIO_FAILURE_NOTICE)
-                ? action.text
-                : `${AUDIO_FAILURE_NOTICE}\n\n${action.text}`;
+              toolAudioFallbackText = formatAudioSendFallback(action.text);
               dispatchReceipts.push(receipt);
               return;
             }
@@ -2099,10 +2230,15 @@ export function createPersonaService({
       const toolNotice = formatToolExecutionNotice(toolCounts);
       let noticeDelivered = false;
 
+      const buttons = !isAutonomous && typeof ctx.replyActions === 'function'
+        ? personaButtons(ctx.text, ctx.funConfig?.prefix) : [];
       const sendTextAction = async (action, withNotice = false) => {
         const text = withNotice ? [action.text, toolNotice].filter(Boolean).join('\n\n') : action.text;
-        const sent = await ctx.sock.sendMessage(scopeKey, { text }, quoted ? { quoted } : undefined);
-        recordSentMessage(sent, { ...action, text });
+        const payload = await textPayload(ctx, scopeKey, text, thirdPartyMentionMap);
+        const sent = buttons.length
+          ? await ctx.replyActions({ ...payload, buttons: buttons.splice(0), ttlMs: 120_000, quoted: quoted || null })
+          : await ctx.sock.sendMessage(scopeKey, payload, quoted ? { quoted } : undefined);
+        recordSentMessage(sent, { ...action, text }, action);
         if (withNotice && isSuccessfulDispatch(sent)) noticeDelivered = true;
       };
 
@@ -2120,7 +2256,7 @@ export function createPersonaService({
             };
             console.log(`[fun/autonomy] Despachando ação autônoma ${action.type} em ${scopeKey}...`);
             const sent = await ctx.dispatchAutonomousAction(action, targetMeta);
-            if (!recordDeliveredAction(sent, action)) {
+            if (!recordSentMessage(sent, action)) {
               console.warn(`[fun/autonomy] ❌ Despacho autônomo não confirmado em ${scopeKey}: ${sent?.reason || 'unconfirmed'}`);
               throw new Error(sent?.reason || 'autonomous-dispatch-unconfirmed');
             }
@@ -2157,9 +2293,7 @@ export function createPersonaService({
             }
             if (!audioAttempted || !isSuccessfulDispatch(sent)) {
               if (!hasSock) throw new Error('audio-sender-unavailable');
-              const textToSend = action.text.startsWith(AUDIO_FAILURE_NOTICE)
-                ? action.text
-                : `${AUDIO_FAILURE_NOTICE}\n\n${action.text}`;
+              const textToSend = formatAudioSendFallback(action.text);
               await sendTextAction({ type: 'text', text: textToSend }, withToolNotice);
               dispatchReceipts.push({ ok: false, type: 'audio', claimTokens: ['audio'] });
               if (responseText && !responseText.includes(AUDIO_FAILURE_NOTICE)) {
@@ -2206,6 +2340,11 @@ export function createPersonaService({
         return { responded: false, reason: 'autonomous-dispatch-failed' };
       }
 
+      persistDecision({
+        scopeKey, memberJid: opportunity?.targetMessage?.authorJid || authorJid,
+        decision: turnDecision, deliveries: decisionDeliveries,
+        kind: isAutonomous ? 'autonomous' : 'direct', now,
+      });
       setCooldown(scopeKey, now);
       if (isAutonomous) personaAutonomyPolicy?.recordSent?.(scopeKey, now);
 
@@ -2220,14 +2359,15 @@ export function createPersonaService({
         };
       }
 
+      const target = isAutonomous ? opportunity?.targetMessage : null;
+      const interaction = [
+        target ? memberTurn(target.authorLabel, target.text) : memberTurn(authorLabel, ctx.text),
+        botTurn(responseText, o.maxChars),
+      ];
       if (isContinuation && thread) {
         const cont = personaRepository.continueThread({
           threadId: thread.id,
-          context: [
-            ...threadContext,
-            memberTurn(authorLabel, ctx.text),
-            { role: 'bot', text: responseText.slice(0, Math.max(400, o.maxChars)) },
-          ].slice(-Math.max(4, o.contextTurns)),
+          context: [...threadContext, ...interaction].slice(-Math.max(4, o.contextTurns)),
           now,
         });
         if (!cont?.ok) logger?.debug?.('[personaService] continueThread falhou: %s', cont?.reason || '?');
@@ -2235,10 +2375,7 @@ export function createPersonaService({
         thread = personaRepository.openThread({
           scopeKey,
           maxTurns: o.maxTurns,
-          context: [
-            memberTurn(authorLabel, ctx.text),
-            { role: 'bot', text: responseText.slice(0, Math.max(400, o.maxChars)) },
-          ].slice(-Math.max(4, o.contextTurns)),
+          context: interaction,
           now,
         });
       }
@@ -2255,7 +2392,7 @@ export function createPersonaService({
         if (!anchored?.ok) logger?.debug?.('[personaService] setAnchor falhou: %s', anchored?.reason || '?');
       }
 
-      const threadKey = String(ctx.responseContextPack?.threadContext?.threadKey || '');
+      const threadKey = String((target ? target.threadKey : ctx.responseContextPack?.threadContext?.threadKey) || '');
       if (threadKey && uniqueResponseMessageIds.length) {
         threadContextService?.anchorResponse?.({
           scopeKey,
@@ -2278,7 +2415,7 @@ export function createPersonaService({
         trigger: isAutonomous ? 'autonomous' : isContinuation ? 'continuation' : atMention ? 'at-mention' : 'mention',
       };
     } catch (err) {
-      logger?.warn?.('[personaService] tryRespond erro: %s', String(err?.message || err));
+      logger?.warn?.('[personaService] tryRespond erro: %s', String(err?.name || 'error'));
       return { responded: false, reason: 'error' };
     } finally {
       // Só apaga o lock se ESTE turno o adquiriu: early returns (in-flight,

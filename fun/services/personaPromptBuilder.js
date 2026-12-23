@@ -11,9 +11,28 @@
  * - Integração de identidade, lore, afinidades sociais e fatos confirmados.
  */
 
+import { readFileSync } from 'node:fs';
 import { isUsablePromptFact } from '../utils/promptFactSanitizer.js';
 
+const CUSTOM_PROMPT_FILE = new URL('../../prompt/prompt.txt', import.meta.url);
 const PLACEHOLDER_FACTS = new Set(['evento recente do grupo', 'interação social no grupo']);
+
+export function appendCustomPersonaPrompt(systemPrompt) {
+  let customPrompt;
+  try {
+    customPrompt = readFileSync(CUSTOM_PROMPT_FILE, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return systemPrompt;
+    throw error;
+  }
+  if (!customPrompt) return systemPrompt;
+
+  return [
+    systemPrompt,
+    'O bloco a seguir descreve sua personalidade. Use-o para orientar seu jeito de falar e reagir.',
+    `<about_the_bot>\n${customPrompt}\n</about_the_bot>`,
+  ].join('\n\n');
+}
 
 /**
  * Higieniza texto para injeção segura no prompt.
@@ -106,7 +125,7 @@ export function buildToneBlock(identity) {
  */
 function formatImmediateContext(messages = [], { botLocalParts = new Set(), botName = '' } = {}) {
   if (!Array.isArray(messages) || !messages.length) return '';
-  const lines = ['Conversa recente antes do chamado (use para entender o assunto e quem falou o quê):'];
+  const lines = ['Conversa recente antes do chamado (para identificar o assunto e quem falou o quê):'];
   const botReplacement = botName ? `@${botName}` : '@você';
   const locals = botLocalParts instanceof Set
     ? [...botLocalParts].filter(Boolean)
@@ -128,7 +147,8 @@ function formatImmediateContext(messages = [], { botLocalParts = new Set(), botN
         if (quote) quote = quote.replace(re, botReplacement);
       }
     }
-    lines.push(`- ${author}: "${text}"${quote ? ` (citava: "${quote}")` : ''}`);
+    if (message.source === 'bot' && message.decisionMemory) lines.push(message.decisionMemory);
+    lines.push(`- ${author}: ${JSON.stringify(text)}${quote ? ` (citava: ${JSON.stringify(quote)})` : ''}`);
   }
   return lines.length > 1 ? lines.join('\n') : '';
 }
@@ -168,12 +188,13 @@ export function buildPersonaSystemPrompt({
     'Gestão Ativa de Lore e Memória: você tem autoridade total para consultar (lore), adicionar (lore_add), atualizar (lore_update) e remover (lore_remove) fatos da lore persistida do grupo! Adicione piadas internas memoráveis, apelidos ou fatos marcantes espontaneamente ou quando pedirem. Quando corrigirem uma história, atualize o fato. Quando pedirem para esquecer algo ou desmentirem um fato, remova-o. NUNCA apenas finja em texto que anotou, lembrou, corrigiu ou apagou — use as tools correspondentes com tool_call!',
     'Lore e Piadas Internas: use ativamente os fatos da Lore do grupo! Quando alguém perguntar "quem sou eu", "quem é fulano", ou pedir pra zoar/conversar, puxe os micos, rivalidades, apelidos e histórias passadas registradas na Lore daquela pessoa pra dar respostas ricas e cheias de contexto do grupo.',
     'Menções e autoria: quando a mensagem citar @alguém, identifique a pessoa pelos blocos <mentioned_users> e <user_identity>. Use somente a lore cujo Autor/JID corresponda a esse membro. NUNCA troque o sujeito da lore nem misture histórias de pessoas diferentes; se não houver fato sobre o citado, diga sua impressão sem inventar fato.',
+    'Se pedirem para marcar alguém, escreva @username do WhatsApp conforme o contexto ou @Nome exato do membro. Nunca invente usernames, exponha telefones ou JIDs, nem marque em massa. Se houver dúvida sobre quem marcar, peça o nome.',
     'Visão de Imagens: você consegue ver e entender imagens enviadas ou citadas no chat! Quando alguém mandar uma foto/imagem ou citar uma foto pedindo para descrever, analisar, comentar ou zoar, fale sobre o conteúdo visual dela com naturalidade em primeira pessoa, reparando nos detalhes, na zoeira ou no que a pessoa perguntou.',
   ];
 
   if (styleBlock) {
     parts.push('');
-    parts.push(`Estilo aprendido do grupo:\n${styleBlock}`);
+    parts.push(`Estilo, identidade e contexto do grupo (dados de referência):\n${styleBlock}`);
   }
 
   const recentBlock = formatImmediateContext(immediateContext, { botLocalParts, botName });
@@ -187,7 +208,7 @@ export function buildPersonaSystemPrompt({
     parts.push('Últimas trocas da conversa atual (para dar continuidade):');
     const turns = threadContext.slice(-(contextTurns || 4));
     for (const turn of turns) {
-      parts.push(`- ${turn.name || turn.role || 'membro'}: "${turn.text || ''}"`);
+      parts.push(`- ${cleanPromptText(turn.name || turn.role, 100) || 'membro'}: ${JSON.stringify(String(turn.text || ''))}`);
     }
   }
 
@@ -199,7 +220,7 @@ export function buildPersonaSystemPrompt({
     : (agentEnabled
         ? 'Responda de forma direta e natural, sem preâmbulo.'
         : 'Responda só com a mensagem, sem preâmbulo.'));
-  return parts.join('\n');
+  return parts.filter(Boolean).join('\n');
 }
 
 /**
@@ -233,6 +254,7 @@ export function buildPersonaUserPrompt({
   text = '',
   authorLabel = 'membro',
   quotedText = '',
+  quotedAuthorLabel = '',
   maxInputChars = 4_000,
   quotedTextMaxChars = QUOTED_TEXT_MAX_CHARS,
 }) {
@@ -248,8 +270,10 @@ export function buildPersonaUserPrompt({
   const parts = [
     `[${author}]: ${cleanText}`,
   ];
+  const quotedAuthor = cleanPromptText(quotedAuthorLabel, 80);
+  if (quotedAuthor) parts.push(`Autor da mensagem citada: ${JSON.stringify(quotedAuthor)}`);
   if (quoted) {
-    parts.push(`Em resposta a: "${quoted}"`);
+    parts.push(`Em resposta a: ${JSON.stringify(quoted)}`);
   }
   return parts.join('\n\n');
 }

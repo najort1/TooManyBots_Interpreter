@@ -37,6 +37,7 @@ export function createPersonaFollowupService({
   personaRecentMessageRepository,
   personaService,
   personaContextService = null,
+  personaReflectionService = null,
   groupRepository,
   getLogger = () => null,
 } = {}) {
@@ -133,13 +134,15 @@ export function createPersonaFollowupService({
           maxContextItems: funConfig.personaMemoryMaxContextItems,
           funConfig,
         }) || null;
+        // Uma intenção só pode sugerir um assunto após os mesmos filtros de um follow-up normal.
+        const pendingIntentions = personaReflectionService?.pending(state.scopeKey, selectedTarget.authorJid, now);
         const response = await personaService.tryIdleFollowUp({
           scopeKey: state.scopeKey,
           candidates,
           sock,
           funConfig,
           groupSettings,
-          responseContextPack,
+          responseContextPack: pendingIntentions?.length ? { ...responseContextPack, pendingIntentions } : responseContextPack,
           now,
         });
         const retryable = response?.reason === 'generation-or-send-error';
