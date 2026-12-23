@@ -357,6 +357,7 @@ export async function routeFunCommand(ctx) {
   }
 
   const base = {
+    adminActor: ctx.adminActor,
     replyActions: ctx.replyActions,
     replyStickerPack: ctx.replyStickerPack,
     armStickerSound: ctx.armStickerSound,

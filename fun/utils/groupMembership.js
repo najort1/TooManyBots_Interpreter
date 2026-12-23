@@ -3,109 +3,121 @@
  * Cache em memória com TTL pra não martelar a API a cada comando.
  */
 
-function localPart(jid = '') {
-  const s = String(jid || '').trim();
-  const at = s.indexOf('@');
-  return at > 0 ? s.slice(0, at) : s;
-}
-
-function normalizeMemberJid(value = '') {
-  const match = /^(\d+)(?::\d+)?@(lid|s\.whatsapp\.net)$/.exec(String(value || '').trim());
+// Device addresses identify the same account. Keep the complete account namespace.
+export function normalizeMemberJid(value = '') {
+  if (typeof value !== 'string') return '';
+  const match = /^(\d+)(?::\d+)?@(lid|s\.whatsapp\.net)$/.exec(value.trim());
   return match ? `${match[1]}@${match[2]}` : '';
 }
 
-async function getCachedMemberAlias(sock, jid) {
-  const mapping = sock.signalRepository?.lidMapping;
+export async function getCachedMemberAlias(sock, jid) {
+  jid = normalizeMemberJid(jid);
+  if (!jid) return '';
+  const mapping = sock?.signalRepository?.lidMapping;
   try {
-    if (jid.endsWith('@lid')) {
-      return normalizeMemberJid(await mapping?.getPNForLID?.(jid));
-    }
-    return normalizeMemberJid(await mapping?.getLIDForPN?.(jid, { useUSync: false }));
+    if (typeof mapping?.getPNForLID !== 'function' || typeof mapping?.getLIDForPN !== 'function') return '';
+    const alias = normalizeMemberJid(jid.endsWith('@lid')
+      ? await mapping.getPNForLID(jid)
+      : await mapping.getLIDForPN(jid, { useUSync: false }));
+    if (!alias || alias.endsWith('@lid') === jid.endsWith('@lid')) return '';
+    const reverse = normalizeMemberJid(alias.endsWith('@lid')
+      ? await mapping.getPNForLID(alias)
+      : await mapping.getLIDForPN(alias, { useUSync: false }));
+    return reverse === jid ? alias : '';
   } catch {
     return '';
   }
 }
 
-/**
- * @param {Set<string>} memberSet
- * @param {string} userJid
- */
 export function participantMatches(memberSet, userJid) {
-  if (!memberSet || !userJid) return false;
-  const u = String(userJid).trim();
-  if (memberSet.has(u)) return true;
-  const local = localPart(u);
-  if (!local) return false;
-  if (memberSet.has(local)) return true;
-  if (memberSet.has(`${local}@s.whatsapp.net`)) return true;
-  if (memberSet.has(`${local}@lid`)) return true;
-  for (const p of memberSet) {
-    if (localPart(p) === local) return true;
+  const user = normalizeMemberJid(userJid);
+  if (!memberSet || !user) return false;
+  for (const value of memberSet) {
+    if (normalizeMemberJid(value) === user) return true;
   }
   return false;
 }
 
-function collectParticipantIds(participants = []) {
-  const set = new Set();
-  for (const p of participants) {
-    if (!p) continue;
-    if (typeof p === 'string') {
-      set.add(p.trim());
-      continue;
-    }
-    for (const key of [
-      'id',
-      'jid',
-      'phoneNumber',
-      'participant',
-      'participantPn',
-      'participant_pn',
-      'senderPn',
-    ]) {
-      const v = p[key];
-      if (v) set.add(String(v).trim());
-    }
-  }
-  return set;
+function participantIds(participant) {
+  const values = typeof participant === 'string' ? [participant] : [
+    participant?.id, participant?.jid, participant?.lid, participant?.phoneNumber,
+    participant?.participant, participant?.participantPn, participant?.participant_pn,
+    participant?.senderPn,
+  ];
+  const ids = new Set(values.map(normalizeMemberJid).filter(Boolean));
+  return ids;
 }
 
-/**
- * @param {object} [opts]
- * @param {number} [opts.ttlMs]
- */
-/**
- * Verifica se userJid é admin/superadmin no grupo (Baileys groupMetadata).
- */
-export async function isGroupAdmin(sock, groupJid, userJid) {
+function participantRecords(participants) {
+  if (!Array.isArray(participants)) return [];
+  const records = participants.map(participant => ({ participant, ids: participantIds(participant) }));
+  const counts = new Map();
+  for (const { ids } of records) {
+    for (const id of ids) counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  // A binding shared by multiple records is ambiguous for all of them.
+  return records.map(({ participant, ids }) => ({
+    participant, ids,
+    valid: !!ids.size &&
+      [...ids].filter(id => id.endsWith('@lid')).length <= 1 &&
+      [...ids].filter(id => id.endsWith('@s.whatsapp.net')).length <= 1 &&
+      [...ids].every(id => counts.get(id) === 1),
+  }));
+}
+
+function findParticipant(records, aliases) {
+  const matches = records.filter(({ ids }) => [...aliases].some(id => ids.has(id)));
+  return matches.length === 1 && matches[0].valid ? matches[0].participant : null;
+}
+
+function collectParticipantIds(records) {
+  return new Set(records.filter(({ valid }) => valid).flatMap(({ ids }) => [...ids]));
+}
+
+export function checkAdminInMeta(meta, userJid, aliases = []) {
+  const user = normalizeMemberJid(userJid);
+  if (!user) return false;
+  const participant = findParticipant(participantRecords(meta?.participants),
+    new Set([user, ...aliases.map(normalizeMemberJid).filter(Boolean)]));
+  const admin = String(participant?.admin || participant?.isAdmin || '').toLowerCase();
+  return admin === 'admin' || admin === 'superadmin' || participant?.admin === true || participant?.isAdmin === true;
+}
+
+// A message key binds its participant and alternate identity for this message.
+export function getTransportGroupActor(key, groupJid, fallbackActor = '') {
+  const remote = key?.remoteJid || key?.remote_jid;
+  if (remote && String(remote).trim() !== String(groupJid || '').trim()) return { jid: '', aliases: [] };
+  const candidates = [
+    key?.participant, key?.senderJid, key?.participantLid, key?.participant_lid,
+    key?.senderLid, key?.sender_lid, key?.participantPn, key?.participant_pn,
+    key?.senderPn, key?.sender_pn, key?.participantAlt, key?.participant_alt,
+  ];
+  const ids = [...new Set(candidates.map(normalizeMemberJid).filter(Boolean))];
+  if (!ids.length) return { jid: normalizeMemberJid(fallbackActor), aliases: [] };
+  if (ids.filter(id => id.endsWith('@lid')).length > 1 ||
+      ids.filter(id => id.endsWith('@s.whatsapp.net')).length > 1) return { jid: '', aliases: [] };
+  return { jid: ids[0], aliases: ids.slice(1) };
+}
+
+export async function getAdminIdentity(sock, userJid, transportActor) {
+  if (transportActor !== undefined) return transportActor;
+  const jid = normalizeMemberJid(userJid);
+  const alias = jid ? await getCachedMemberAlias(sock, jid) : '';
+  return { jid, aliases: alias ? [alias] : [] };
+}
+
+export async function isGroupAdmin(sock, groupJid, userJid, transportActor) {
   if (!sock || typeof sock.groupMetadata !== 'function') return false;
   const g = String(groupJid || '').trim();
-  const u = String(userJid || '').trim();
-  if (!g.endsWith('@g.us') || !u) return false;
+  if (!g.endsWith('@g.us')) return false;
   try {
+    const identity = await getAdminIdentity(sock, userJid, transportActor);
+    if (!identity?.jid) return false;
     const meta = await sock.groupMetadata(g);
-    const parts = meta?.participants || [];
-    const ul = localPart(u);
-    for (const p of parts) {
-      const ids = [
-        p?.id,
-        p?.jid,
-        p?.phoneNumber,
-        p?.participantPn,
-        p?.participant_pn,
-      ]
-        .filter(Boolean)
-        .map(String);
-      const match = ids.some((id) => id === u || localPart(id) === ul);
-      if (!match) continue;
-      const admin = String(p?.admin || p?.isAdmin || '').toLowerCase();
-      if (admin === 'admin' || admin === 'superadmin' || p?.admin === true) {
-        return true;
-      }
-    }
+    return checkAdminInMeta(meta, identity.jid, identity.aliases || []);
   } catch {
     return false;
   }
-  return false;
 }
 
 export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
@@ -120,12 +132,20 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
     }
 
     const keyJid = normalizeMemberJid(messageKey?.remoteJid || messageKey?.remote_jid);
+    if ((messageKey?.remoteJid || messageKey?.remote_jid) && keyJid !== jid) {
+      return { ok: false, isMember: false };
+    }
     const alternateJid = keyJid === jid
       ? normalizeMemberJid(messageKey?.remoteJidAlt || messageKey?.remote_jid_alt)
       : '';
+    if (alternateJid && alternateJid !== jid && alternateJid.endsWith('@lid') === jid.endsWith('@lid')) {
+      return { ok: false, isMember: false };
+    }
     const userAliases = new Set([jid]);
-    const cachedJid = alternateJid || await getCachedMemberAlias(sock, jid);
-    if (cachedJid && cachedJid.endsWith('@lid') !== jid.endsWith('@lid')) userAliases.add(cachedJid);
+    const cachedJid = await getCachedMemberAlias(sock, jid);
+    if (alternateJid && alternateJid.endsWith('@lid') !== jid.endsWith('@lid')) userAliases.add(alternateJid);
+    if (cachedJid) userAliases.add(cachedJid);
+    if (userAliases.size > 2) return { ok: false, isMember: false };
 
     try {
       let request = sharedGroupRequests.get(sock);
@@ -138,14 +158,8 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
       if (!groups || typeof groups !== 'object') return { ok: false, isMember: false };
       for (const [groupJid, group] of Object.entries(groups)) {
         if (!String(group?.id || groupJid).endsWith('@g.us') || !Array.isArray(group?.participants)) continue;
-        for (const participant of group.participants) {
-          const jids = typeof participant === 'string' ? [participant] : [
-            participant?.id, participant?.jid, participant?.lid, participant?.phoneNumber,
-          ];
-          if (jids.some((value) => userAliases.has(normalizeMemberJid(value)))) {
-            return { ok: true, isMember: true };
-          }
-        }
+        const records = participantRecords(group.participants);
+        if (findParticipant(records, userAliases)) return { ok: true, isMember: true };
       }
       return { ok: true, isMember: false };
     } catch {
@@ -163,8 +177,10 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
       throw new Error('groupMetadata-unavailable');
     }
     const meta = await sock.groupMetadata(String(groupJid));
+    const records = participantRecords(meta?.participants);
     return {
-      set: collectParticipantIds(meta?.participants || []),
+      records,
+      set: collectParticipantIds(records),
       name: String(meta?.subject || meta?.name || groupJid).trim() || groupJid,
     };
   }
@@ -174,13 +190,13 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
     if (!forceRefresh) {
       const ttl = getTtl(funConfig);
       const hit = cache.get(g);
-      if (hit && Date.now() - hit.at < ttl) {
-        return { set: hit.set, name: hit.name, cached: true };
+      if (hit && hit.sock === sock && Date.now() - hit.at < ttl) {
+        return { set: hit.set, records: hit.records, name: hit.name, cached: true };
       }
     }
     try {
       const data = await fetchGroup(sock, g);
-      cache.set(g, { ...data, at: Date.now() });
+      cache.set(g, { ...data, sock, at: Date.now() });
       return { ...data, cached: false };
     } catch (err) {
       if (forceRefresh) {
@@ -203,10 +219,12 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
       return { ok: false, isMember: false, reason: 'groupMetadata-failed' };
     }
     try {
-      const { set, name } = await getGroupMembers(sock, g, funConfig, { forceRefresh });
+      const { records, name } = await getGroupMembers(sock, g, funConfig, { forceRefresh });
+      const user = normalizeMemberJid(u);
+      const alias = user ? await getCachedMemberAlias(sock, user) : '';
       return {
         ok: true,
-        isMember: participantMatches(set, u),
+        isMember: !!user && !!findParticipant(records, new Set([user, alias].filter(Boolean))),
         name,
       };
     } catch {
@@ -231,8 +249,10 @@ export function createGroupMembershipService({ ttlMs = 5 * 60_000 } = {}) {
       const jid = String(g || '').trim();
       if (!jid.endsWith('@g.us')) continue;
       try {
-        const { set, name } = await getGroupMembers(sock, jid, funConfig, { forceRefresh });
-        if (participantMatches(set, userJid)) {
+        const { records, name } = await getGroupMembers(sock, jid, funConfig, { forceRefresh });
+        const user = normalizeMemberJid(userJid);
+        const alias = user ? await getCachedMemberAlias(sock, user) : '';
+        if (user && findParticipant(records, new Set([user, alias].filter(Boolean)))) {
           out.push({ jid, name });
         }
       } catch {

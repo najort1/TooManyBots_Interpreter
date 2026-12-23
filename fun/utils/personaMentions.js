@@ -30,8 +30,9 @@ async function members({ sock, groupJid, identityMap, fresh = false }) {
   if (!cache) caches.set(sock, cache = new Map());
   const rows = participants.map(p => {
     const raw = validJid(p.lid) ? p.lid : p.id;
-    const jid = identityMap?.resolve?.(raw) || raw;
-    const aliases = new Set([jid, p.id, p.lid, p.phoneNumber, p.jid].filter(validJid));
+    const jid = identityMap ? identityMap.resolve(raw) : raw;
+    const aliases = new Set([jid, p.id, p.lid, p.phoneNumber, p.jid].filter(id =>
+      validJid(id) && (!identityMap || identityMap.resolve(id) === jid)));
     const cached = cache.get(jid);
     const username = normalize(p.username);
     return {

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateWAMessageContent } from 'baileys';
-import { createInteractionService, readFunAction } from '../fun/services/interactionService.js';
+import { createInteractionService, readFunAction, isMenuFormatUnsupported } from '../fun/services/interactionService.js';
+import { createSocialAlbumService } from '../fun/services/socialAlbumService.js';
 import { createFunModule } from '../fun/index.js';
 import { initDb } from '../db/index.js';
 import { COMMAND_DISABLED_MESSAGE } from '../fun/commands/catalog.js';
@@ -131,6 +132,66 @@ test('falha de envio não registra sessão e permite uso dos comandos textuais',
   });
   assert.match(fallback, /!aceitar\n!recusar/);
   assert.equal(service.consume({ id, chatJid, actorJid: target }), null);
+});
+
+test('somente formato recusado permite fallback e nenhum menu não entregue registra ações', async () => {
+  for (const result of [
+    { skipped: true, reason: 'identical-text' },
+    { skipped: true, reason: 'queue-overflow' },
+    { skipped: true, reason: 'output-coalesced' },
+    { skipped: true, reason: 'shutdown' },
+    undefined,
+  ]) {
+    const service = createInteractionService();
+    let id;
+    let fallbacks = 0;
+    await service.send({ ...request, sendMenu: payload => {
+      id = payload.interactive.nativeFlow.buttons[0].id;
+      return result;
+    }, sendFallback: () => { fallbacks++; } });
+    assert.equal(fallbacks, 0);
+    assert.equal(service.consume({ id, chatJid, actorJid: target }), null);
+  }
+  for (const error of [new Error('outbound-rate-limit'), new Error('connection lost'), new Error('shutdown')]) {
+    const service = createInteractionService();
+    let fallbacks = 0;
+    await assert.rejects(service.send({ ...request, sendMenu: () => { throw error; },
+      sendFallback: () => { fallbacks++; } }), error);
+    assert.equal(fallbacks, 0);
+  }
+});
+
+test('recusa local do gerador Baileys é identificada sem aceitar erro indefinido', async () => {
+  await assert.rejects(generateWAMessageContent({ interactive: { body: 'Menu' } }, {}), error =>
+    isMenuFormatUnsupported(error));
+  assert.equal(isMenuFormatUnsupported({}), false);
+  assert.equal(isMenuFormatUnsupported({ code: undefined }), false);
+  assert.equal(isMenuFormatUnsupported(new Error('connection lost')), false);
+});
+
+test('álbum mantém menu textual após navegação e descarta sessão sem entrega', async () => {
+  const service = createSocialAlbumService();
+  const menus = [];
+  let nativeAttempts = 0;
+  const messageKey = { remoteJid: chatJid, participant: actorJid };
+  const transport = {
+    async sendMenu(payload) {
+      if (payload.interactive || payload.list) { nativeAttempts++; throw new Error('unsupported'); }
+      menus.push(payload.text);
+      return { key: { id: `plain-${menus.length}` } };
+    },
+    async sendText() { assert.fail('não deve enviar mensagem adicional'); },
+  };
+  const open = transport => service.open({ images: [Buffer.from('a'), Buffer.from('b'), Buffer.from('c')],
+    chatJid, messageKey, command: 'insta', transport });
+  assert.deepEqual(await open(transport), { ok: true });
+  await service.handle({ reply: { input: '1', quotedId: 'plain-1' }, chatJid, messageKey, transport,
+    authorize: async () => ({ allowed: true }) });
+  assert.equal(nativeAttempts, 1);
+  assert.equal(menus.length, 2);
+  assert.match(menus[1], /foto enviar/);
+  assert.deepEqual(await open({ ...transport, sendMenu: async () => ({ skipped: true, reason: 'queue-overflow' }) }),
+    { ok: false, reason: 'send-failed' });
 });
 
 test('menu da persona respeita novo bloqueio e prefixo, ignora rótulo forjado e usa fila de mídia', async () => {

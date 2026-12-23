@@ -6,6 +6,7 @@
 
 import { isUserJid, isLidJid, isLikelyRealUserJid } from '../../runtime/contactUtils.js';
 import { resolveGroupHandle } from './personaMentions.js';
+import { normalizeIdentityJid } from '../../runtime/lidIdentityMigration.js';
 
 export function jidLocalPart(jid = '') {
   const raw = String(jid || '').trim();
@@ -41,125 +42,154 @@ export function isCanonicalUserJid(jid = '') {
 }
 
 function toLidJid(value = '') {
-  const raw = String(value || '').trim();
-  if (!raw) return '';
-  if (isLidJid(raw)) return raw;
-  return looksLikeOpaqueLid(raw) ? `${jidLocalPart(raw)}@lid` : '';
+  const jid = normalizeIdentityJid(value);
+  return jid.endsWith('@lid') ? jid : '';
 }
 
 function toPnJid(value = '') {
-  const raw = String(value || '').trim();
-  return raw.endsWith('@s.whatsapp.net') && !looksLikeOpaqueLid(raw) && isLikelyRealUserJid(raw)
-    ? raw
-    : '';
+  const jid = normalizeIdentityJid(value);
+  return jid.endsWith('@s.whatsapp.net') ? jid : '';
 }
 
-/**
- * Resolve a identidade utilizável de um Contact do Baileys. Em v7 `id`/`lid`
- * são preferidos; o `phoneNumber` serve para associar e migrar o registro PN.
- */
+// phoneNumber is explicitly a phone number in Contact and GroupParticipant.
+function phoneJid(value = '') {
+  const raw = String(value || '').trim();
+  return toPnJid(raw) || (/^\d{8,20}$/.test(raw) ? raw + '@s.whatsapp.net' : '');
+}
+
+function explicitPair(lids, pns) {
+  const lidSet = new Set(lids.map(toLidJid).filter(Boolean));
+  const pnSet = new Set(pns.map(toPnJid).filter(Boolean));
+  return { lid: lidSet.size === 1 ? [...lidSet][0] : '', pn: pnSet.size === 1 ? [...pnSet][0] : '' };
+}
+
 export function resolveContactIdentity(contact = {}, identityMap = null) {
   const item = contact && typeof contact === 'object' ? contact : {};
-  const phoneNumber = String(item.phoneNumber || item.phone_number || '').trim();
-  const phoneJid = phoneNumber ? (phoneNumber.includes('@') ? phoneNumber : `${phoneNumber}@s.whatsapp.net`) : '';
-  const lidJid = [item.lid, item.id, item.jid].map(toLidJid).find(Boolean) || '';
-  const pnJid = [phoneJid, item.pn, item.participantPn, item.participant_pn, item.id, item.jid]
-    .map(toPnJid)
-    .find(Boolean) || '';
-
-  if (lidJid && pnJid) identityMap?.remember?.(lidJid, pnJid);
-  const jid = identityMap?.resolve?.(lidJid || pnJid) || lidJid || pnJid;
-
+  const pair = explicitPair([item.lid, item.id, item.jid],
+    [phoneJid(item.phoneNumber || item.phone_number), item.pn, item.participantPn, item.participant_pn, item.id, item.jid]);
+  if (pair.lid && pair.pn && identityMap && !identityMap.remember(pair.lid, pair.pn)) {
+    return { jid: '', displayName: '' };
+  }
+  const raw = pair.lid || pair.pn;
+  const jid = identityMap ? identityMap.resolve(raw) : raw;
   const displayName = [item.name, item.notify, item.verifiedName]
-    .map((value) => String(value || '').replace(/^~+\s*/, '').trim())
-    .find((value) => value && value !== jid && value !== jidLocalPart(jid)) || '';
-
+    .map(value => String(value || '').replace(/^~+\s*/, '').trim())
+    .find(value => value && value !== jid && value !== jidLocalPart(jid)) || '';
   return { jid, displayName };
 }
 
-/**
- * Mapa mutável de aliases PN/LID para o LID primário.
- */
-export function createIdentityMap() {
-  /** @type {Map<string, string>} */
+export function createIdentityMap({ confirmPair = null } = {}) {
   const aliasesToLid = new Map();
-  /** @type {Map<string, string>} */
   const lidToPn = new Map();
+  const lidToAliasPn = new Map();
+  const blocked = new Set();
+  const pending = new Map();
+  let revision = 0;
 
-  function remember(lidOrKey, pnJid) {
+  function invalidate(lidOrKey, pnJid) {
+    const ids = new Set([toLidJid(lidOrKey), toPnJid(lidOrKey), toLidJid(pnJid), toPnJid(pnJid)].filter(Boolean));
+    for (const [pn, lid] of aliasesToLid) {
+      if (ids.has(pn) || ids.has(lid)) { ids.add(pn); ids.add(lid); }
+    }
+    for (const id of ids) {
+      aliasesToLid.delete(id);
+      lidToPn.delete(id);
+      lidToAliasPn.delete(id);
+      blocked.add(id);
+    }
+  }
+
+  function remember(lidOrKey, pnJid, { confirmedRemap = false } = {}) {
     const lid = toLidJid(lidOrKey);
     const pn = toPnJid(pnJid);
     if (!lid || !pn) return false;
-    aliasesToLid.set(lid, lid);
-    aliasesToLid.set(normalizeIdentityKey(lid), lid);
+    if (!blocked.has(lid) && !blocked.has(pn) && !pending.has(lid) && !pending.has(pn) &&
+        aliasesToLid.get(pn) === lid && lidToAliasPn.get(lid) === pn) return true;
+    revision += 1;
+    const previousLid = aliasesToLid.get(pn);
+    const previousPn = lidToAliasPn.get(lid);
+    const conflict = (previousLid && previousLid !== lid) || (previousPn && previousPn !== pn) ||
+      blocked.has(lid) || blocked.has(pn);
+    const needsConfirmation = !confirmedRemap && (pending.has(lid) || pending.has(pn));
+    if (conflict && !confirmedRemap && !confirmPair) {
+      invalidate(lid, pn);
+      return false;
+    }
+    let result;
+    try {
+      result = confirmPair ? confirmPair({ lid, pn, confirmedRemap, needsConfirmation }) : { ok: !needsConfirmation, legacyAllowed: !conflict && !confirmedRemap };
+    } catch {
+      result = { ok: false };
+    }
+    if (!result?.ok || (conflict && !confirmedRemap)) {
+      invalidate(lid, pn);
+      return false;
+    }
+    if (conflict || confirmedRemap) {
+      invalidate(lid, pn);
+      blocked.delete(lid);
+      blocked.delete(pn);
+    }
+    const prior = pending.get(lid) || pending.get(pn);
+    if (prior) { pending.delete(prior.lid); pending.delete(prior.pn); }
+    pending.delete(lid);
+    pending.delete(pn);
     aliasesToLid.set(pn, lid);
-    aliasesToLid.set(normalizeIdentityKey(pn), lid);
-    lidToPn.set(lid, pn);
+    lidToAliasPn.set(lid, pn);
+    // Keep the complete JID namespace. Only pre-remap bindings permit legacy reads.
+    if (result.legacyAllowed !== false) lidToPn.set(lid, pn);
     return true;
   }
 
   function resolve(raw) {
-    const jid = String(raw || '').trim();
+    const jid = normalizeIdentityJid(raw);
     if (!jid) return '';
-    const lid = toLidJid(jid);
-    if (lid) return lid;
-    if (aliasesToLid.has(jid)) return aliasesToLid.get(jid) || '';
-    const local = normalizeIdentityKey(jid);
-    if (aliasesToLid.has(local)) return aliasesToLid.get(local) || '';
-    return toPnJid(jid);
+    if (jid.endsWith('@lid')) return jid;
+    if (blocked.has(jid)) return '';
+    return aliasesToLid.get(jid) || jid;
   }
 
   function getPn(raw) {
-    const lid = resolve(raw);
-    return lidToPn.get(lid) || '';
+    const jid = normalizeIdentityJid(raw);
+    return blocked.has(jid) ? '' : lidToPn.get(resolve(jid)) || '';
+  }
+
+  function restore({ aliases = [], blocked: conflicts = [] } = {}) {
+    for (const row of aliases) {
+      const lid = toLidJid(row.lid_jid);
+      const pn = toPnJid(row.pn_jid);
+      if (!lid || !pn) continue;
+      // A persisted binding is usable only after checking the current socket.
+      pending.set(lid, { lid, pn });
+      pending.set(pn, { lid, pn });
+      blocked.add(pn);
+      if (row.blocked) blocked.add(lid);
+    }
+    for (const row of conflicts) invalidate(row.lid_jid, row.pn_jid);
   }
 
   function learnFromMessageKey(messageKey = {}, actorJid = '') {
     const key = messageKey && typeof messageKey === 'object' ? messageKey : {};
-    const lidCandidates = [
-      key.participantLid,
-      key.participant_lid,
-      key.sender_lid,
-      key.senderLid,
-      key.participant,
-      key.senderJid,
-      actorJid,
-    ];
-    const pnCandidates = [
-      key.participantAlt,
-      key.participant_alt,
-      key.remoteJidAlt,
-      key.remote_jid_alt,
-      key.participantPn,
-      key.participant_pn,
-      key.senderPn,
-      key.sender_pn,
-      actorJid,
-    ];
-    const pn = pnCandidates.map(toPnJid).find(Boolean) || '';
-    if (!pn) return;
-    for (const candidate of lidCandidates) remember(candidate, pn);
+    const participant = [key.participant, key.senderJid, key.participantLid, key.participant_lid,
+      key.senderLid, key.sender_lid, key.participantAlt, key.participant_alt,
+      key.participantPn, key.participant_pn, key.senderPn, key.sender_pn];
+    const remote = [key.remoteJid, key.remote_jid, key.remoteJidAlt, key.remote_jid_alt];
+    // A group remoteJid is not the sender. Never pair its alternate with a participant.
+    const values = participant.some(Boolean) ? participant : remote;
+    const pair = explicitPair(values, values);
+    return pair.lid && pair.pn ? remember(pair.lid, pair.pn) : true;
   }
 
   function learnFromGroupParticipants(participants = []) {
     for (const p of participants) {
-      const pn = [p?.phoneNumber, p?.phone_number, p?.pn, p?.jid, p?.id, p?.participantPn, p?.participant_pn]
-        .map(toPnJid)
-        .find(Boolean) || '';
-      if (!pn) continue;
-      for (const candidate of [p?.lid, p?.id, p?.jid]) remember(candidate, pn);
+      if (!p || typeof p !== 'object') continue;
+      const values = [p.lid, p.id, p.jid, p.pn, p.participantPn, p.participant_pn, phoneJid(p.phoneNumber || p.phone_number)];
+      const pair = explicitPair(values, values);
+      if (pair.lid && pair.pn) remember(pair.lid, pair.pn);
     }
   }
 
-  return {
-    remember,
-    resolve,
-    getPn,
-    learnFromMessageKey,
-    learnFromGroupParticipants,
-    /** @internal */
-    _map: aliasesToLid,
-  };
+  return { remember, resolve, getPn, invalidate, restore, getRevision: () => revision, pendingPair: raw => pending.get(normalizeIdentityJid(raw)) || null, isBlocked: raw => blocked.has(normalizeIdentityJid(raw)), learnFromMessageKey, learnFromGroupParticipants, _map: aliasesToLid };
 }
 
 function normalizeName(value = '') {
@@ -249,7 +279,7 @@ export async function listCanonicalGroupParticipantJids(sock, groupJid, identity
     const candidates = [participant?.lid, participant?.id, participant?.jid];
     for (const raw of candidates) {
       const value = String(raw || '').trim();
-      const resolved = identityMap?.resolve?.(value) || value;
+      const resolved = identityMap ? identityMap.resolve(value) : value;
       if (!isCanonicalUserJid(resolved)) continue;
       ids.push(resolved);
       break;
@@ -272,59 +302,16 @@ export async function resolveCanonicalUserJid(raw, {
   const input = String(raw || '').trim();
   if (!input) return '';
 
-  // O mapa de aliases SEMPRE primeiro (inclusive quando LID vem como @s.whatsapp.net).
-  if (identityMap) {
-    const mapped = identityMap.resolve(input);
-    if (isLidJid(mapped)) return mapped;
-  }
-
-  if (isLidJid(input)) return input;
-
-  // Um PN legado só é devolvido quando não há metadata disponível para
-  // associá-lo ao LID atual do membro. Isso impede que comandos por nome ou
-  // número recriem dados PN depois da migração para Baileys v7.
-  if (isCanonicalUserJid(input) && (!sock || !groupJid || !identityMap)) return input;
-
-  // nome explícito
+  const normalized = normalizeIdentityJid(input);
+  if (!normalized || identityMap?.isBlocked?.(normalized)) return '';
   if (nameQuery) {
     const byName = findJidByDisplayName(nameQuery, contacts);
-    if (byName) return byName;
+    if (byName) return identityMap ? identityMap.resolve(byName) : byName;
   }
-
-  // recarrega grupo e tenta de novo
-  if (sock && groupJid && identityMap) {
+  if (sock && groupJid && identityMap && normalized.endsWith('@s.whatsapp.net')) {
     await loadGroupIdentity(sock, groupJid, identityMap);
-    if (input) {
-      const mapped2 = identityMap.resolve(input);
-      if (isCanonicalUserJid(mapped2)) return mapped2;
-    }
-    // Match da parte local contra participantes e promove o LID como resultado.
-    const local = normalizeIdentityKey(input);
-    try {
-      const meta = await sock.groupMetadata(groupJid);
-      for (const p of meta?.participants || []) {
-        const lid = [p?.lid, p?.id, p?.jid].map(toLidJid).find(Boolean) || '';
-        const pn = [p?.phoneNumber, p?.phone_number, p?.pn, p?.jid, p?.id].map(toPnJid).find(Boolean) || '';
-        if (lid && pn) identityMap.remember(lid, pn);
-        const primary = identityMap.resolve(lid || pn);
-        if (!primary) continue;
-        const lidLocal = normalizeIdentityKey(p?.lid || '');
-        const idLocal = normalizeIdentityKey(p?.id || '');
-        if (local && (local === lidLocal || local === idLocal || local === normalizeIdentityKey(pn) || local === normalizeIdentityKey(primary))) {
-          return primary;
-        }
-      }
-    } catch {
-      // ignore
-    }
   }
-
-  // última tentativa: nome
-  if (!nameQuery && contacts.length) {
-    // no-op
-  }
-
-  return '';
+  return identityMap ? identityMap.resolve(normalized) : normalized;
 }
 
 /**
@@ -397,7 +384,7 @@ export async function resolveUserTarget({
       const groupContacts = participants
         .map(p => {
           const raw = [p?.lid, p?.id, p?.jid].map((value) => String(value || '').trim()).find(Boolean) || '';
-          const jid = identityMap?.resolve?.(raw) || raw;
+          const jid = identityMap ? identityMap.resolve(raw) : raw;
           const name = p?.name || p?.notify || p?.verifiedName || '';
           return jid ? { jid, name } : null;
         })

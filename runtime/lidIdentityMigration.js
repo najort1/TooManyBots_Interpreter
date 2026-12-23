@@ -10,25 +10,26 @@
 import { getDb } from '../db/index.js';
 
 const ALIAS_TABLE = 'lid_identity_aliases';
+const HISTORY_TABLE = 'lid_identity_alias_history';
 
 function quoteIdentifier(value) {
   return `"${String(value || '').replace(/"/g, '""')}"`;
 }
 
+export function normalizeIdentityJid(value) {
+  if (typeof value !== 'string') return '';
+  const match = /^(\d{8,20})(?::\d+)?@(lid|s\.whatsapp\.net)$/.exec(value.trim());
+  return match ? `${match[1]}@${match[2]}` : '';
+}
+
 function normalizeLidJid(value) {
-  const jid = String(value || '').trim();
-  if (!jid) return '';
-  if (jid.endsWith('@lid')) return jid;
-  const [local, domain] = jid.split('@');
-  if (domain === 's.whatsapp.net' && /^\d{10,20}$/.test(local || '')) return `${local}@lid`;
-  return '';
+  const jid = normalizeIdentityJid(value);
+  return jid.endsWith('@lid') ? jid : '';
 }
 
 function normalizePnJid(value) {
-  const jid = String(value || '').trim();
-  if (!jid.endsWith('@s.whatsapp.net')) return '';
-  const local = jid.slice(0, -'@s.whatsapp.net'.length);
-  return /^\d{8,20}$/.test(local) ? jid : '';
+  const jid = normalizeIdentityJid(value);
+  return jid.endsWith('@s.whatsapp.net') ? jid : '';
 }
 
 function isMigratableJidColumn(columnName) {
@@ -45,7 +46,7 @@ function listTables(db, schema) {
   return db
     .prepare(
       `SELECT name FROM ${schema}.sqlite_master
-       WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> ?`
+       WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN (?, 'lid_identity_alias_history')`
     )
     .all(ALIAS_TABLE)
     .map((row) => String(row?.name || ''))
@@ -98,14 +99,23 @@ function ensureAliasSchema(db) {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS ${HISTORY_TABLE} (
+      lid_jid TEXT NOT NULL, pn_jid TEXT NOT NULL,
+      PRIMARY KEY (lid_jid, pn_jid)
+    );
   `);
+  const columns = new Set(db.prepare(`PRAGMA table_info(${ALIAS_TABLE})`).all().map(row => row.name));
+  if (!columns.has('remapped')) db.exec(`ALTER TABLE ${ALIAS_TABLE} ADD COLUMN remapped INTEGER NOT NULL DEFAULT 0`);
+  if (!columns.has('blocked')) db.exec(`ALTER TABLE ${ALIAS_TABLE} ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0`);
+  const historyColumns = new Set(db.prepare(`PRAGMA table_info(${HISTORY_TABLE})`).all().map(row => row.name));
+  if (!historyColumns.has('blocked')) db.exec(`ALTER TABLE ${HISTORY_TABLE} ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0`);
 }
 
 /**
  * @param {{ getDatabase?: () => import('better-sqlite3').Database, getLogger?: () => object|null }} deps
  */
 export function createLidIdentityMigrationService({ getDatabase = getDb, getLogger = () => null } = {}) {
-  function migratePair({ lid, pn, now = Date.now() } = {}) {
+  function migratePair({ lid, pn, now = Date.now(), confirmedRemap = false } = {}) {
     const lidJid = normalizeLidJid(lid);
     const pnJid = normalizePnJid(pn);
     if (!lidJid || !pnJid) return { ok: false, reason: 'invalid-mapping', migratedRows: 0, conflicts: [] };
@@ -117,24 +127,50 @@ export function createLidIdentityMigrationService({ getDatabase = getDb, getLogg
     const conflicts = [];
     let migratedRows = 0;
 
+    let legacyAllowed = false;
+    const conflictRollback = new Error('identity-migration-conflict');
     const migrate = db.transaction(() => {
-      const aliasForPn = db.prepare(`SELECT lid_jid FROM ${ALIAS_TABLE} WHERE pn_jid = ?`).get(pnJid);
-      if (aliasForPn && String(aliasForPn.lid_jid) !== lidJid) {
-        conflicts.push({ schema: 'main', table: ALIAS_TABLE, column: 'pn_jid', reason: 'pn-already-mapped' });
+      const aliases = db.prepare(`SELECT * FROM ${ALIAS_TABLE} WHERE lid_jid = ? OR pn_jid = ?`).all(lidJid, pnJid);
+      const same = aliases.find(row => row.lid_jid === lidJid && row.pn_jid === pnJid);
+      const history = db.prepare(`SELECT * FROM ${HISTORY_TABLE} WHERE lid_jid = ? OR pn_jid = ?`).all(lidJid, pnJid);
+      const different = aliases.some(row => row !== same) || (!same && history.some(row => row.lid_jid !== lidJid || row.pn_jid !== pnJid));
+      const ambiguous = different || Boolean(same?.blocked) || (!same && history.length > 0);
+      const rememberHistory = db.prepare(`INSERT OR IGNORE INTO ${HISTORY_TABLE}(lid_jid,pn_jid) VALUES (?,?)`);
+      if (ambiguous && !confirmedRemap) {
+        // Keep the binding and its history, while preventing use until a fresh confirmation.
+        for (const row of aliases) {
+          rememberHistory.run(row.lid_jid, row.pn_jid);
+          db.prepare(`UPDATE ${ALIAS_TABLE} SET blocked = 1 WHERE lid_jid = ?`).run(row.lid_jid);
+        }
+        rememberHistory.run(lidJid, pnJid);
+        db.prepare(`UPDATE ${HISTORY_TABLE} SET blocked = 1 WHERE lid_jid = ? AND pn_jid = ?`).run(lidJid, pnJid);
+        conflicts.push({ schema: 'main', table: ALIAS_TABLE, column: 'pn_jid', reason: 'ambiguous-mapping' });
         return;
       }
-
-      const aliasForLid = db.prepare(`SELECT pn_jid FROM ${ALIAS_TABLE} WHERE lid_jid = ?`).get(lidJid);
-      if (aliasForLid && String(aliasForLid.pn_jid) !== pnJid) {
-        conflicts.push({ schema: 'main', table: ALIAS_TABLE, column: 'lid_jid', reason: 'lid-already-mapped' });
+      if (ambiguous && confirmedRemap) {
+        db.prepare(`UPDATE ${HISTORY_TABLE} SET blocked = 0 WHERE lid_jid = ? OR pn_jid = ?`).run(lidJid, pnJid);
+        if (same && !different) {
+          db.prepare(`UPDATE ${ALIAS_TABLE} SET blocked = 0, updated_at = ? WHERE lid_jid = ?`).run(timestamp, lidJid);
+          same.blocked = 0;
+          if (same.remapped) return;
+        } else {
+        for (const row of aliases) rememberHistory.run(row.lid_jid, row.pn_jid);
+        db.prepare(`DELETE FROM ${ALIAS_TABLE} WHERE lid_jid = ? OR pn_jid = ?`).run(lidJid, pnJid);
+        db.prepare(`INSERT INTO ${ALIAS_TABLE}(lid_jid,pn_jid,created_at,updated_at,remapped,blocked) VALUES (?,?,?,?,1,0)`)
+          .run(lidJid, pnJid, timestamp, timestamp);
+        rememberHistory.run(lidJid, pnJid);
         return;
+        }
       }
+      if (same?.remapped) return;
 
       db.prepare(
         `INSERT INTO ${ALIAS_TABLE}(lid_jid, pn_jid, created_at, updated_at)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(lid_jid) DO UPDATE SET updated_at = excluded.updated_at`
       ).run(lidJid, pnJid, timestamp, timestamp);
+      rememberHistory.run(lidJid, pnJid);
+      legacyAllowed = true;
 
       for (const schema of ['main', 'analytics']) {
         for (const table of listTables(db, schema)) {
@@ -147,11 +183,15 @@ export function createLidIdentityMigrationService({ getDatabase = getDb, getLogg
           }
         }
       }
+      if (conflicts.length) throw conflictRollback;
     });
 
     try {
       migrate();
     } catch (error) {
+      if (error === conflictRollback) {
+        return { ok: false, reason: 'conflict', lidJid, pnJid, migratedRows: 0, conflicts };
+      }
       getLogger?.()?.warn?.(
         { err: String(error?.message || error), lidJid, pnJid },
         'lid identity migration failed'
@@ -166,8 +206,18 @@ export function createLidIdentityMigrationService({ getDatabase = getDb, getLogg
       pnJid,
       migratedRows,
       conflicts,
+      legacyAllowed,
     };
   }
 
-  return { migratePair };
+  function loadAliases() {
+    const db = getDatabase();
+    ensureAliasSchema(db);
+    return {
+      aliases: db.prepare(`SELECT * FROM ${ALIAS_TABLE}`).all(),
+      blocked: db.prepare(`SELECT lid_jid, pn_jid FROM ${HISTORY_TABLE} h
+        WHERE blocked = 1 OR NOT EXISTS (SELECT 1 FROM ${ALIAS_TABLE} a WHERE a.pn_jid = h.pn_jid)`).all(),
+    };
+  }
+  return { migratePair, loadAliases };
 }

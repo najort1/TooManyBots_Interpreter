@@ -54,6 +54,7 @@ function formatSetConfirm(profile, changed = []) {
  */
 export async function handleXpCommand({
   userJid,
+  adminActor,
   scopeKey,
   isGroup = true,
   rankService,
@@ -164,7 +165,7 @@ export async function handleXpCommand({
       await reply('Perfil offline.');
       return { handled: true };
     }
-    const admin = await isGroupAdmin(sock, scopeKey, userJid);
+    const admin = await isGroupAdmin(sock, scopeKey, userJid, adminActor);
     if (!admin) {
       await reply('Só *admin do grupo* pode resetar perfil de outra pessoa.');
       return { handled: true, reason: 'not-admin' };

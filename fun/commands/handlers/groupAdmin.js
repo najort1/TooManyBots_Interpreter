@@ -13,7 +13,7 @@ import {
   updateGroupSetting,
   checkAdminInMeta,
 } from '../../services/groupAdminService.js';
-import { isGroupAdmin } from '../../utils/groupMembership.js';
+import { getCachedMemberAlias, isGroupAdmin, normalizeMemberJid } from '../../utils/groupMembership.js';
 
 function localPart(jid = '') {
   const s = String(jid || '').trim();
@@ -21,10 +21,17 @@ function localPart(jid = '') {
   return at > 0 ? s.slice(0, at) : s;
 }
 
-function isSameUser(jidA, jidB) {
-  if (!jidA || !jidB) return false;
-  if (jidA === jidB) return true;
-  return localPart(jidA) === localPart(jidB);
+async function isSameUser(sock, jidA, jidB, aliases = []) {
+  const a = normalizeMemberJid(jidA);
+  const b = normalizeMemberJid(jidB);
+  if (!a || !b) return false;
+  if ([jidB, ...aliases].some(value => normalizeMemberJid(value) === a)) return true;
+  return await getCachedMemberAlias(sock, a) === b;
+}
+
+async function isTargetAdmin(meta, sock, targetJid) {
+  const alias = await getCachedMemberAlias(sock, targetJid);
+  return checkAdminInMeta(meta, targetJid, alias ? [alias] : []);
 }
 
 function formatTargetMention(jid) {
@@ -38,6 +45,7 @@ export async function handleGroupBanCommand({
   sock,
   chatJid,
   userJid,
+  adminActor,
   isGroup,
   args = [],
   mentionedJids = [],
@@ -45,7 +53,7 @@ export async function handleGroupBanCommand({
   reply,
   membershipService = null,
 }) {
-  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup });
+  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup, adminActor });
   if (!perm.ok) {
     await reply(perm.message);
     return { handled: true, success: false, reason: perm.reason };
@@ -57,12 +65,12 @@ export async function handleGroupBanCommand({
     return { handled: true, success: false, reason: 'missing-target' };
   }
 
-  if (perm.botJid && isSameUser(targetJid, perm.botJid)) {
+  if (perm.botJid && await isSameUser(sock, targetJid, perm.botJid)) {
     await reply('😅 Eu não posso remover a mim mesmo do grupo!');
     return { handled: true, success: false, reason: 'cannot-ban-bot' };
   }
 
-  if (isSameUser(targetJid, userJid)) {
+  if (await isSameUser(sock, targetJid, adminActor?.jid || userJid, adminActor?.aliases || [])) {
     await reply('🤔 Você não pode remover a si mesmo. Use as configurações do WhatsApp para sair do grupo.');
     return { handled: true, success: false, reason: 'cannot-ban-self' };
   }
@@ -92,13 +100,14 @@ export async function handleGroupPromoteCommand({
   sock,
   chatJid,
   userJid,
+  adminActor,
   isGroup,
   args = [],
   mentionedJids = [],
   quotedParticipant = '',
   reply,
 }) {
-  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup });
+  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup, adminActor });
   if (!perm.ok) {
     await reply(perm.message);
     return { handled: true, success: false, reason: perm.reason };
@@ -111,7 +120,7 @@ export async function handleGroupPromoteCommand({
   }
 
   const alreadyAdmin = perm.meta
-    ? checkAdminInMeta(perm.meta, targetJid)
+    ? await isTargetAdmin(perm.meta, sock, targetJid)
     : await isGroupAdmin(sock, chatJid, targetJid);
   if (alreadyAdmin) {
     await reply(`ℹ️ ${formatTargetMention(targetJid)} já é administrador deste grupo.`);
@@ -142,13 +151,14 @@ export async function handleGroupDemoteCommand({
   sock,
   chatJid,
   userJid,
+  adminActor,
   isGroup,
   args = [],
   mentionedJids = [],
   quotedParticipant = '',
   reply,
 }) {
-  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup });
+  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup, adminActor });
   if (!perm.ok) {
     await reply(perm.message);
     return { handled: true, success: false, reason: perm.reason };
@@ -160,13 +170,13 @@ export async function handleGroupDemoteCommand({
     return { handled: true, success: false, reason: 'missing-target' };
   }
 
-  if (perm.botJid && isSameUser(targetJid, perm.botJid)) {
+  if (perm.botJid && await isSameUser(sock, targetJid, perm.botJid)) {
     await reply('😅 Não posso rebaixar a mim mesmo!');
     return { handled: true, success: false, reason: 'cannot-demote-bot' };
   }
 
   const isAdmin = perm.meta
-    ? checkAdminInMeta(perm.meta, targetJid)
+    ? await isTargetAdmin(perm.meta, sock, targetJid)
     : await isGroupAdmin(sock, chatJid, targetJid);
   if (!isAdmin) {
     await reply(`ℹ️ ${formatTargetMention(targetJid)} não é administrador deste grupo.`);
@@ -197,13 +207,14 @@ export async function handleGroupAddCommand({
   sock,
   chatJid,
   userJid,
+  adminActor,
   isGroup,
   args = [],
   mentionedJids = [],
   quotedParticipant = '',
   reply,
 }) {
-  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup });
+  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup, adminActor });
   if (!perm.ok) {
     await reply(perm.message);
     return { handled: true, success: false, reason: perm.reason };
@@ -257,10 +268,11 @@ export async function handleGroupCloseCommand({
   sock,
   chatJid,
   userJid,
+  adminActor,
   isGroup,
   reply,
 }) {
-  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup });
+  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup, adminActor });
   if (!perm.ok) {
     await reply(perm.message);
     return { handled: true, success: false, reason: perm.reason };
@@ -284,10 +296,11 @@ export async function handleGroupOpenCommand({
   sock,
   chatJid,
   userJid,
+  adminActor,
   isGroup,
   reply,
 }) {
-  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup });
+  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup, adminActor });
   if (!perm.ok) {
     await reply(perm.message);
     return { handled: true, success: false, reason: perm.reason };
@@ -311,10 +324,11 @@ export async function handleGroupLockCommand({
   sock,
   chatJid,
   userJid,
+  adminActor,
   isGroup,
   reply,
 }) {
-  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup });
+  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup, adminActor });
   if (!perm.ok) {
     await reply(perm.message);
     return { handled: true, success: false, reason: perm.reason };
@@ -338,10 +352,11 @@ export async function handleGroupUnlockCommand({
   sock,
   chatJid,
   userJid,
+  adminActor,
   isGroup,
   reply,
 }) {
-  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup });
+  const perm = await validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup, adminActor });
   if (!perm.ok) {
     await reply(perm.message);
     return { handled: true, success: false, reason: perm.reason };

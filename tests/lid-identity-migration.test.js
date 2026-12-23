@@ -29,6 +29,7 @@ test('migração LID move referências PN em colunas de identidade sem perder o 
     pnJid: pn,
     migratedRows: 4,
     conflicts: [],
+    legacyAllowed: true,
   });
   assert.deepEqual(db.prepare(`SELECT * FROM "${table}"`).get(), {
     owner_jid: lid,

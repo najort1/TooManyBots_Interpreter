@@ -198,7 +198,7 @@ export function createFunModule(deps = {}) {
   const dispatchPersonaAutonomousAction = typeof deps.dispatchPersonaAutonomousAction === 'function'
     ? deps.dispatchPersonaAutonomousAction
     : null;
-  const identityMap = deps.identityMap || createIdentityMap();
+  const identityMap = deps.identityMap || createIdentityMap({ confirmPair: deps.confirmIdentityPair });
   const getStoredContactName = deps.getContactDisplayName || getContactDisplayName;
   // Dados novos ficam sob LID. Enquanto uma sessão ainda tem um nome legado
   // sob PN, usa o alias somente para leitura até a migração idempotente rodar.

@@ -7,6 +7,7 @@ import { FUN_SOCIAL_MEDIA_COMMANDS } from '../constants.js';
 import { formatStickerSizeLimitNotice } from '../formatters/stickerDuration.js';
 import { convertToSticker } from '../utils/stickerConvert.js';
 import { recordStickerCbrDelivery } from '../utils/stickerCbrMetrics.js';
+import { isMenuFormatUnsupported } from './interactionService.js';
 
 const PREFIX = 'fun-album:';
 const ITEM_COUNT = 20;
@@ -194,21 +195,27 @@ export function createSocialAlbumService({ now = Date.now, toSticker = convertTo
 
   async function sendMenu(session, transport) {
     const { payload, fallbackText, actions, inputs } = formatMenu(session, transport);
-    let sent;
     try {
-      if (!session.plainMenu) sent = await transport.sendMenu(payload);
-    } catch {
-      // Sem a mensagem interativa, mantém os mesmos controles em resposta citada.
+      let sent;
+      if (!session.plainMenu) {
+        try {
+          sent = await transport.sendMenu(payload);
+        } catch (error) {
+          if (!isMenuFormatUnsupported(error)) throw error;
+          session.plainMenu = true;
+        }
+      }
+      if (sessions.get(session.id) !== session) return;
+      if (session.plainMenu) sent = await transport.sendMenu({ text: fallbackText });
+      if (!sent?.key?.id || sent.skipped) throw new Error('social-album-menu-not-sent');
+      session.menuId = sent.key.id;
+      session.actions = actions;
+      session.inputs = inputs;
+    } catch (error) {
+      throw Object.assign(new Error('social-album-menu-not-sent', { cause: error }), {
+        code: 'SOCIAL_MENU_DELIVERY_FAILED',
+      });
     }
-    if (sessions.get(session.id) !== session) return;
-    if (!sent?.key?.id) {
-      session.plainMenu = true;
-      sent = await transport.sendMenu({ text: fallbackText });
-    }
-    if (!sent?.key?.id) throw new Error('social-album-menu-not-sent');
-    session.menuId = sent.key.id;
-    session.actions = actions;
-    session.inputs = inputs;
   }
 
   async function open({ images = [], imageOrdinals = images.map((_image, index) => index + 1), video, audioChoice, truncated, asSticker, command, chatJid, messageKey, transport }) {
@@ -433,9 +440,11 @@ export function createSocialAlbumService({ now = Date.now, toSticker = convertTo
         session.revision++;
         await sendMenu(session, transport);
       }
-    } catch {
+    } catch (error) {
       remove(session);
-      await transport.sendText('Não consegui enviar a seleção completa. Envie o comando com o link novamente para tentar.');
+      if (error?.code !== 'SOCIAL_MENU_DELIVERY_FAILED') {
+        await transport.sendText('Não consegui enviar a seleção completa. Envie o comando com o link novamente para tentar.');
+      }
     } finally {
       session.busy = false;
     }

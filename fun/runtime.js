@@ -8,7 +8,6 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
-  jidNormalizedUser,
   makeCacheableSignalKeyStore,
 } from 'baileys';
 import { Boom } from '@hapi/boom';
@@ -48,11 +47,11 @@ let _outputQueueInstance = null;
 
 export function setOutputQueue(q) { _outputQueueInstance = q; }
 
-function enqueueFunOutput(jid, options, send) {
+function enqueueFunOutput(jid, options, send, { propagateError = false } = {}) {
   const opts = options && typeof options === 'object' ? { ...options } : {};
   if (!_outputQueueInstance) return send();
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const result = _outputQueueInstance.enqueue({
       jid,
       priority: opts.priority || 'reply',
@@ -63,6 +62,10 @@ function enqueueFunOutput(jid, options, send) {
           const sent = await send();
           resolve(sent);
         } catch (error) {
+          if (propagateError) {
+            reject(error);
+            throw error;
+          }
           const failure = { skipped: true, reason: String(error?.message || error) };
           resolve(failure);
           throw error;
@@ -96,8 +99,8 @@ async function sendVideoMessage(sock, jid, buffer, options = {}) {
   return enqueueFunOutput(jid, opts, () => sendVideoMessageOriginal(sock, jid, buffer, { ...opts, skipGuard: true }));
 }
 
-async function sendSocialAlbumMenu(sock, jid, payload, options = {}) {
-  return enqueueFunOutput(jid, options, () => sendSocialAlbumMenuOriginal(sock, jid, payload, { ...options, skipGuard: true }));
+export async function sendSocialAlbumMenu(sock, jid, payload, options = {}) {
+  return enqueueFunOutput(jid, options, () => sendSocialAlbumMenuOriginal(sock, jid, payload, { ...options, skipGuard: true }), { propagateError: true });
 }
 
 async function sendSocialPhotos(sock, jid, photos, options = {}) {
@@ -109,7 +112,7 @@ async function sendAudioStickerMessage(sock, jid, payload, options = {}) {
   return enqueueFunOutput(jid, opts, () => sendAudioStickerMessageOriginal(sock, jid, payload, { ...opts, skipGuard: true }));
 }
 import { resolveIncomingActorJid } from '../runtime/contactUtils.js';
-import { createLidIdentityMigrationService } from '../runtime/lidIdentityMigration.js';
+import { createLidIdentityMigrationService, normalizeIdentityJid } from '../runtime/lidIdentityMigration.js';
 import { createInstanceLock } from '../runtime/instanceLock.js';
 import { createReconnectController } from '../runtime/reconnectController.js';
 import { createFunModule } from './index.js';
@@ -117,7 +120,7 @@ import { loadFunUserConfig, resolveEffectiveDataDir } from './config.js';
 import { runFunSetupWizard, shouldRunFunWizard } from './wizard.js';
 import { startFunDashboardServer } from './dashboard/server.js';
 import { extractMentionedJids } from './utils/mentions.js';
-import { loadGroupIdentity, looksLikeOpaqueLid, resolveContactIdentity } from './utils/identity.js';
+import { loadGroupIdentity, resolveContactIdentity } from './utils/identity.js';
 import { resolvePersonaMentions } from './utils/personaMentions.js';
 import { rememberIncomingStickerAudio } from '../utils/stickerAudioCache.js';
 import { syncGroupSubjects, syncGroupSubjectsFromEvents } from './utils/groupNameSync.js';
@@ -215,6 +218,7 @@ export function persistFunMessageIdentity(message, {
   actorJid = '',
   identityMap = null,
   source = 'fun-runtime-message',
+  historical = source === 'fun-runtime-history-message',
   now = Date.now(),
   upsert = upsertContactDisplayName,
 } = {}) {
@@ -222,13 +226,22 @@ export function persistFunMessageIdentity(message, {
   const key = item.key && typeof item.key === 'object' ? item.key : {};
   if (key.fromMe) return { jid: '', displayName: '', persisted: false };
 
+  if (!historical && identityMap?.learnFromMessageKey?.(key, actorJid) === false) {
+    return { jid: '', displayName: '', persisted: false };
+  }
+  const candidates = key.participant || key.senderJid || key.participantLid || key.senderLid
+    ? [key.participant, key.senderJid, key.participantLid, key.participant_lid, key.senderLid, key.sender_lid,
+      key.participantAlt, key.participant_alt, key.participantPn, key.participant_pn, key.senderPn, key.sender_pn]
+    : [key.remoteJid, key.remote_jid, key.remoteJidAlt, key.remote_jid_alt];
+  const ids = [...new Set(candidates.map(normalizeIdentityJid).filter(Boolean))];
+  const lids = ids.filter(id => id.endsWith('@lid'));
+  if (lids.length > 1) return { jid: '', displayName: '', persisted: false };
+  if (historical && !lids.length) return { jid: '', displayName: '', persisted: false };
   return persistFunContactIdentity({
-    id: actorJid || key.participant || key.senderJid || key.remoteJid || key.participantAlt || '',
-    lid: key.participantLid || key.participant_lid || key.senderLid || key.sender_lid || '',
-    phoneNumber: key.participantAlt || key.participant_alt || key.remoteJidAlt || key.remote_jid_alt || key.participantPn || key.participant_pn || key.senderPn || key.sender_pn || '',
+    id: lids[0] || actorJid || ids[0] || '',
     name: item.pushName || item.pushname || '',
   }, {
-    identityMap,
+    identityMap: historical ? null : identityMap,
     source,
     now,
     upsert,
@@ -240,32 +253,59 @@ export function persistFunMessageIdentity(message, {
  * sendo a identidade primária; o PN retornado aqui só viabiliza a migração
  * idempotente dos dados legados.
  */
-export async function resolveBaileysLidMappings(sock, jids, identityMap = null) {
-  const getPNForLID = sock?.signalRepository?.lidMapping?.getPNForLID;
-  if (typeof getPNForLID !== 'function' || !Array.isArray(jids)) return [];
-
+export async function resolveBaileysLidMappings(sock, jids, identityMap = null, isCurrent = () => true) {
+  const mapping = sock?.signalRepository?.lidMapping;
+  if (typeof mapping?.getPNForLID !== 'function' || !Array.isArray(jids)) return [];
   const mappings = [];
-  const seenLids = new Set();
-  for (const rawJid of jids) {
-    const raw = String(rawJid || '').trim();
-    if (!raw || !looksLikeOpaqueLid(raw)) continue;
-    const localPart = raw.split('@')[0];
-    const lid = raw.endsWith('@lid') ? raw : `${localPart}@lid`;
-    if (seenLids.has(lid)) continue;
-    seenLids.add(lid);
-
+  const seen = new Set();
+  for (const raw of jids) {
+    const lid = normalizeIdentityJid(raw);
+    if (!lid.endsWith('@lid') || seen.has(lid)) continue;
+    seen.add(lid);
     try {
-      const pn = String(await getPNForLID(lid) || '').trim();
-      if (!pn) continue;
-      const canonicalPn = jidNormalizedUser(pn);
-      identityMap?.remember?.(lid, canonicalPn);
-      mappings.push({ lid, pn: canonicalPn });
+      const revision = identityMap?.getRevision?.();
+      const pn = normalizeIdentityJid(await mapping.getPNForLID(lid));
+      if (!isCurrent()) break;
+      if (revision !== identityMap?.getRevision?.()) continue;
+      if (!pn.endsWith('@s.whatsapp.net')) continue;
+      if (identityMap && !identityMap.remember(lid, pn)) continue;
+      mappings.push({ lid, pn });
     } catch {
-      // O mapa pode ainda não estar sincronizado; o fallback de metadata segue ativo.
+      // O mapa local pode ainda não estar sincronizado.
     }
   }
-
   return mappings;
+}
+
+// Uma troca de vínculo exige que as duas consultas locais concordem na geração atual.
+export async function confirmCachedLidPair(sock, lid, pn, isCurrent = () => true) {
+  const mapping = sock?.signalRepository?.lidMapping;
+  if (!mapping?.getPNForLID || !mapping?.getLIDForPN || !isCurrent()) return false;
+  try {
+    const [actualPn, actualLid] = await Promise.all([
+      mapping.getPNForLID(lid),
+      mapping.getLIDForPN(pn, { useUSync: false }),
+    ]);
+    return isCurrent() && normalizeIdentityJid(actualPn) === pn && normalizeIdentityJid(actualLid) === lid;
+  } catch {
+    return false;
+  }
+}
+
+export function createIdentityCandidateTracker() {
+  const candidates = new Map();
+  function track(lid, pn) {
+    const prior = candidates.get(lid);
+    if (prior && prior === candidates.get(pn) && prior.lid === lid && prior.pn === pn) return prior;
+    const candidate = { lid, pn };
+    candidates.set(lid, candidate);
+    candidates.set(pn, candidate);
+    return candidate;
+  }
+  function isCurrent(candidate) {
+    return candidates.get(candidate.lid) === candidate && candidates.get(candidate.pn) === candidate;
+  }
+  return { track, isCurrent, get: jid => candidates.get(jid) };
 }
 
 function extractQuotedParticipant(msg) {
@@ -613,7 +653,28 @@ export async function startFunBot(options = {}) {
   });
   setOutputQueue(outputQueue);
 
+  const pendingIdentityConfirmations = new Map();
+  const identityCandidates = createIdentityCandidateTracker();
   const funModule = createFunModule({
+    confirmIdentityPair: pair => {
+      const candidate = identityCandidates.track(pair.lid, pair.pn);
+      const result = pair.needsConfirmation ? { ok: false } : lidIdentityMigration.migratePair(pair);
+      if (!result.ok && !pair.confirmedRemap && currentSocket) {
+        const sock = currentSocket;
+        const generation = socketGeneration;
+        const key = pair.lid + '|' + pair.pn + '|' + generation;
+        if (!pendingIdentityConfirmations.has(key)) {
+          const isCurrent = () => currentSocket === sock && socketGeneration === generation && identityCandidates.isCurrent(candidate);
+          const flight = Promise.resolve().then(async () => {
+            if (await confirmCachedLidPair(sock, pair.lid, pair.pn, isCurrent) && isCurrent()) {
+              funModule.identityMap.remember(pair.lid, pair.pn, { confirmedRemap: true });
+            }
+          }).finally(() => pendingIdentityConfirmations.delete(key));
+          pendingIdentityConfirmations.set(key, flight);
+        }
+      }
+      return result;
+    },
     getConfig,
     getLogger: () => logger,
     sendText: sendTextMessage,
@@ -653,17 +714,14 @@ export async function startFunBot(options = {}) {
     getSock: () => currentSocket,
   });
   funModule.init();
+  funModule.identityMap.restore(lidIdentityMigration.loadAliases());
 
   function registerLidMapping(mapping, source) {
-    const lid = String(mapping?.lid || '').trim();
-    const pn = String(mapping?.pn || '').trim();
-    if (!lid || !pn) return { ok: false, reason: 'invalid-mapping' };
-    funModule.identityMap?.remember?.(lid, pn);
-    const result = lidIdentityMigration.migratePair({ lid, pn });
-    if (!result.ok) {
-      logger.warn?.({ lid, pn, source, conflicts: result.conflicts, reason: result.reason }, 'LID migration deferred');
-    }
-    return result;
+    const lid = normalizeIdentityJid(mapping?.lid);
+    const pn = normalizeIdentityJid(mapping?.pn);
+    const ok = funModule.identityMap.remember(lid, pn);
+    if (!ok) logger.warn?.({ lid, pn, source }, 'LID mapping deferred');
+    return { ok };
   }
   let saveCreds = null;
   let dashboardStarted = false;
@@ -975,6 +1033,7 @@ export async function startFunBot(options = {}) {
   }
 
   const reconnectController = createReconnectController({
+    retryOnConnectError: true,
     minDelayMs: 3000,
     maxDelayMs: 60_000,
     backoffMultiplier: 2,
@@ -1000,6 +1059,29 @@ export async function startFunBot(options = {}) {
       });
     },
   });
+
+  function scheduleReconnect(reason, statusCode = 0) {
+    if (shuttingDown) return null;
+    return reconnectController.schedule({
+      reason, statusCode,
+      connect: () => shuttingDown ? null : connectToWhatsApp({ isReconnect: true }),
+    });
+  }
+
+  async function connectWithRecovery(options) {
+    const connecting = connectToWhatsApp(options);
+    const generation = socketGeneration;
+    try {
+      return await connecting;
+    } catch (error) {
+      if (!shuttingDown && generation === socketGeneration) {
+        console.error('[fun] Conexão falhou:', String(error?.message || error));
+        emitWaState('reconnecting', { reason: 'connect-failed', statusCode: 0 });
+        scheduleReconnect('connect-failed');
+      }
+      return null;
+    }
+  }
 
   const dedupCache = new Map();
   const DEDUP_TTL_MS = 4000;
@@ -1158,6 +1240,36 @@ export async function startFunBot(options = {}) {
     const messageKey = msg?.key || parsed.messageKey || {};
     const identityMap = funModule.identityMap;
     const actorJid = resolveIncomingActorJid(parsed);
+
+    let mentionedJids = extractMentionedJids(msg);
+    // A persona precisa do identificador exatamente como ele apareceu no texto
+    // para substituir @LID por @Nome. Os demais subsistemas usam o LID
+    // resolvido abaixo; o PN só serve como alias durante a migração.
+    const rawMentionedJids = [...mentionedJids];
+    let quotedParticipant = extractQuotedParticipant(msg);
+    const quotedMessageId = extractQuotedMessageId(msg);
+    const quotedText = extractQuotedText(msg);
+
+    // Primeiro valida o par observado e qualquer PN previamente associado.
+    const generation = socketGeneration;
+    const isCurrent = () => currentSocket === sock && socketGeneration === generation;
+    identityMap.learnFromMessageKey(messageKey, actorJid);
+    const actor = normalizeIdentityJid(actorJid);
+    if (actor.endsWith('@s.whatsapp.net') && identityMap.isBlocked(actor)) {
+      const mapping = sock?.signalRepository?.lidMapping;
+      const candidate = identityCandidates.get(actor);
+      const actorCurrent = () => isCurrent() && identityCandidates.get(actor) === candidate;
+      try {
+        const lid = normalizeIdentityJid(await mapping?.getLIDForPN?.(actor, { useUSync: false }));
+        if (!actorCurrent()) return;
+        if (lid.endsWith('@lid') && await confirmCachedLidPair(sock, lid, actor, actorCurrent) && actorCurrent()) {
+          identityMap.remember(lid, actor, { confirmedRemap: true });
+        }
+      } catch {
+        // Um PN ambíguo permanece bloqueado.
+      }
+      if (!isCurrent() || identityMap.isBlocked(actor)) return;
+    }
     if (String(msg?.pushName || msg?.pushname || '').trim()) {
       try {
         // Em grupos LID, a chave pode não conter PN. Persiste o próprio LID
@@ -1172,31 +1284,12 @@ export async function startFunBot(options = {}) {
       }
     }
 
-    let mentionedJids = extractMentionedJids(msg);
-    // A persona precisa do identificador exatamente como ele apareceu no texto
-    // para substituir @LID por @Nome. Os demais subsistemas usam o LID
-    // resolvido abaixo; o PN só serve como alias durante a migração.
-    const rawMentionedJids = [...mentionedJids];
-    let quotedParticipant = extractQuotedParticipant(msg);
-    const quotedMessageId = extractQuotedMessageId(msg);
-    const quotedText = extractQuotedText(msg);
-
-    // Aprende e migra o par LID/PN antes de encaminhar a mensagem aos serviços.
-    if (actorJid) {
-      identityMap?.learnFromMessageKey?.(msg?.key || parsed.messageKey, actorJid);
-      const pn = identityMap?.getPn?.(actorJid);
-      if (pn) registerLidMapping({ lid: actorJid, pn }, 'message-key');
-    }
-
-    const baileysLidMappings = await resolveBaileysLidMappings(
-      sock,
-      [...mentionedJids, quotedParticipant],
-      identityMap
-    );
-    for (const mapping of baileysLidMappings) registerLidMapping(mapping, 'signal-repository');
+    await resolveBaileysLidMappings(sock, [...mentionedJids, quotedParticipant], identityMap, isCurrent);
+    if (!isCurrent()) return;
 
     const needsIdentityHydration = (jid) => {
-      const resolved = identityMap?.resolve?.(jid) || jid;
+      const resolved = identityMap.resolve(jid);
+      if (!resolved) return false;
       return !identityMap?.getPn?.(resolved) && !hasPersistedDisplayName(resolved);
     };
     const hasUnresolvedCandidate =
@@ -1212,8 +1305,8 @@ export async function startFunBot(options = {}) {
       }
     }
 
-    mentionedJids = mentionedJids.map((jid) => identityMap?.resolve?.(jid) || jid);
-    quotedParticipant = identityMap?.resolve?.(quotedParticipant) || quotedParticipant;
+    mentionedJids = mentionedJids.map((jid) => identityMap.resolve(jid)).filter(Boolean);
+    quotedParticipant = identityMap.resolve(quotedParticipant);
 
     const hydratedFromHistory = await hydrateMentionedNamesFromHistory(
       sock,
@@ -1222,8 +1315,8 @@ export async function startFunBot(options = {}) {
       mentionedJids
     );
     if (hydratedFromHistory) {
-      mentionedJids = mentionedJids.map((jid) => identityMap?.resolve?.(jid) || jid);
-      quotedParticipant = identityMap?.resolve?.(quotedParticipant) || quotedParticipant;
+      mentionedJids = mentionedJids.map((jid) => identityMap.resolve(jid)).filter(Boolean);
+      quotedParticipant = identityMap.resolve(quotedParticipant);
     }
 
     if (config.debugMode) {
@@ -1259,7 +1352,18 @@ export async function startFunBot(options = {}) {
     });
   }
 
-  async function connectToWhatsApp({ isReconnect = false } = {}) {
+  let connectionFlight = null;
+
+  function connectToWhatsApp(options) {
+    if (connectionFlight) return connectionFlight;
+    const flight = performConnectToWhatsApp(options);
+    connectionFlight = flight;
+    const clearFlight = () => { if (connectionFlight === flight) connectionFlight = null; };
+    void flight.then(clearFlight, clearFlight);
+    return flight;
+  }
+
+  async function performConnectToWhatsApp({ isReconnect = false } = {}) {
     if (shuttingDown) return null;
     const currentGeneration = ++socketGeneration;
     let socketOpened = false;
@@ -1354,14 +1458,7 @@ export async function startFunBot(options = {}) {
         }
 
         if (!loggedOut && !connectionReplaced) {
-          const scheduleResult = reconnectController.schedule({
-            reason: reasonName,
-            statusCode: Number(statusCode) || 0,
-            connect: async () => {
-              if (shuttingDown) return;
-              await connectToWhatsApp({ isReconnect: true });
-            },
-          });
+          const scheduleResult = scheduleReconnect(reasonName, Number(statusCode) || 0);
           emitWaState('reconnecting', {
             reason: String(reasonName),
             statusCode: Number(statusCode) || 0,
@@ -1431,8 +1528,10 @@ export async function startFunBot(options = {}) {
       if (!Array.isArray(contacts)) return 0;
       let persistedCount = 0;
       for (const contact of contacts) {
+        const historical = source === 'fun-runtime-history-sync';
+        if (historical && !resolveContactIdentity(contact).jid.endsWith('@lid')) continue;
         const result = persistFunContactIdentity(contact, {
-          identityMap: funModule.identityMap,
+          identityMap: historical ? null : funModule.identityMap,
           source,
         });
         if (result.persisted) persistedCount += 1;
@@ -1768,15 +1867,17 @@ export async function startFunBot(options = {}) {
         try {
           reconnectController.close?.();
           reconnectController.reset?.();
+          const reconnectGeneration = ++socketGeneration;
           openGate?.cancel('manual-reconnect');
           if (currentSocket) {
             const oldSock = currentSocket;
             currentSocket = null;
-            socketGeneration += 1;
             try { oldSock.end?.(new Error('manual-reconnect')); } catch {}
             try { oldSock.ws?.close?.(); } catch {}
           }
-          await connectToWhatsApp({ isReconnect: true });
+          if (connectionFlight) await connectionFlight.catch(() => {});
+          if (shuttingDown || reconnectGeneration !== socketGeneration) break;
+          await connectWithRecovery({ isReconnect: true });
         } catch (err) {
           emitControl('child:error', {
             code: err?.code || 'MANUAL_RECONNECT_FAILED',
@@ -1841,7 +1942,7 @@ export async function startFunBot(options = {}) {
 
   emitControl('child:phase', { phase: 'wa-connecting' });
   console.log('[fun] Iniciando WhatsApp…');
-  const sock = await connectToWhatsApp();
+  const sock = await connectWithRecovery();
   const openResult = sock && openGate ? await openGate.wait(sock) : { reason: 'cancelled', cancelled: true };
 
   if (shuttingDown) {

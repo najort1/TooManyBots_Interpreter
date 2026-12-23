@@ -101,7 +101,8 @@ test('persistFunMessageIdentity salva o pushName de mensagem histórica pelo LID
   const result = persistFunMessageIdentity({
     key: {
       remoteJid: '120363000000000000@g.us',
-      participant: '281350775005409@s.whatsapp.net',
+      participant: '558199999888@s.whatsapp.net',
+      participantAlt: '281350775005409@lid',
     },
     pushName: 'Outra Pessoa',
   }, {
@@ -158,7 +159,7 @@ test('resolveBaileysLidMappings mantém LID e registra PN como alias de migraç�
 
   const mappings = await resolveBaileysLidMappings(
     sock,
-    ['281350775005409@s.whatsapp.net'],
+    ['281350775005409@lid'],
     identityMap
   );
 
@@ -167,7 +168,8 @@ test('resolveBaileysLidMappings mantém LID e registra PN como alias de migraç�
     lid: '281350775005409@lid',
     pn: '558293639334@s.whatsapp.net',
   }]);
-  assert.equal(identityMap.resolve('281350775005409@s.whatsapp.net'), '281350775005409@lid');
+  assert.equal(identityMap.resolve('281350775005409@s.whatsapp.net'), '281350775005409@s.whatsapp.net');
+  assert.equal(identityMap.resolve('558293639334@s.whatsapp.net'), '281350775005409@lid');
   assert.equal(identityMap.getPn('281350775005409@lid'), '558293639334@s.whatsapp.net');
 });
 

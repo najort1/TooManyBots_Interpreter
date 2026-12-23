@@ -5,14 +5,8 @@
  * utilizando as APIs nativas do Baileys (sock).
  */
 
-import { isGroupAdmin } from '../utils/groupMembership.js';
+import { checkAdminInMeta, getAdminIdentity, getCachedMemberAlias, normalizeMemberJid } from '../utils/groupMembership.js';
 export { checkAdminInMeta };
-
-function localPart(jid = '') {
-  const s = String(jid || '').trim();
-  const at = s.indexOf('@');
-  return at > 0 ? s.slice(0, at) : s;
-}
 
 /**
  * Obtém o JID do bot a partir do socket do Baileys.
@@ -20,12 +14,7 @@ function localPart(jid = '') {
  * @returns {string}
  */
 export function getBotJid(sock) {
-  const raw = String(sock?.user?.id || sock?.authState?.creds?.me?.id || '').trim();
-  if (!raw) return '';
-  const at = raw.indexOf('@');
-  const userPart = (at > 0 ? raw.slice(0, at) : raw).split(':')[0];
-  const domain = at > 0 ? raw.slice(at) : '@s.whatsapp.net';
-  return `${userPart}${domain.includes('lid') ? '@lid' : '@s.whatsapp.net'}`;
+  return normalizeMemberJid(sock?.user?.id || sock?.authState?.creds?.me?.id);
 }
 
 /**
@@ -37,7 +26,7 @@ export function getBotJid(sock) {
  * @param {boolean} params.isGroup
  * @returns {Promise<{ ok: boolean, reason?: string, message?: string, botJid?: string }>}
  */
-export async function validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup }) {
+export async function validateGroupAdminPermissions({ sock, chatJid, userJid, isGroup, adminActor }) {
   if (!isGroup || !String(chatJid || '').endsWith('@g.us')) {
     return {
       ok: false,
@@ -65,7 +54,8 @@ export async function validateGroupAdminPermissions({ sock, chatJid, userJid, is
     meta = null;
   }
 
-  const userIsAdmin = checkAdminInMeta(meta, userJid);
+  const identity = await getAdminIdentity(sock, userJid, adminActor);
+  const userIsAdmin = checkAdminInMeta(meta, identity?.jid, identity?.aliases || []);
   if (!userIsAdmin) {
     return {
       ok: false,
@@ -74,42 +64,18 @@ export async function validateGroupAdminPermissions({ sock, chatJid, userJid, is
     };
   }
 
-  if (botJid) {
-    const botIsAdmin = checkAdminInMeta(meta, botJid);
-    if (!botIsAdmin) {
-      return {
-        ok: false,
-        reason: 'bot-not-admin',
-        message: '⚠️ Preciso ser *administrador do grupo* para executar esta ação.',
-        botJid,
-      };
-    }
+  const botAlias = await getCachedMemberAlias(sock, botJid);
+  const botIsAdmin = checkAdminInMeta(meta, botJid, botAlias ? [botAlias] : []);
+  if (!botIsAdmin) {
+    return {
+      ok: false,
+      reason: 'bot-not-admin',
+      message: '⚠️ Preciso ser *administrador do grupo* para executar esta ação.',
+      botJid,
+    };
   }
 
   return { ok: true, botJid, meta };
-}
-
-function checkAdminInMeta(meta, userJid) {
-  if (!meta || !userJid) return false;
-  const u = String(userJid || '').trim();
-  const ul = localPart(u);
-  const parts = meta.participants || [];
-  for (const p of parts) {
-    const ids = [
-      p?.id,
-      p?.jid,
-      p?.phoneNumber,
-      p?.participantPn,
-      p?.participant_pn,
-    ].filter(Boolean).map(String);
-    const match = ids.some((id) => id === u || localPart(id) === ul);
-    if (!match) continue;
-    const admin = String(p?.admin || p?.isAdmin || '').toLowerCase();
-    if (admin === 'admin' || admin === 'superadmin' || p?.admin === true) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**

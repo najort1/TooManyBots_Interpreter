@@ -5,6 +5,17 @@ const PREFIX = 'fun:';
 const MEDIA = 'fun:media:';
 const MAX_TTL = 15 * 60_000;
 
+// Apenas erros explícitos de formato permitem um segundo envio. Falhas de
+// conexão podem ocorrer depois de o servidor aceitar a mensagem.
+export function isMenuFormatUnsupported(error) {
+  const message = String(error?.message || '').trim();
+  return error?.code === 'MENU_FORMAT_UNSUPPORTED' ||
+    message === 'Set exactly one of interactive.nativeFlow or interactive.carousel' ||
+    message === 'buttonsMessage is no longer sent; use replyButtons or interactive (native flow) instead' ||
+    /^(unsupported|not supported|unsupported message type|interactive messages? (?:is |are )?not supported)$/i
+      .test(message);
+}
+
 export function readFunAction(message) {
   const reply = getInteractiveResponse(message);
   if (!reply) return null;
@@ -41,10 +52,11 @@ export function createInteractionService({ now = Date.now, maxMenus = 1000 } = {
         mentions,
       });
     } catch (error) {
-      if (String(error?.message).startsWith('outbound-')) throw error;
+      if (!isMenuFormatUnsupported(error)) throw error;
       return sendFallback([text, ...buttons.map(b => b.command)].join('\n'));
     }
     if (sent?.skipped) return sent;
+    if (!sent?.key?.id) return { skipped: true, reason: 'menu-delivery-unknown' };
     const timestamp = now();
     for (const previous of menus) if (previous.expires <= timestamp) discard(previous);
     if (menus.size >= maxMenus && menus.size) discard(menus.values().next().value);

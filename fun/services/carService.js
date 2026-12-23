@@ -42,19 +42,12 @@ export function createCarService({
   function resolveUserJids(userJid, identityMap = null) {
     const jids = [];
     const base = String(userJid || '').trim();
-    if (base) jids.push(base);
-
-    if (identityMap?.resolve) {
-      const alt = String(identityMap.resolve(base) || '').trim();
-      if (alt && !jids.includes(alt)) jids.push(alt);
-    }
+    const canonical = identityMap?.resolve ? String(identityMap.resolve(base) || '').trim() : base;
+    if (!canonical) return jids;
+    jids.push(canonical);
     if (identityMap?.getPn) {
       const pn = String(identityMap.getPn(base) || '').trim();
       if (pn && !jids.includes(pn)) jids.push(pn);
-    }
-    if (identityMap?.getLid) {
-      const lid = String(identityMap.getLid(base) || '').trim();
-      if (lid && !jids.includes(lid)) jids.push(lid);
     }
     return jids;
   }

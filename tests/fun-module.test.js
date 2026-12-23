@@ -532,11 +532,11 @@ test('pay resolve menção, número e nome para o LID primário', async () => {
   const pn = '5511987654321@s.whatsapp.net';
   map.remember(lid, pn);
   assert.equal(map.resolve(lid), lid);
-  assert.equal(map.resolve('281350775005409'), lid);
+  assert.equal(map.resolve('281350775005409'), '');
   assert.equal(map.getPn(lid), pn);
-  // LID disfarÃ§ado de user jid
-  map.remember('281350775005409@s.whatsapp.net', pn);
-  assert.equal(map.resolve('281350775005409@s.whatsapp.net'), lid);
+  // O mesmo número em outro domínio permanece uma identidade distinta.
+  assert.equal(map.remember('281350775005409@s.whatsapp.net', pn), false);
+  assert.equal(map.resolve('281350775005409@s.whatsapp.net'), '281350775005409@s.whatsapp.net');
 
   const sock = {
     groupMetadata: async () => ({

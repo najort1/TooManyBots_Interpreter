@@ -3,6 +3,7 @@ import { isGroupAdmin } from '../../utils/groupMembership.js';
 export async function handleNsfwForceCommand({
   sock,
   userJid,
+  adminActor,
   chatJid,
   isGroup,
   scopeKey,
@@ -16,7 +17,7 @@ export async function handleNsfwForceCommand({
 
   const groupJid = chatJid;
 
-  const isAdmin = await isGroupAdmin(sock, groupJid, userJid);
+  const isAdmin = await isGroupAdmin(sock, groupJid, userJid, adminActor);
   if (!isAdmin) {
     await reply('⚠️ Apenas administradores do grupo podem forçar a ativação ou desativação de comandos NSFW.');
     return { handled: true, success: false, reason: 'user-not-admin' };

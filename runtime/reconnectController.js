@@ -27,6 +27,7 @@ export function createReconnectController({
   maxAttemptsPerWindow = 12,
   cooldownMs = 2 * 60 * 1000,
   onConnectError = null,
+  retryOnConnectError = false,
 } = {}) {
   const normalizedMinDelayMs = normalizePositiveInt(minDelayMs, 3000, { min: 100, max: 10 * 60 * 1000 });
   const normalizedMaxDelayMs = normalizePositiveInt(
@@ -51,6 +52,7 @@ export function createReconnectController({
   let lastDelayMs = 0;
   let lastReason = 'none';
   let lastStatusCode = 0;
+  let inFlight = null;
 
   const attemptsInWindow = [];
   const counters = {
@@ -168,6 +170,27 @@ export function createReconnectController({
     pendingTimer = setTimeout(() => {
       if (closed || scheduledEpoch !== timerEpoch) return;
       clearPending();
+      if (retryOnConnectError) {
+        const attemptEpoch = timerEpoch;
+        const run = async () => {
+          if (inFlight) await inFlight;
+          if (closed || attemptEpoch !== timerEpoch) return;
+          try {
+            const attempt = Promise.resolve().then(connect);
+            inFlight = attempt.catch(() => {});
+            await attempt;
+          } catch (error) {
+            reportConnectError(error);
+            if (!closed && attemptEpoch === timerEpoch && !pendingTimer) {
+              schedule({ connect, reason: 'connect-failed', statusCode });
+            }
+          } finally {
+            inFlight = null;
+          }
+        };
+        void run();
+        return;
+      }
       try {
         const result = connect();
         if (result && typeof result.then === 'function') {

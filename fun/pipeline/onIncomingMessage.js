@@ -1,3 +1,4 @@
+import { getTransportGroupActor } from '../utils/groupMembership.js';
 import { isFunCommandText, parseFunCommand, routeFunCommand } from '../commands/router.js';
 import { checkCommandAccess } from '../commands/catalog.js';
 import { readSocialAlbumReply } from '../services/socialAlbumService.js';
@@ -1419,6 +1420,7 @@ export async function handleFunIncomingMessage(deps, ctx) {
           challengeId: action?.challengeId,
           funConfig,
           userJid,
+          adminActor: isGroup ? getTransportGroupActor(rawMessage?.key || messageKey, chatJid, actorJid) : undefined,
           chatJid,
           isGroup,
           scopeKey: scope.scopeKey,

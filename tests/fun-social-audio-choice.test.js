@@ -38,7 +38,9 @@ function setup({ fetch = () => audible, audioSendResult, rejectInteractive = fal
   let isMember = true;
   const sock = {
     async sendMessage(jid, payload, options) {
-      if (rejectInteractive && (payload.interactive || payload.list)) throw new Error('não disponível');
+      if (rejectInteractive && (payload.interactive || payload.list)) {
+        throw Object.assign(new Error('formato interativo indisponível'), { code: 'MENU_FORMAT_UNSUPPORTED' });
+      }
       const key = { id: `bot-${++sequence}`, remoteJid: jid, fromMe: true };
       outgoing.push({ jid, payload, options, key });
       return { key, message: payload };
