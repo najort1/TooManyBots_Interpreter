@@ -1110,8 +1110,9 @@ test('persona agent: proteção cross-scope em lore_update e lore_remove impede 
     memoryRepository,
   });
 
-  const scopeA = uniqueGroup();
-  const scopeB = uniqueGroup();
+  const scopeA = '120363990000000001@g.us';
+  const scopeB = '120363990000000002@g.us';
+  assert.notEqual(scopeA, scopeB);
 
   // Cria fato no Grupo A
   const addA = await executor.execute(
