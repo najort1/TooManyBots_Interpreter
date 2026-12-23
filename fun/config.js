@@ -1,8 +1,11 @@
 import fs from 'fs';
+import { normalizePersonaEffort } from './llm/personaEffort.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { normalizeBoolean, normalizeInt, toText } from '../utils/normalization.js';
 import { DEFAULT_FUN_CONFIG, PERSONA_TRANSCRIBE_TIMEOUT_MAX_MS, PERSONA_TRANSCRIBE_TIMEOUT_MIN_MS } from './constants.js';
+import { atomicWriteTextFileSync } from './env.js';
+import { withConfigFileLock } from './configLock.js';
 import { normalizeLlmFeatures, isLlmFeatureEnabled, normalizeLlmModels, resolveLlmModel } from './llm/llmGovernance.js';
 
 export { isLlmFeatureEnabled, normalizeLlmFeatures, normalizeLlmModels, resolveLlmModel };
@@ -63,6 +66,7 @@ export function normalizeFunConfig(input) {
   const prefix = prefixRaw.slice(0, 3) || DEFAULT_FUN_CONFIG.prefix;
   const presetRaw = toText(raw.preset, '').trim();
   const preset = presetRaw ? presetRaw.slice(0, 40) : undefined;
+  const imageGenAuthEnabled = normalizeBoolean(raw.imageGenAuthEnabled, DEFAULT_FUN_CONFIG.imageGenAuthEnabled);
 
   return {
     ...(preset ? { preset } : {}),
@@ -107,6 +111,7 @@ export function normalizeFunConfig(input) {
       { min: 0, max: 60 * 60_000, rounding: 'floor', clamp: true }
     ),
     commandExclusive: normalizeBoolean(raw.commandExclusive, DEFAULT_FUN_CONFIG.commandExclusive),
+    ...(Array.isArray(raw.disabledCommands) ? { disabledCommands: toStringArray(raw.disabledCommands) } : {}),
     groupWhitelistJids: toStringArray(raw.groupWhitelistJids),
     debugMode: normalizeBoolean(
       raw.debugMode ?? raw.debug ?? (String(raw.logLevel ?? '').toLowerCase() === 'debug'),
@@ -302,6 +307,7 @@ export function normalizeFunConfig(input) {
     zenEnabled: normalizeBoolean(raw.zenEnabled, DEFAULT_FUN_CONFIG.zenEnabled),
     llmFeatures: normalizeLlmFeatures(raw.llmFeatures),
     llmModels: normalizeLlmModels(raw.llmModels),
+    personaReasoningEffort: normalizePersonaEffort(raw),
     zenBaseUrl: toText(raw.zenBaseUrl, DEFAULT_FUN_CONFIG.zenBaseUrl) || DEFAULT_FUN_CONFIG.zenBaseUrl,
     zenModel: toText(raw.zenModel, DEFAULT_FUN_CONFIG.zenModel) || DEFAULT_FUN_CONFIG.zenModel,
     zenTimeoutMs: normalizeInt(raw.zenTimeoutMs, DEFAULT_FUN_CONFIG.zenTimeoutMs, {
@@ -550,6 +556,7 @@ export function normalizeFunConfig(input) {
       clamp: true,
     }),
     stickerFfmpegPath: toText(raw.stickerFfmpegPath, DEFAULT_FUN_CONFIG.stickerFfmpegPath || ''),
+    stickerStrategy: raw.stickerStrategy === 'adaptive-cbr' ? 'adaptive-cbr' : DEFAULT_FUN_CONFIG.stickerStrategy,
     imageGenEnabled: normalizeBoolean(raw.imageGenEnabled, DEFAULT_FUN_CONFIG.imageGenEnabled),
     imageGenProvider:
       toText(raw.imageGenProvider, DEFAULT_FUN_CONFIG.imageGenProvider).toLowerCase() ||
@@ -559,11 +566,13 @@ export function normalizeFunConfig(input) {
       DEFAULT_FUN_CONFIG.imageGenBaseUrl,
     geminiApiKey:
       toText(raw.geminiApiKey, process.env.GEMINI_API_KEY || DEFAULT_FUN_CONFIG.geminiApiKey) || '',
-    imageGenApiKey:
-      toText(
-        raw.imageGenApiKey,
-        raw.zenApiKey || raw.geminiApiKey || process.env.GEMINI_API_KEY || DEFAULT_FUN_CONFIG.imageGenApiKey
-      ) || '',
+    imageGenAuthEnabled,
+    imageGenApiKey: toText(
+      raw.imageGenApiKey,
+      imageGenAuthEnabled
+        ? raw.zenApiKey || raw.geminiApiKey || process.env.GEMINI_API_KEY || DEFAULT_FUN_CONFIG.imageGenApiKey
+        : ''
+    ),
     imageGenModel: toText(raw.imageGenModel, DEFAULT_FUN_CONFIG.imageGenModel) || '',
     imageGenFallbackModels: Array.isArray(raw.imageGenFallbackModels)
       ? [...new Set(raw.imageGenFallbackModels
@@ -587,7 +596,7 @@ export function normalizeFunConfig(input) {
       rounding: 'floor',
       clamp: true,
     }),
-    imageGenSize: toText(raw.imageGenSize, DEFAULT_FUN_CONFIG.imageGenSize) || '',
+    imageGenSize: toText(raw.imageGenSize ?? DEFAULT_FUN_CONFIG.imageGenSize),
     imageGenThinkingLevel:
       toText(raw.imageGenThinkingLevel, DEFAULT_FUN_CONFIG.imageGenThinkingLevel) ||
       DEFAULT_FUN_CONFIG.imageGenThinkingLevel,
@@ -1816,49 +1825,51 @@ export function loadFunUserConfig() {
 
 export function saveFunUserConfig(input, options = {}) {
   const configPath = getFunUserConfigPath();
-  let existing = {};
-  if (fs.existsSync(configPath)) {
-    try {
-      existing = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-      if (!existing || typeof existing !== 'object') existing = {};
-    } catch {
-      existing = {};
+  return withConfigFileLock(configPath, () => {
+    let existing = {};
+    if (fs.existsSync(configPath)) {
+      try {
+        existing = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        if (!existing || typeof existing !== 'object') existing = {};
+      } catch {
+        existing = {};
+      }
     }
-  }
 
-  const rawInput = input && typeof input === 'object' ? input : {};
+    const rawInput = input && typeof input === 'object' ? input : {};
 
-  // Preserva groupWhitelistJids existente contra sobrescrita acidental em atualizações parciais
-  let effectiveGroupWhitelist = existing.groupWhitelistJids;
-  if (Array.isArray(rawInput.groupWhitelistJids)) {
-    if (
-      rawInput.groupWhitelistJids.length === 0 &&
-      Array.isArray(existing.groupWhitelistJids) &&
-      existing.groupWhitelistJids.length > 0 &&
-      !options.allowEmptyWhitelist
-    ) {
-      effectiveGroupWhitelist = existing.groupWhitelistJids;
-    } else {
-      effectiveGroupWhitelist = rawInput.groupWhitelistJids;
+    // Preserva groupWhitelistJids existente contra sobrescrita acidental em atualizações parciais
+    let effectiveGroupWhitelist = existing.groupWhitelistJids;
+    if (Array.isArray(rawInput.groupWhitelistJids)) {
+      if (
+        rawInput.groupWhitelistJids.length === 0 &&
+        Array.isArray(existing.groupWhitelistJids) &&
+        existing.groupWhitelistJids.length > 0 &&
+        !options.allowEmptyWhitelist
+      ) {
+        effectiveGroupWhitelist = existing.groupWhitelistJids;
+      } else {
+        effectiveGroupWhitelist = rawInput.groupWhitelistJids;
+      }
     }
-  }
 
-  // Preserva overrides de modelo por funcionalidade já gravados quando o
-  // update é parcial (o dashboard envia apenas as chaves alteradas).
-  const mergedLlmModels =
-    rawInput.llmModels && typeof rawInput.llmModels === 'object' && !Array.isArray(rawInput.llmModels)
-      ? { ...(existing.llmModels || {}), ...rawInput.llmModels }
-      : existing.llmModels;
+    // Preserva overrides de modelo por funcionalidade já gravados quando o
+    // update é parcial (o dashboard envia apenas as chaves alteradas).
+    const mergedLlmModels =
+      rawInput.llmModels && typeof rawInput.llmModels === 'object' && !Array.isArray(rawInput.llmModels)
+        ? { ...(existing.llmModels || {}), ...rawInput.llmModels }
+        : existing.llmModels;
 
-  const merged = {
-    ...existing,
-    ...rawInput,
-    groupWhitelistJids: effectiveGroupWhitelist || [],
-    ...(mergedLlmModels ? { llmModels: mergedLlmModels } : {}),
-  };
+    const merged = {
+      ...existing,
+      ...rawInput,
+      groupWhitelistJids: effectiveGroupWhitelist || [],
+      ...(mergedLlmModels ? { llmModels: mergedLlmModels } : {}),
+      personaReasoningEffort: { ...existing.personaReasoningEffort, ...rawInput.personaReasoningEffort },
+    };
 
-  const normalized = normalizeFunConfig(merged);
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  fs.writeFileSync(configPath, JSON.stringify(normalized, null, 2), 'utf-8');
-  return normalized;
+    const normalized = normalizeFunConfig(merged);
+    atomicWriteTextFileSync(configPath, `${JSON.stringify(normalized, null, 2)}\n`);
+    return normalized;
+  });
 }

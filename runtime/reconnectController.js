@@ -26,6 +26,7 @@ export function createReconnectController({
   attemptWindowMs = 10 * 60 * 1000,
   maxAttemptsPerWindow = 12,
   cooldownMs = 2 * 60 * 1000,
+  onConnectError = null,
 } = {}) {
   const normalizedMinDelayMs = normalizePositiveInt(minDelayMs, 3000, { min: 100, max: 10 * 60 * 1000 });
   const normalizedMaxDelayMs = normalizePositiveInt(
@@ -43,6 +44,8 @@ export function createReconnectController({
   const normalizedCooldownMs = normalizePositiveInt(cooldownMs, 2 * 60 * 1000, { min: 1000, max: 60 * 60 * 1000 });
 
   let pendingTimer = null;
+  let closed = false;
+  let timerEpoch = 0;
   let currentAttempt = 0;
   let nextReconnectAt = 0;
   let lastDelayMs = 0;
@@ -56,6 +59,15 @@ export function createReconnectController({
     cooldownApplied: 0,
   };
 
+  const reportConnectError = (error) => {
+    if (typeof onConnectError !== 'function') return;
+    try {
+      onConnectError(error);
+    } catch {
+      // ignore error handler failures
+    }
+  };
+
   const trimAttempts = (nowTs = Date.now()) => {
     const minTs = nowTs - normalizedAttemptWindowMs;
     while (attemptsInWindow.length > 0 && attemptsInWindow[0] < minTs) {
@@ -64,6 +76,7 @@ export function createReconnectController({
   };
 
   const clearPending = () => {
+    timerEpoch += 1;
     if (!pendingTimer) return;
     clearTimeout(pendingTimer);
     pendingTimer = null;
@@ -110,6 +123,14 @@ export function createReconnectController({
       throw new Error('ReconnectController.schedule requires connect function');
     }
 
+    if (closed) {
+      return {
+        scheduled: false,
+        reason: 'closed',
+        snapshot: getSnapshot(),
+      };
+    }
+
     if (pendingTimer) {
       counters.alreadyPendingSkipped += 1;
       return {
@@ -143,15 +164,19 @@ export function createReconnectController({
     nextReconnectAt = nowTs + computedDelayMs;
     counters.scheduled += 1;
 
+    const scheduledEpoch = timerEpoch;
     pendingTimer = setTimeout(() => {
+      if (closed || scheduledEpoch !== timerEpoch) return;
       clearPending();
       try {
         const result = connect();
         if (result && typeof result.then === 'function') {
-          void result.catch(() => {});
+          void result.catch((error) => {
+            reportConnectError(error);
+          });
         }
-      } catch {
-        // next disconnection will reschedule
+      } catch (error) {
+        reportConnectError(error);
       }
     }, computedDelayMs);
 
@@ -166,7 +191,8 @@ export function createReconnectController({
     };
   };
 
-  const close = () => {
+  const close = ({ permanent = false } = {}) => {
+    if (permanent) closed = true;
     clearPending();
   };
 

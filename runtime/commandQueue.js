@@ -243,12 +243,13 @@ export function createCommandQueueManager({
     priority = 'high',
     commandText = '',
     messageType = '',
+    requiresHeavyWork = false,
     serializationKey = '',
     waitTimeoutMs,
     executionTimeoutMs,
     signal,
   }) {
-    const klass = computeClass(commandText, messageType);
+    const klass = requiresHeavyWork ? QUEUE_CLASSES.HEAVY : computeClass(commandText, messageType);
     const queue = queues[klass];
 
     const normalizedSerialKey = String(serializationKey ?? '').trim();

@@ -1,4 +1,5 @@
 import makeWASocket, {
+  DisconnectReason,
   makeCacheableSignalKeyStore,
 } from 'baileys';
 import { Boom } from '@hapi/boom';
@@ -30,7 +31,6 @@ export function createWhatsAppRuntimeController({
   flushCredsNow,
   resolveDisconnectReasonName,
   classifyDisconnectCategory,
-  isLoggedOutDisconnect,
   getWhatsappHealthState,
   incrementObjectCounter,
   evaluateRuntimeGuardState,
@@ -127,7 +127,8 @@ export function createWhatsAppRuntimeController({
         const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
         const reasonName = resolveDisconnectReasonName?.(statusCode);
         const category = classifyDisconnectCategory?.(statusCode);
-        const shouldReconnect = !isLoggedOutDisconnect?.(statusCode);
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+        const connectionReplaced = statusCode === DisconnectReason.connectionReplaced;
 
         const whatsappHealthState = getWhatsappHealthState?.();
         whatsappHealthState.disconnectCount += 1;
@@ -141,7 +142,7 @@ export function createWhatsAppRuntimeController({
         whatsappHealthState.lastDisconnectedAt = Date.now();
 
         const reconnectController = getReconnectController?.();
-        if (shouldReconnect) {
+        if (!loggedOut && !connectionReplaced) {
           const scheduleResult = reconnectController?.schedule?.({
             reason: `${category}:${reasonName}`,
             statusCode: Number(statusCode) || 0,
@@ -162,7 +163,11 @@ export function createWhatsAppRuntimeController({
           }
         } else {
           reconnectController?.close?.();
-          console.log('Desconectado. Delete as entradas auth_state do banco de dados para reautenticar.');
+          if (connectionReplaced) {
+            console.log('Outro cliente assumiu a sessão do WhatsApp. Reconexão automática suspensa.');
+          } else {
+            console.log('Desconectado. É preciso parear novamente.');
+          }
         }
 
         if (getCurrentSocket?.() === sock) {

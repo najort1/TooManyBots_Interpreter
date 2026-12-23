@@ -1,5 +1,5 @@
 import path from 'path';
-import { DisconnectReason, downloadMediaMessage } from 'baileys';
+import { downloadMediaMessage } from 'baileys';
 
 import { createInstanceLock } from './instanceLock.js';
 import { createDashboardBridgeController } from './dashboardBridge.js';
@@ -341,7 +341,6 @@ export function initRuntimeContainer(deps) {
     flushCredsNow: reason => authStateController.flushCredsNow(reason),
     resolveDisconnectReasonName: statusCode => runtimeDiagnosticsController.resolveDisconnectReasonName(statusCode),
     classifyDisconnectCategory: statusCode => runtimeDiagnosticsController.classifyDisconnectCategory(statusCode),
-    isLoggedOutDisconnect: statusCode => statusCode === DisconnectReason.loggedOut,
     getWhatsappHealthState: () => whatsappHealthState,
     incrementObjectCounter,
     evaluateRuntimeGuardState: () => runtimeGuardController.evaluateRuntimeGuardState(),

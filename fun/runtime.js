@@ -28,10 +28,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  */
 const ZEN_BOOT_PROBE_TIMEOUT_MS = 10_000;
 
-import { initDb, getContactDisplayName, upsertContactDisplayName, getDbDataDir } from '../db/index.js';
+import { initDb, closeDb, getContactDisplayName, upsertContactDisplayName, getDbDataDir } from '../db/index.js';
 import { useSqliteAuthState } from '../db/authState.js';
 import { parseMessage } from '../engine/messageParser.js';
-import { sendTextMessage as sendTextMessageOriginal, sendImageMessage as sendImageMessageOriginal, sendStickerMessage as sendStickerMessageOriginal, sendAudioStickerMessage as sendAudioStickerMessageOriginal } from '../engine/sender.js';
+import {
+  sendTextMessage as sendTextMessageOriginal,
+  sendImageMessage as sendImageMessageOriginal,
+  sendStickerMessage as sendStickerMessageOriginal,
+  sendAudioStickerMessage as sendAudioStickerMessageOriginal,
+  sendVideoMessage as sendVideoMessageOriginal,
+  sendSocialAlbumMenu as sendSocialAlbumMenuOriginal,
+  sendSocialPhotos as sendSocialPhotosOriginal,
+} from '../engine/sender.js';
 import { createCommandQueueManager } from '../runtime/commandQueue.js';
 import { createOutputQueue } from '../runtime/outputQueue.js';
 import { resolveCommandQueueRouting } from './commandQueueRouting.js';
@@ -83,6 +91,19 @@ async function sendStickerMessage(sock, jid, buffer, options = {}) {
   return enqueueFunOutput(jid, opts, () => sendStickerMessageOriginal(sock, jid, buffer, { ...opts, skipGuard: true }));
 }
 
+async function sendVideoMessage(sock, jid, buffer, options = {}) {
+  const opts = options && typeof options === 'object' ? { ...options } : {};
+  return enqueueFunOutput(jid, opts, () => sendVideoMessageOriginal(sock, jid, buffer, { ...opts, skipGuard: true }));
+}
+
+async function sendSocialAlbumMenu(sock, jid, payload, options = {}) {
+  return enqueueFunOutput(jid, options, () => sendSocialAlbumMenuOriginal(sock, jid, payload, { ...options, skipGuard: true }));
+}
+
+async function sendSocialPhotos(sock, jid, photos, options = {}) {
+  return enqueueFunOutput(jid, options, () => sendSocialPhotosOriginal(sock, jid, photos, { ...options, skipGuard: true }));
+}
+
 async function sendAudioStickerMessage(sock, jid, payload, options = {}) {
   const opts = options && typeof options === 'object' ? { ...options } : {};
   return enqueueFunOutput(jid, opts, () => sendAudioStickerMessageOriginal(sock, jid, payload, { ...opts, skipGuard: true }));
@@ -97,6 +118,8 @@ import { runFunSetupWizard, shouldRunFunWizard } from './wizard.js';
 import { startFunDashboardServer } from './dashboard/server.js';
 import { extractMentionedJids } from './utils/mentions.js';
 import { loadGroupIdentity, looksLikeOpaqueLid, resolveContactIdentity } from './utils/identity.js';
+import { resolvePersonaMentions } from './utils/personaMentions.js';
+import { rememberIncomingStickerAudio } from '../utils/stickerAudioCache.js';
 import { syncGroupSubjects, syncGroupSubjectsFromEvents } from './utils/groupNameSync.js';
 import { createAuditBus } from './tui/auditBus.js';
 import { createRenderer } from './tui/renderer.js';
@@ -107,17 +130,14 @@ import { renderEconomyPanel } from './tui/panels/economyPanel.js';
 import { renderLlmPanel } from './tui/panels/llmPanel.js';
 import { renderGroupsPanel } from './tui/panels/groupsPanel.js';
 import { getFunCommandCountersByScope } from './commands/router.js';
-import { getLlmMetrics, inventTemplateAlert } from './llm/llmMetrics.js';
+import { getLlmMetrics, inventTemplateAlert, subscribeLlmCalls } from './llm/llmMetrics.js';
 import { resolveZenEndpoint } from './llm/zenEndpoint.js';
 import { checkZenConnectivity } from './llm/zenHealthCheck.js';
+import { createChildMessage, validateSupervisorCommand } from './runtimeControl.js';
 
 function resolveDisconnectReasonName(statusCode) {
   const entry = Object.entries(DisconnectReason).find(([, code]) => Number(code) === Number(statusCode));
   return entry?.[0] || String(statusCode ?? 'unknown');
-}
-
-function isLoggedOutDisconnect(statusCode) {
-  return Number(statusCode) === DisconnectReason.loggedOut;
 }
 
 function extractQuotedMessageId(msg) {
@@ -316,6 +336,12 @@ function createConnectionOpenGate({ timeoutMs = 5 * 60_000 } = {}) {
     resolveFn({ reason });
   };
 
+  const cancel = (reason = 'cancelled') => {
+    if (resolved) return;
+    resolved = true;
+    resolveFn({ reason, cancelled: true });
+  };
+
   const wait = async (sock) => {
     if (isSocketReady(sock)) {
       signalOpen('already-ready');
@@ -328,6 +354,7 @@ function createConnectionOpenGate({ timeoutMs = 5 * 60_000 } = {}) {
         signalOpen('poll-ready');
       }
     }, 500);
+    poll.unref?.();
 
     const timer = setTimeout(() => {
       clearInterval(poll);
@@ -340,6 +367,7 @@ function createConnectionOpenGate({ timeoutMs = 5 * 60_000 } = {}) {
         resolveFn({ reason: 'timeout', timedOut: true });
       }
     }, timeoutMs);
+    timer.unref?.();
 
     const result = await promise;
     clearInterval(poll);
@@ -347,7 +375,7 @@ function createConnectionOpenGate({ timeoutMs = 5 * 60_000 } = {}) {
     return result;
   };
 
-  return { signalOpen, wait };
+  return { signalOpen, cancel, wait };
 }
 
 /**
@@ -393,19 +421,50 @@ export function assertRuntimeDataDirAligned({ dataDir, dbDataDir = getDbDataDir(
 }
 
 /**
- * @param {{ config?: object, skipWizard?: boolean }} [options]
+ * @param {{
+ *   config?: object,
+ *   skipWizard?: boolean,
+ *   managed?: boolean,
+ *   onControlEvent?: (msg: object) => (void | Promise<void>),
+ *   controlBridge?: object,
+ * }} [options]
  */
 export async function startFunBot(options = {}) {
+  const managed = Boolean(options.managed);
+  const skipWizard = Boolean(options.skipWizard || managed);
+  const onControlEvent = typeof options.onControlEvent === 'function' ? options.onControlEvent : null;
+  const controlBridge = options.controlBridge || null;
+  const startedAt = Date.now();
+
+  function emitControl(type, payload) {
+    if (!onControlEvent) return null;
+    let msg;
+    try {
+      msg = createChildMessage(type, payload);
+    } catch {
+      return null;
+    }
+    if (!msg) return null;
+    try {
+      return onControlEvent(msg);
+    } catch {
+      return null;
+    }
+  }
+
   let config = options.config || loadFunUserConfig();
   // Mesma conta do bootstrap (`fun/start.js`) e do SQLite (`db/index.js`).
   const { dataDir, lockPath, source } = resolveRuntimeDataPaths({ config });
-  // Falha ANTES de criar/pegar o lock: nunca deixar um lock órfão apontando
-  // para um diretório que o banco não usa.
-  assertRuntimeDataDirAligned({ dataDir });
+
+  // Emite hello antes de initDb() / connectToWhatsApp().
+  emitControl('child:hello', {
+    pid: process.pid,
+    dataDir,
+    startedAt,
+    mode: managed ? 'managed' : 'cli',
+  });
 
   const instanceLock = createInstanceLock(lockPath);
-  instanceLock.acquire();
-
   const releaseLock = () => {
     try {
       instanceLock.release();
@@ -413,15 +472,55 @@ export async function startFunBot(options = {}) {
       // ignore
     }
   };
-  process.once('exit', releaseLock);
-  process.once('SIGINT', () => {
+
+  let stopWorldClockRef = null;
+  let stopLlmKeepAliveRef = null;
+  let stopTuiRef = null;
+  let shutdownHandler = null;
+
+  const onSigInt = () => {
+    if (shutdownHandler) {
+      void shutdownHandler({ reason: 'SIGINT', exitProcess: true });
+      return;
+    }
+    try { closeDb(); } catch {}
     releaseLock();
     process.exit(0);
-  });
-  process.once('SIGTERM', () => {
+  };
+  const onSigTerm = () => {
+    if (shutdownHandler) {
+      void shutdownHandler({ reason: 'SIGTERM', exitProcess: true });
+      return;
+    }
+    try { closeDb(); } catch {}
     releaseLock();
     process.exit(0);
+  };
+  process.once('SIGINT', onSigInt);
+  process.once('SIGTERM', onSigTerm);
+  process.once('exit', () => {
+    try { stopWorldClockRef?.(); } catch {}
+    try { stopLlmKeepAliveRef?.(); } catch {}
+    try { stopTuiRef?.(); } catch {}
+    releaseLock();
   });
+
+  try {
+    emitControl('child:phase', { phase: 'locking' });
+    // Falha ANTES de criar/pegar o lock: nunca deixar um lock órfão apontando
+    // para um diretório que o banco não usa.
+    assertRuntimeDataDirAligned({ dataDir });
+    instanceLock.acquire();
+  } catch (err) {
+    process.removeListener('SIGINT', onSigInt);
+    process.removeListener('SIGTERM', onSigTerm);
+    emitControl('child:error', {
+      code: err?.code || 'BOOT_LOCK_FAILED',
+      message: String(err?.message || err),
+      fatal: true,
+    });
+    throw err;
+  }
 
   // Baileys no console polui o inquirer — só erros
   // Pino em stderr: evita corromper o painel da TUI no stdout (research.md §3)
@@ -431,7 +530,20 @@ export async function startFunBot(options = {}) {
   );
   const logger = baileysLogger;
 
-  await initDb();
+  try {
+    emitControl('child:phase', { phase: 'db-init' });
+    await initDb();
+  } catch (err) {
+    process.removeListener('SIGINT', onSigInt);
+    process.removeListener('SIGTERM', onSigTerm);
+    releaseLock();
+    emitControl('child:error', {
+      code: err?.code || 'DB_INIT_FAILED',
+      message: String(err?.message || err),
+      fatal: true,
+    });
+    throw err;
+  }
   const lidIdentityMigration = createLidIdentityMigrationService({ getLogger: () => logger });
   console.log(`[fun] Banco isolado em: ${dataDir} (origem: ${source})`);
   console.log(
@@ -450,6 +562,7 @@ export async function startFunBot(options = {}) {
   }
 
   // Auto-probing do endpoint Zen / LLM no boot
+  emitControl('child:phase', { phase: 'llm-probe' });
   if (config.zenEnabled === false || process.env.FUN_DISABLE_LIVE_LLM === '1') {
     console.log('[fun] Modo de IA: MODO ECONÔMICO (100% templates estáticos em pt-BR, latência zero)');
   } else {
@@ -506,15 +619,21 @@ export async function startFunBot(options = {}) {
     sendText: sendTextMessage,
     sendImage: sendImageMessage,
     sendSticker: sendStickerMessage,
+    sendVideo: sendVideoMessage,
+    sendAlbumMenu: sendSocialAlbumMenu,
+    sendSocialPhotos,
     sendAudioSticker: sendAudioStickerMessage,
-    dispatchPersonaAutonomousAction: async ({ sock, scopeKey, action, quoteSource, messageKey }) => {
+    dispatchPersonaAutonomousAction: async ({ sock, scopeKey, action, quoteSource, messageKey, mentionUsers }) => {
       const priority = 'flavor';
       const coalesceKey = `persona-autonomy:${scopeKey}`;
       const effectiveQuoteSource = action?.targetQuoteSource || quoteSource;
       const effectiveKey = action?.targetKey || action?.targetMessageKey || messageKey || effectiveQuoteSource?.key;
       const quoted = effectiveQuoteSource?.key ? { quoted: effectiveQuoteSource } : undefined;
       if (action?.type === 'text') {
-        return sendTextMessage(sock, scopeKey, action.text, { priority, coalesceKey, ...(quoted || {}) });
+        const { text, mentions } = await resolvePersonaMentions({
+          sock, groupJid: scopeKey, text: action.text, identityMap: funModule.identityMap, getContactDisplayName, mentionUsers,
+        });
+        return sendTextMessage(sock, scopeKey, text, { priority, coalesceKey, mentions, ...(quoted || {}) });
       }
       if (action?.type === 'sticker' || action?.type === 'sticker_buffer') {
         return sendStickerMessage(sock, scopeKey, action.stickerBuffer, { priority, coalesceKey, ...(quoted || {}) });
@@ -548,7 +667,18 @@ export async function startFunBot(options = {}) {
   }
   let saveCreds = null;
   let dashboardStarted = false;
+  let dashboardServer = null;
   let messagesEnabled = false;
+  let hasSocketOpened = false;
+  let activeQr = false;
+  let shuttingDown = false;
+  let shutdownPromise = null;
+  let waReadyPollTimer = null;
+  let waReadyMaxTimer = null;
+  let snapshotTimer = null;
+  let unregisterBridge = null;
+  let lastWorldTick = null;
+  const worldResultsByKind = new Map();
   /** @type {{ stop: () => void } | null} */
   let worldClockHandle = null;
   let worldTickRunning = false;
@@ -619,22 +749,51 @@ export async function startFunBot(options = {}) {
     return jids.map((jid) => ({
       jid: String(jid),
       name: null, // sem nome amigável aqui — renderer exibe JID truncado
-      memberCount: 0,
+      memberCount: null,
       topCommands: (counters[jid] || []).slice(0, 5),
     }));
   }
 
   const auditBus = createAuditBus({
     maxHistory: Number(config.tuiMaxHistory) || 200,
-    startedAt: Date.now(),
+    startedAt,
+    onEntry: (entry) => emitControl('child:audit', entry),
     sources: {
       getConnection: getConnectionSnapshot,
       getQueues: getQueuesSnapshot,
       getLlm: getLlmSnapshot,
+      getWorld: () => ({
+        enabled: config.worldAutonomous !== false,
+        tickMs: Math.max(15_000, Math.floor(Number(config.worldTickMs) || 45_000)),
+        lastTick: lastWorldTick,
+        resultsByKind: worldResultsByKind,
+      }),
       getDashboard: () => dashboardInfo,
       getGroups: getGroupsSnapshot,
     },
   });
+  const unsubscribeLlmCalls = subscribeLlmCalls(auditBus.recordLlmResult);
+
+  function emitWaState(state, { reason = null, statusCode = null } = {}) {
+    connectionState = state;
+    if (reason !== undefined) connectionLastReason = reason;
+    if (statusCode !== undefined) connectionLastStatusCode = statusCode;
+    emitControl('child:wa', {
+      state: connectionState,
+      reason: connectionLastReason,
+      statusCode: connectionLastStatusCode,
+      reconnect: getConnectionSnapshot().reconnect,
+    });
+  }
+
+  function emitSnapshot() {
+    if (!onControlEvent) return;
+    try {
+      emitControl('child:snapshot', auditBus.buildSnapshot({ funConfig: config }));
+    } catch {
+      // ignore snapshot errors
+    }
+  }
 
   const tuiRenderer = createRenderer({
     audit: renderAuditPanel,
@@ -688,8 +847,25 @@ export async function startFunBot(options = {}) {
           tookMs,
           skipped: result?.reason === 'quiet-hours' || result?.skipped === true,
         };
+        lastWorldTick = {
+          at: tickStartedAt,
+          fired: Number(enriched.fired) || 0,
+          tookMs,
+          skipped: Boolean(enriched.skipped),
+        };
+        if (Array.isArray(enriched.results)) {
+          for (const r of enriched.results) {
+            if (r?.kind) {
+              worldResultsByKind.set(String(r.kind), {
+                ok: r.ok == null ? null : Boolean(r.ok),
+                at: tickStartedAt,
+              });
+            }
+          }
+        }
         try {
           auditBus.recordWorldTick(enriched, tickStartedAt);
+          if (managed) emitSnapshot();
         } catch {
           // erros de auditoria nunca podem derrubar o tick
         }
@@ -729,10 +905,9 @@ export async function startFunBot(options = {}) {
       worldClockHandle = null;
     }
   }
-
-  process.once('exit', () => {
-    stopWorldClock();
-  });
+  stopWorldClockRef = stopWorldClock;
+  stopLlmKeepAliveRef = () => funModule.stopLlmKeepAlive?.();
+  stopTuiRef = () => tui.stop();
 
   /**
    * Dashboard API independente do WhatsApp (QR/ban/logout).
@@ -744,8 +919,9 @@ export async function startFunBot(options = {}) {
       console.log('[fun] Dashboard desligado (dashboardEnabled=false)');
       return;
     }
+    emitControl('child:phase', { phase: 'dashboard' });
     try {
-      await startFunDashboardServer({
+      dashboardServer = await startFunDashboardServer({
         getConfig,
         updateConfig: (next) => {
           config = next;
@@ -798,14 +974,6 @@ export async function startFunBot(options = {}) {
     console.log('[fun] Flavor LLM desligado — só templates estáticos');
   }
 
-  process.once('exit', () => {
-    try {
-      funModule.stopLlmKeepAlive?.();
-    } catch {
-      // ignore
-    }
-  });
-
   const reconnectController = createReconnectController({
     minDelayMs: 3000,
     maxDelayMs: 60_000,
@@ -814,6 +982,23 @@ export async function startFunBot(options = {}) {
     attemptWindowMs: 10 * 60 * 1000,
     maxAttemptsPerWindow: 12,
     cooldownMs: 2 * 60 * 1000,
+    onConnectError: (err) => {
+      const msg = String(err?.message || err);
+      console.error('[fun] Reconexao falhou:', msg);
+      emitControl('child:error', {
+        code: err?.code || 'RECONNECT_FAILED',
+        message: msg,
+        fatal: false,
+      });
+      auditBus.emit({
+        category: 'connection',
+        level: 'error',
+        kind: 'reconnect-error',
+        scope: null,
+        ok: false,
+        detail: { reason: msg },
+      });
+    },
   });
 
   const dedupCache = new Map();
@@ -1075,7 +1260,13 @@ export async function startFunBot(options = {}) {
   }
 
   async function connectToWhatsApp({ isReconnect = false } = {}) {
+    if (shuttingDown) return null;
     const currentGeneration = ++socketGeneration;
+    let socketOpened = false;
+    if (activeQr) {
+      activeQr = false;
+      emitControl('child:qr-clear', { reason: 'rotated' });
+    }
     const { state, saveCreds: persistCreds } = useSqliteAuthState();
     saveCreds = persistCreds;
 
@@ -1085,6 +1276,7 @@ export async function startFunBot(options = {}) {
     // A revisão publicada no repositório do Baileys pode ficar defasada e causar 405.
     const webVersion = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(5_000) });
     const { version } = webVersion.isLatest ? webVersion : await fetchLatestBaileysVersion();
+    if (shuttingDown || currentGeneration !== socketGeneration) return null;
     const sock = makeWASocket({
       version,
       logger: baileysLogger,
@@ -1116,14 +1308,25 @@ export async function startFunBot(options = {}) {
       if (currentGeneration !== socketGeneration) return;
       const { connection, lastDisconnect, qr } = update || {};
 
-      if (qr) {
-        console.log('\n[fun] Escaneie este QR com o WhatsApp do bot de divertimento:\n');
-        qrcode.generate(qr, { small: true });
-        console.log('');
+      if (qr && !shuttingDown) {
+        if (activeQr) {
+          emitControl('child:qr-clear', { reason: 'rotated' });
+        }
+        activeQr = true;
+        emitControl('child:qr', { qr, generation: currentGeneration });
+        if (!managed) {
+          console.log('\n[fun] Escaneie este QR com o WhatsApp do bot de divertimento:\n');
+          qrcode.generate(qr, { small: true });
+          console.log('');
+        }
       }
 
       if (connection === 'connecting') {
-        connectionState = 'connecting';
+        if (!socketOpened && isSocketReady(sock)) {
+          emitWaState('auth-loaded-waiting-open', { reason: 'auth-loaded-waiting-open', statusCode: null });
+        } else {
+          emitWaState('connecting', { reason: null, statusCode: null });
+        }
         if (!isReconnect) {
           console.log('[fun] Conectando…');
         }
@@ -1131,22 +1334,37 @@ export async function startFunBot(options = {}) {
       }
 
       if (connection === 'close') {
+        socketOpened = false;
         const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
         const reasonName = resolveDisconnectReasonName(statusCode);
-        const shouldReconnect = !isLoggedOutDisconnect(statusCode);
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+        const connectionReplaced = statusCode === DisconnectReason.connectionReplaced;
 
         if (currentSocket === sock) currentSocket = null;
+        if (activeQr) {
+          activeQr = false;
+          emitControl('child:qr-clear', {
+            reason: shuttingDown ? 'stopping' : (loggedOut ? 'logged-out' : 'close'),
+          });
+        }
 
-        if (shouldReconnect) {
-          connectionState = 'reconnecting';
-          connectionLastReason = String(reasonName);
-          connectionLastStatusCode = Number(statusCode) || 0;
+        if (shuttingDown) {
+          emitWaState('offline', { reason: 'stopping', statusCode: Number(statusCode) || 0 });
+          return;
+        }
+
+        if (!loggedOut && !connectionReplaced) {
           const scheduleResult = reconnectController.schedule({
             reason: reasonName,
             statusCode: Number(statusCode) || 0,
             connect: async () => {
+              if (shuttingDown) return;
               await connectToWhatsApp({ isReconnect: true });
             },
+          });
+          emitWaState('reconnecting', {
+            reason: String(reasonName),
+            statusCode: Number(statusCode) || 0,
           });
           if (scheduleResult?.scheduled) {
             console.log(
@@ -1161,32 +1379,48 @@ export async function startFunBot(options = {}) {
             ok: false,
             detail: { reason: reasonName, statusCode: Number(statusCode) || 0, delayMs: scheduleResult?.delayMs || null },
           });
+          if (managed) emitSnapshot();
         } else {
-          connectionState = 'logged-out';
-          connectionLastReason = 'logged-out';
           reconnectController.close?.();
-          console.log(
-            '[fun] Desconectado (logged out). Apague data/fun/runtime.db (auth) para reautenticar.'
-          );
-          auditBus.emit({ category: 'connection', level: 'error', kind: 'logged-out', scope: null, ok: false });
+          if (loggedOut) {
+            emitWaState('logged-out', { reason: 'logged-out', statusCode });
+            console.log('[fun] Desconectado (logged out). É preciso parear novamente.');
+            auditBus.emit({ category: 'connection', level: 'error', kind: 'logged-out', scope: null, ok: false });
+          } else {
+            emitWaState('offline', { reason: 'connection-replaced', statusCode });
+            console.log('[fun] Outro cliente assumiu a sessão do WhatsApp. Reconexão automática suspensa.');
+            auditBus.emit({ category: 'connection', level: 'warn', kind: 'connection-replaced', scope: null, ok: false });
+          }
+          if (managed) emitSnapshot();
         }
         return;
       }
 
       if (connection === 'open') {
+        socketOpened = true;
         reconnectController.reset?.();
-        connectionState = 'online';
-        connectionLastReason = null;
-        connectionLastStatusCode = null;
+        if (activeQr) {
+          activeQr = false;
+          emitControl('child:qr-clear', { reason: 'open' });
+        }
+        emitWaState('online', { reason: null, statusCode: null });
         console.log('[fun] Conectado ao WhatsApp.\n');
         messagesEnabled = true;
         funModule.invalidateGroupMembership?.();
         openGate?.signalOpen('connection-open');
         auditBus.emit({ category: 'connection', level: 'ok', kind: 'open', scope: null, ok: true });
+        if (managed) emitSnapshot();
       }
 
-      // Alguns estados multi-device marcam user sem emitir open de novo
+      // Alguns estados multi-device marcam user sem emitir open de novo.
+      // Reporta `auth-loaded-waiting-open` até `connection === 'open'` confirmar sessão online.
       if (isSocketReady(sock)) {
+        if (!socketOpened && connection !== 'open' && connection !== 'close' && connectionState !== 'auth-loaded-waiting-open') {
+          emitWaState('auth-loaded-waiting-open', {
+            reason: 'auth-loaded-waiting-open',
+            statusCode: null,
+          });
+        }
         openGate?.signalOpen('user-ready');
         // Backfill best-effort: nomes de grupo para o dashboard.
         void syncGroupNamesForWhitelist(sock);
@@ -1213,11 +1447,12 @@ export async function startFunBot(options = {}) {
      */
     const groupNameSyncState = { generation: -1, running: false };
     async function syncGroupNamesForWhitelist(activeSocket) {
+      if (shuttingDown || currentGeneration !== socketGeneration) return;
       if (!activeSocket || groupNameSyncState.running) return;
-      if (groupNameSyncState.generation === socketGeneration) return;
+      if (groupNameSyncState.generation === currentGeneration) return;
 
       groupNameSyncState.running = true;
-      groupNameSyncState.generation = socketGeneration;
+      groupNameSyncState.generation = currentGeneration;
       try {
         const whitelist = Array.isArray(config?.groupWhitelistJids)
           ? config.groupWhitelistJids
@@ -1310,6 +1545,7 @@ export async function startFunBot(options = {}) {
     });
 
     sock.ev.on('messages.upsert', ({ messages, type: upsertType }) => {
+      if (shuttingDown) return;
       if (currentGeneration !== socketGeneration) return;
       if (upsertType !== 'notify') return;
       if (!Array.isArray(messages) || messages.length === 0) return;
@@ -1319,6 +1555,8 @@ export async function startFunBot(options = {}) {
         const qJid = extractQueueJid(msg);
         if (msgId && qJid && isDuplicateMessage(msgId, qJid)) continue;
 
+        rememberIncomingStickerAudio(qJid, msgId, msg?.message);
+
         const cmdText = extractCommandText(msg);
         const msgType = extractMessageType(msg);
         const actorJid = extractQueueActorJid(msg, qJid);
@@ -1327,12 +1565,16 @@ export async function startFunBot(options = {}) {
           chatJid: qJid,
           actorJid,
           commandText: cmdText,
+          rawMessage: msg,
+          commandPrefix: config.prefix,
+          stickerStrategy: config.stickerStrategy,
         });
         const enqResult = commandQueue.enqueue({
           key: queueRouting.key,
           serializationKey: queueRouting.serializationKey,
           commandText: cmdText,
           messageType: msgType,
+          requiresHeavyWork: queueRouting.requiresHeavyWork,
           priority: msgType === 'image' || msgType === 'video' || msgType === 'document' ? 'low' : 'high',
           payload: { sock, msg, type: upsertType },
           handler: async () => {
@@ -1366,9 +1608,245 @@ export async function startFunBot(options = {}) {
     return sock;
   }
 
+  function shutdown({ reason = 'shutdown', timeoutMs = 2000, exitProcess = false } = {}) {
+    if (shutdownPromise) return shutdownPromise;
+
+    const shutdownStartedAt = Date.now();
+    shuttingDown = true;
+    messagesEnabled = false;
+
+    shutdownPromise = (async () => {
+      try {
+        openGate?.cancel('stopping');
+      } catch {
+        // ignore
+      }
+      try {
+        reconnectController.close?.({ permanent: true });
+      } catch {
+        // ignore
+      }
+      if (snapshotTimer) {
+        clearInterval(snapshotTimer);
+        snapshotTimer = null;
+      }
+      if (waReadyPollTimer) {
+        clearInterval(waReadyPollTimer);
+        waReadyPollTimer = null;
+      }
+      if (waReadyMaxTimer) {
+        clearTimeout(waReadyMaxTimer);
+        waReadyMaxTimer = null;
+      }
+      try {
+        stopWorldClock();
+      } catch {
+        // ignore
+      }
+      try {
+        funModule.stopLlmKeepAlive?.();
+      } catch {
+        // ignore
+      }
+      try {
+        tui.stop();
+      } catch {
+        // ignore
+      }
+      if (activeQr) {
+        activeQr = false;
+        emitControl('child:qr-clear', { reason: 'stopping' });
+      }
+      emitControl('child:phase', { phase: 'stopping' });
+
+      // Drena filas de comando e saída respeitando teto máximo de 2000ms.
+      const drainCapMs = Math.min(2000, Math.max(0, Number(timeoutMs ?? 2000) || 2000));
+      if (drainCapMs > 0) {
+        await Promise.race([
+          Promise.allSettled([
+            Promise.resolve(commandQueue.onIdle?.()),
+            Promise.resolve(outputQueue.onIdle?.()),
+          ]),
+          new Promise((resolve) => {
+            const t = setTimeout(resolve, drainCapMs);
+            t.unref?.();
+          }),
+        ]);
+      } else {
+        await Promise.allSettled([
+          Promise.resolve(commandQueue.onIdle?.()),
+          Promise.resolve(outputQueue.onIdle?.()),
+        ]);
+      }
+
+      // Fecha servidor HTTP do dashboard (sem esperar indefinidamente por keep-alive).
+      if (dashboardServer) {
+        const srv = dashboardServer;
+        dashboardServer = null;
+        dashboardStarted = false;
+        dashboardInfo = { ...dashboardInfo, started: false };
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 500);
+          timer.unref?.();
+          try {
+            srv.closeAllConnections?.();
+            srv.close(() => {
+              clearTimeout(timer);
+              resolve();
+            });
+          } catch {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      }
+
+      // Fecha socket WA sem logout() para preservar sessão autenticada.
+      if (currentSocket) {
+        const sockToClose = currentSocket;
+        currentSocket = null;
+        socketGeneration += 1;
+        try {
+          sockToClose.end?.(new Error('runtime-shutdown'));
+        } catch {
+          // ignore
+        }
+        try {
+          sockToClose.ws?.close?.();
+        } catch {
+          // ignore
+        }
+      }
+
+      try {
+        closeDb();
+      } catch {
+        // ignore
+      }
+      unsubscribeLlmCalls();
+      releaseLock();
+
+      try {
+        unregisterBridge?.();
+        unregisterBridge = null;
+      } catch {
+        // ignore
+      }
+      process.removeListener('SIGINT', onSigInt);
+      process.removeListener('SIGTERM', onSigTerm);
+
+      await Promise.resolve(emitControl('child:shutdown-ack', {
+        reason,
+        elapsedMs: Date.now() - shutdownStartedAt,
+      }));
+
+      if (exitProcess && options.exitOnShutdown !== false) {
+        process.exit(0);
+      }
+    })();
+
+    return shutdownPromise;
+  }
+
+  shutdownHandler = shutdown;
+
+  async function handleControlCommand(rawCmd) {
+    const validated = validateSupervisorCommand(rawCmd);
+    if (!validated.ok) return;
+    const cmd = validated.value;
+
+    switch (cmd.type) {
+      case 'cmd:shutdown':
+        await shutdown({
+          reason: cmd.payload?.reason || 'cmd:shutdown',
+          timeoutMs: cmd.payload?.timeoutMs ?? 2000,
+          exitProcess: managed && options.exitOnShutdown !== false,
+        });
+        break;
+      case 'cmd:reconnect': {
+        if (shuttingDown) break;
+        try {
+          reconnectController.close?.();
+          reconnectController.reset?.();
+          openGate?.cancel('manual-reconnect');
+          if (currentSocket) {
+            const oldSock = currentSocket;
+            currentSocket = null;
+            socketGeneration += 1;
+            try { oldSock.end?.(new Error('manual-reconnect')); } catch {}
+            try { oldSock.ws?.close?.(); } catch {}
+          }
+          await connectToWhatsApp({ isReconnect: true });
+        } catch (err) {
+          emitControl('child:error', {
+            code: err?.code || 'MANUAL_RECONNECT_FAILED',
+            message: String(err?.message || err),
+            fatal: false,
+          });
+        }
+        break;
+      }
+      case 'cmd:list-groups': {
+        const requestId = cmd.payload?.requestId ?? null;
+        const activeSock = currentSocket;
+        if (!activeSock || typeof activeSock.groupFetchAllParticipating !== 'function') {
+          emitControl('child:groups-list', {
+            requestId,
+            ok: false,
+            groups: [],
+            error: 'WhatsApp socket not connected',
+          });
+          break;
+        }
+        try {
+          const participating = await activeSock.groupFetchAllParticipating();
+          const groups = Object.values(participating || {})
+            .map((g) => ({
+              jid: String(g?.id || ''),
+              name: g?.subject != null ? String(g.subject) : null,
+              memberCount: Array.isArray(g?.participants)
+                ? g.participants.length
+                : (Number.isFinite(Number(g?.size)) ? Number(g.size) : null),
+            }))
+            .filter((g) => g.jid);
+          emitControl('child:groups-list', {
+            requestId,
+            ok: true,
+            groups,
+            error: null,
+          });
+        } catch (err) {
+          emitControl('child:groups-list', {
+            requestId,
+            ok: false,
+            groups: [],
+            error: String(err?.message || err),
+          });
+        }
+        break;
+      }
+      case 'cmd:reload-config':
+        config = loadFunUserConfig();
+        funModule.invalidateGroupMembership?.();
+        if (managed) emitSnapshot();
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (controlBridge && typeof controlBridge.registerHandler === 'function') {
+    unregisterBridge = controlBridge.registerHandler(handleControlCommand);
+  }
+
+  emitControl('child:phase', { phase: 'wa-connecting' });
   console.log('[fun] Iniciando WhatsApp…');
   const sock = await connectToWhatsApp();
-  const openResult = await openGate.wait(sock);
+  const openResult = sock && openGate ? await openGate.wait(sock) : { reason: 'cancelled', cancelled: true };
+
+  if (shuttingDown) {
+    return { config, getSocket: () => currentSocket, funModule, stopWorldClock, tui, auditBus, shutdown };
+  }
 
   if (openResult?.timedOut && !isSocketReady(sock) && !isSocketReady(currentSocket)) {
     console.warn(
@@ -1380,11 +1858,18 @@ export async function startFunBot(options = {}) {
   }
 
   // Pequena folga para group metadata / history
-  await new Promise(r => setTimeout(r, 1500));
+  await new Promise((resolve) => {
+    const t = setTimeout(resolve, 1500);
+    t.unref?.();
+  });
 
-  // Wizard (primeira vez ou --setup) — sempre tenta se whitelist vazia
+  if (shuttingDown) {
+    return { config, getSocket: () => currentSocket, funModule, stopWorldClock, tui, auditBus, shutdown };
+  }
+
+  // Wizard (primeira vez ou --setup) — suprimido em managed mode / skipWizard
   const liveSock = currentSocket || sock;
-  if (!options.skipWizard && shouldRunFunWizard(config, process.argv)) {
+  if (!skipWizard && shouldRunFunWizard(config, process.argv)) {
     console.log('\n========================================');
     console.log('  FUN BOT — setup de grupos');
     console.log('========================================\n');
@@ -1416,39 +1901,51 @@ export async function startFunBot(options = {}) {
     console.warn(
       '[fun] WhatsApp offline (QR/ban/logout). Dashboard API no ar; msgs só após conectar.'
     );
-    const poll = setInterval(() => {
+    waReadyPollTimer = setInterval(() => {
       if (isSocketReady(currentSocket)) {
         messagesEnabled = true;
-        clearInterval(poll);
+        if (waReadyPollTimer) {
+          clearInterval(waReadyPollTimer);
+          waReadyPollTimer = null;
+        }
         console.log('[fun] Sessao WhatsApp pronta — mensagens habilitadas.');
       }
     }, 3000);
+    waReadyPollTimer.unref?.();
     // para o poll se o processo ficar dias no ar sem sessão
-    setTimeout(() => clearInterval(poll), 7 * 24 * 60 * 60 * 1000);
+    waReadyMaxTimer = setTimeout(() => {
+      if (waReadyPollTimer) {
+        clearInterval(waReadyPollTimer);
+        waReadyPollTimer = null;
+      }
+      waReadyMaxTimer = null;
+    }, 7 * 24 * 60 * 60 * 1000);
+    waReadyMaxTimer.unref?.();
   }
   // Eventos do mundo sem “gatilho” de mensagem humana
   startWorldClock();
 
-  // TUI: entra no alternate screen buffer quando TTY + tuiEnabled
+  if (managed && onControlEvent) {
+    snapshotTimer = setInterval(() => {
+      emitSnapshot();
+    }, 2000);
+    snapshotTimer.unref?.();
+  }
+
+  // TUI: entra no alternate screen buffer quando TTY + tuiEnabled (suprimida em managed mode)
   // (QR/wizard já terminaram; agora a tela é do painel)
-  if (config.tuiEnabled !== false && process.stdout.isTTY) {
+  if (!managed && config.tuiEnabled !== false && process.stdout.isTTY) {
     try {
       tui.start();
-      // SIGINT já restaurava o lock; adiciona stop da TUI antes do exit
-      const stopTuiAndExit = () => {
-        try { tui.stop(); } catch { /* ignore */ }
-        releaseLock();
-        process.exit(0);
-      };
-      process.prependOnceListener('SIGINT', stopTuiAndExit);
-      process.prependOnceListener('SIGTERM', stopTuiAndExit);
-      process.once('exit', () => { try { tui.stop(); } catch { /* ignore */ } });
     } catch (err) {
       console.warn('[fun] TUI não iniciou:', String(err?.message || err));
     }
-  } else if (config.tuiEnabled === false) {
+  } else if (!managed && config.tuiEnabled === false) {
     console.log('[fun] TUI desligada (tuiEnabled=false) — fallback plain logs');
   }
+
+  emitControl('child:phase', { phase: 'ready' });
+  if (managed) emitSnapshot();
 
   console.log(
     messagesEnabled
@@ -1456,7 +1953,7 @@ export async function startFunBot(options = {}) {
       : '[fun] API dashboard ativa. Escaneie o QR quando o ban acabar.\n'
   );
 
-  return { config, getSocket: () => currentSocket, funModule, stopWorldClock, tui, auditBus };
+  return { config, getSocket: () => currentSocket, funModule, stopWorldClock, tui, auditBus, shutdown };
 }
 
 export function scheduleWorldClockTimers({

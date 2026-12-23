@@ -1537,6 +1537,48 @@ export function writeToDisk() {
   flushConversationEventBuffer({ force: true, reason: 'writeToDisk' });
 }
 
+/**
+ * Fecha a conexão SQLite de forma idempotente:
+ * 1. Cancela o timer periódico de flush;
+ * 2. Faz flush forçado do buffer de eventos;
+ * 3. Fecha o handle better-sqlite3 e limpa o contexto compartilhado.
+ *
+ * @returns {boolean} true se fechou uma conexão aberta; false se já estava fechado.
+ */
+export function closeDb() {
+  if (eventFlushTimer) {
+    clearInterval(eventFlushTimer);
+    eventFlushTimer = null;
+  }
+
+  if (!db) {
+    return false;
+  }
+
+  try {
+    if (db.open !== false && eventInsertTx) {
+      flushConversationEventBuffer({ force: true, reason: 'closeDb' });
+    }
+  } catch {
+    // best-effort flush durante encerramento
+  }
+
+  try {
+    if (db.open !== false) {
+      db.close();
+    }
+  } finally {
+    db = null;
+    stmts = {};
+    eventInsertTx = null;
+    dynamicStatementCache.clear();
+    setDbContext(null, {});
+    registerFlushForRead(() => {});
+  }
+
+  return true;
+}
+
 // ─── Session Repository ───────────────────────────────────────────────────────
 // Delegated to db/sessionRepository.js — re-exported here to preserve the
 // existing import contract for all consumers of db/index.js.

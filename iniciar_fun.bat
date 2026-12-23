@@ -169,15 +169,17 @@ echo.
 echo ============================================================
 echo                      MENU PRINCIPAL
 echo ============================================================
+echo  [0] Abrir Central Desktop (Interface Grafica)
 echo  [1] Iniciar Fun Bot (Terminal com QR Code)
 echo  [2] Iniciar Fun Bot + Dashboard Web 3D (Next.js)
 echo  [3] Reconfigurar Opcoes (Setup Wizard)
 echo  [4] Diagnostico do Sistema (Doctor)
 echo  [5] Sair
 echo ============================================================
-set /p "CHOICE=Escolha uma opcao (1-5) [padrao: 1]: "
+set /p "CHOICE=Escolha uma opcao (0-5) [padrao: 0]: "
 
-if "%CHOICE%"=="" set "CHOICE=1"
+if "%CHOICE%"=="" set "CHOICE=0"
+if "%CHOICE%"=="0" goto :start_desktop
 if "%CHOICE%"=="1" goto :start_bot_only
 if "%CHOICE%"=="2" goto :start_with_dashboard
 if "%CHOICE%"=="3" goto :reconfig
@@ -186,6 +188,38 @@ if "%CHOICE%"=="5" goto :end_ok
 
 echo Opcao invalida. Tente novamente.
 goto :menu
+
+:: ============================================================
+::  ACAO: Central Desktop (Electron)
+:: ============================================================
+:start_desktop
+set "DESKTOP_DIR=%PROJECT_DIR%\fun_desktop"
+if not exist "%DESKTOP_DIR%\node_modules\electron" (
+  echo.
+  echo Instalando dependencias da Central Desktop (fun_desktop)...
+  pushd "%PROJECT_DIR%"
+  call npm --prefix "%DESKTOP_DIR%" install
+  set "DESKTOP_INSTALL_RES=!errorlevel!"
+  popd
+  if !DESKTOP_INSTALL_RES! neq 0 (
+    echo   ERRO: Falha ao instalar dependencias de fun_desktop.
+    goto :fatal
+  )
+)
+
+echo.
+echo Abrindo Central Desktop do Fun Bot...
+if exist "%PROJECT_DIR%\Abrir_Central_Fun.vbs" (
+  start "" wscript.exe "%PROJECT_DIR%\Abrir_Central_Fun.vbs"
+  goto :end_ok
+)
+
+pushd "%PROJECT_DIR%"
+call node fun/console/index.js
+set "DESKTOP_RUN_RES=!errorlevel!"
+popd
+if !DESKTOP_RUN_RES! neq 0 goto :fatal
+goto :end_ok
 
 :: ============================================================
 ::  ACAO: Diagnostico (Doctor)
@@ -238,7 +272,7 @@ echo ============================================================
 echo.
 
 pushd "%PROJECT_DIR%"
-call node fun/start.js
+call node fun/start.js --cli
 set "RUN_RESULT=!errorlevel!"
 popd
 
@@ -246,7 +280,9 @@ if !RUN_RESULT! equ 0 goto :end_ok
 
 echo.
 echo O bot foi encerrado com codigo de erro: !RUN_RESULT!
-goto :end
+echo.
+pause
+exit /b 1
 
 :end_ok
 echo.
@@ -262,6 +298,9 @@ echo ============================================================
 echo  EXECUCAO INTERROMPIDA
 echo  Corrija o problema acima e execute este arquivo novamente.
 echo ============================================================
+echo.
+pause
+exit /b 1
 
 :end
 echo.

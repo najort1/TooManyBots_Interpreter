@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+  />
+  <title>Central Fun</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Barra superior nativa integrada (Windows TitleBarOverlay) -->
+    <header class="titlebar" role="banner">
+      <div class="titlebar-brand">
+        <img src="../assets/icon.svg" alt="" class="brand-icon" aria-hidden="true" />
+        <span class="brand-title">Central Fun</span>
+        <span id="demo-title-badge" class="badge badge-amber hidden">DEMO</span>
+      </div>
+
+      <div class="titlebar-status" aria-label="Estado em tempo real">
+        <div class="status-pill-group">
+          <span class="status-pill-label">Bot</span>
+          <span id="pill-bot-state" class="status-pill status-neutral">Parado</span>
+        </div>
+        <div class="status-pill-group">
+          <span class="status-pill-label">WhatsApp</span>
+          <span id="pill-wa-state" class="status-pill status-neutral">Desconectado</span>
+        </div>
+        <span id="last-updated-label" class="titlebar-timestamp" title="Horário da última atualização">—</span>
+      </div>
+
+      <div class="titlebar-actions">
+        <button id="btn-primary-action" type="button" class="btn btn-primary btn-sm">
+          Iniciar Bot
+        </button>
+        <button id="btn-stop-bot" type="button" class="btn btn-danger-ghost btn-sm hidden">
+          Parar Bot
+        </button>
+      </div>
+    </header>
+
+    <!-- Banner explícito de Modo Demonstração -->
+    <div id="demo-banner" class="demo-banner hidden" role="region" aria-label="Controles do modo demonstração">
+      <div class="demo-banner-info">
+        <span class="demo-dot" aria-hidden="true"></span>
+        <strong>MODO DEMONSTRAÇÃO</strong>
+        <span>— dados simulados (nenhum dado real do WhatsApp ou arquivo local é usado)</span>
+      </div>
+      <div id="demo-controls" class="demo-controls" role="group" aria-label="Simular cenários">
+        <button type="button" class="btn btn-xs btn-ghost" data-demo-scenario="qr-a">QR A</button>
+        <button type="button" class="btn btn-xs btn-ghost" data-demo-scenario="qr-b">QR B</button>
+        <button type="button" class="btn btn-xs btn-ghost" data-demo-scenario="online">Conectar</button>
+        <button type="button" class="btn btn-xs btn-ghost" data-demo-scenario="activity-burst">Rajada de atividade</button>
+        <button type="button" class="btn btn-xs btn-ghost" data-demo-scenario="reconnecting">Reconectar</button>
+        <button type="button" class="btn btn-xs btn-ghost" data-demo-scenario="logged-out">Desvincular</button>
+        <button type="button" class="btn btn-xs btn-ghost" data-demo-scenario="crash">Crash</button>
+        <button type="button" class="btn btn-xs btn-ghost" data-demo-scenario="stop">Parar</button>
+      </div>
+    </div>
+
+    <!-- Corpo principal: Sidebar + Área de Conteúdo -->
+    <div class="workspace">
+      <aside class="sidebar" aria-label="Navegação principal">
+        <nav class="sidebar-nav">
+          <button
+            type="button"
+            class="nav-item active"
+            data-nav="overview"
+            aria-current="page"
+          >
+            <span class="nav-icon" data-icon="dashboard" aria-hidden="true"></span>
+            <span class="nav-text">Painel ao Vivo</span>
+          </button>
+
+          <button
+            type="button"
+            class="nav-item"
+            data-nav="activity"
+          >
+            <span class="nav-icon" data-icon="terminal" aria-hidden="true"></span>
+            <span class="nav-text">Atividade ao Vivo</span>
+            <span id="nav-audit-badge" class="nav-badge hidden">0</span>
+          </button>
+
+          <button
+            type="button"
+            class="nav-item"
+            data-nav="config"
+          >
+            <span class="nav-icon" data-icon="sliders" aria-hidden="true"></span>
+            <span class="nav-text">Configuração</span>
+            <span id="nav-config-dot" class="nav-alert-dot hidden" title="Configuração inicial pendente"></span>
+          </button>
+
+          <button
+            type="button"
+            class="nav-item"
+            data-nav="diagnostics"
+          >
+            <span class="nav-icon" data-icon="shield" aria-hidden="true"></span>
+            <span class="nav-text">Diagnóstico</span>
+          </button>
+        </nav>
+
+        <!-- Atalho de Onboarding quando pendente -->
+        <div id="sidebar-onboarding-card" class="sidebar-callout hidden">
+          <div class="sidebar-callout-title">Configuração pendente</div>
+          <p id="sidebar-onboarding-desc" class="sidebar-callout-desc">
+            Finalize a configuração inicial para conectar o bot aos seus grupos.
+          </p>
+          <button id="btn-sidebar-wizard" type="button" class="btn btn-primary btn-sm btn-full">
+            Abrir Assistente
+          </button>
+        </div>
+
+        <div class="sidebar-footer">
+          <div id="sidebar-phase-row" class="sidebar-meta-row">
+            <span class="meta-label">Fase</span>
+            <span id="sidebar-phase-val" class="meta-value monospace">idle</span>
+          </div>
+          <div class="sidebar-meta-row">
+            <span class="meta-label">PID</span>
+            <span id="sidebar-pid-val" class="meta-value monospace">—</span>
+          </div>
+          <button id="btn-sidebar-dashboard" type="button" class="btn btn-ghost btn-sm btn-full hidden">
+            Abrir Dashboard 3D
+          </button>
+        </div>
+      </aside>
+
+      <main id="main-content" class="main-content" tabindex="-1">
+        <!-- As views são renderizadas dinamicamente pelos componentes -->
+      </main>
+    </div>
+
+    <!-- Região ARIA Live para anúncios de mudança de estado (acessibilidade) -->
+    <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Toast de feedback discreto -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <!-- Container de Modal acessível -->
+    <div id="modal-backdrop" class="modal-backdrop hidden" role="presentation">
+      <div
+        id="modal-dialog"
+        class="modal-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="modal-title"
+        aria-describedby="modal-desc"
+        tabindex="-1"
+      >
+        <div class="modal-header">
+          <h2 id="modal-title" class="modal-title"></h2>
+          <button id="modal-close-x" type="button" class="btn-icon" aria-label="Fechar janela">×</button>
+        </div>
+        <div id="modal-body" class="modal-body">
+          <p id="modal-desc" class="modal-desc"></p>
+          <div id="modal-extra"></div>
+        </div>
+        <div id="modal-footer" class="modal-footer"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

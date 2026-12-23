@@ -25,10 +25,6 @@ import { fileURLToPath } from 'url';
 import { loadEnv } from './env.js';
 import { FUN_DEFAULT_DATA_DIR, readConfiguredDataDir, resolveEffectiveDataDir } from './config.js';
 
-// Inicializa variáveis de ambiente do .env de forma segura (antes de tudo que
-// lê process.env, inclusive o override de config abaixo).
-loadEnv();
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
@@ -84,20 +80,148 @@ export function ensureFunAssetDirs(funDir = __dirname) {
 }
 
 /**
- * Entrypoint CLI do `npm run fun`. Separado do módulo para que importar este
- * arquivo (ex.: testes do resolvedor) nunca inicie o bot nem toque no banco.
+ * Resolve o modo de inicialização do processo `fun/start.js`.
+ * Função pura: sem leitura direta de `process.argv`, `process.env` ou `process.stdout`.
+ *
+ * Precedência:
+ *   1. `--managed` ou `FUN_MANAGED=1` -> `'managed'`
+ *   2. `--cli` / `--headless` / `--no-console` / `--tui` / `--setup` / `--wizard`
+ *      ou `FUN_NO_CONSOLE=1` / `FUN_CLI=1` -> `'cli'`
+ *   3. `--console` / `--desktop` -> `'console'`
+ *   4. `FUN_LAUNCH_MODE` explícito (`managed` | `console` | `cli`)
+ *   5. Quando `isTTY === true` e `env.CI !== 'true'` -> `'console'`
+ *   6. Caso contrário (`!isTTY` ou `CI === 'true'`) -> `'cli'`
+ *
+ * @param {string[]} [argv]
+ * @param {Record<string, string | undefined>} [env]
+ * @param {boolean} [isTTY]
+ * @returns {'managed' | 'console' | 'cli'}
  */
-export async function main() {
+export function resolveLaunchMode(
+  argv = process.argv,
+  env = process.env,
+  isTTY = Boolean(process.stdout?.isTTY)
+) {
+  const args = Array.isArray(argv) ? argv.map((a) => String(a || '').trim()) : [];
+  const envObj = env && typeof env === 'object' ? env : {};
+  const tty = Boolean(isTTY);
+
+  if (args.includes('--managed') || envObj.FUN_MANAGED === '1') {
+    return 'managed';
+  }
+
+  if (
+    args.includes('--cli') ||
+    args.includes('--headless') ||
+    args.includes('--no-console') ||
+    args.includes('--tui') ||
+    args.includes('--setup') ||
+    args.includes('--wizard') ||
+    envObj.FUN_NO_CONSOLE === '1' ||
+    envObj.FUN_CLI === '1'
+  ) {
+    return 'cli';
+  }
+
+  if (args.includes('--console') || args.includes('--desktop')) {
+    return 'console';
+  }
+
+  const explicitMode = String(envObj.FUN_LAUNCH_MODE || '').trim().toLowerCase();
+  if (explicitMode === 'managed') return 'managed';
+  if (explicitMode === 'console') return 'console';
+  if (explicitMode === 'cli') return 'cli';
+
+  if (tty && envObj.CI !== 'true') {
+    return 'console';
+  }
+
+  return 'cli';
+}
+
+/**
+ * Entrypoint CLI/Console/Managed do `npm run fun`. Separado do módulo para que
+ * importar este arquivo (ex.: testes do resolvedor) nunca inicie o bot nem toque no banco.
+ */
+export async function main(argv = process.argv, env = process.env) {
+  const mode = resolveLaunchMode(argv, env, Boolean(process.stdout?.isTTY));
+
+  if (mode === 'console') {
+    // Console local é carregado ANTES de runtime.js, db/* e .env para não poluir
+    // o processo pai/Electron com segredos do .env (evita herança obsoleta no filho).
+    const consoleMod = await import('./console/index.js');
+    const launch = consoleMod.startFunConsole || consoleMod.main || consoleMod.default;
+    if (typeof launch !== 'function') {
+      throw new Error('[fun] Módulo ./console/index.js não exporta função de inicialização.');
+    }
+    const result = await launch({ argv, env });
+    if (result && typeof result.exitCode === 'number' && result.exitCode !== 0) {
+      process.exitCode = result.exitCode;
+    }
+    return result;
+  }
+
+  // Carrega .env somente nos modos 'cli' e 'managed' para que o console/Electron
+  // nunca congele segredos antigos em process.env entre rotações/remoções via UI.
+  const customEnvPath = String(env?.FUN_ENV_PATH || process.env.FUN_ENV_PATH || '').trim();
+  loadEnv(customEnvPath ? { paths: [path.resolve(customEnvPath)] } : undefined);
+
   // OBRIGATÓRIO: data dir isolado ANTES de importar db/* (DATA_DIR é fixado no
   // load do módulo) e antes de importar o runtime (lock/dashboard/SQLite).
-  const { dataDir, source } = resolveBootstrapDataDir(process.env);
+  const { dataDir, source } = resolveBootstrapDataDir(env);
   process.env.TMB_DATA_DIR = dataDir;
   fs.mkdirSync(dataDir, { recursive: true });
-  if (source === 'default' && !fs.existsSync(resolveFunUserConfigPath(process.env))) {
+  if (source === 'default' && !fs.existsSync(resolveFunUserConfigPath(env))) {
     console.info('[fun] data dir padrão:', dataDir);
   }
 
   ensureFunAssetDirs();
+
+  if (mode === 'managed') {
+    if (typeof process.send !== 'function') {
+      throw new Error('[fun] Modo managed requer canal IPC (process.send indisponível).');
+    }
+
+    const { createControlBridge, createSupervisorCommand } = await import('./runtimeControl.js');
+    const controlBridge = createControlBridge();
+
+    const onIpcMessage = (msg) => {
+      controlBridge.dispatch(msg);
+    };
+    const onIpcDisconnect = () => {
+      controlBridge.dispatch(
+        createSupervisorCommand('cmd:shutdown', { reason: 'ipc-disconnect', timeoutMs: 2000 })
+      );
+    };
+
+    process.on('message', onIpcMessage);
+    process.once('disconnect', onIpcDisconnect);
+
+    const onControlEvent = (msg) => {
+      if (typeof process.send !== 'function' || process.connected === false) return undefined;
+      return new Promise((resolve) => {
+        try {
+          process.send(msg, undefined, undefined, () => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    };
+
+    const { startFunBot } = await import('./runtime.js');
+    try {
+      return await startFunBot({
+        managed: true,
+        skipWizard: true,
+        onControlEvent,
+        controlBridge,
+      });
+    } catch (err) {
+      process.removeListener('message', onIpcMessage);
+      process.removeListener('disconnect', onIpcDisconnect);
+      throw err;
+    }
+  }
 
   const { startFunBot } = await import('./runtime.js');
   return startFunBot();
