@@ -19,6 +19,8 @@ import { proto } from 'baileys';
 import sharp from 'sharp';
 
 import { parseFunCommand } from '../fun/index.js';
+import { createSocialMediaService } from '../fun/services/socialMediaService.js';
+import { measureWebpAnimationDuration } from '../fun/utils/stickerConvert.js';
 import { FUN_COMMANDS } from '../fun/constants.js';
 import { COMMAND_CATALOG, getDefaultDisabledCommandIds } from '../fun/commands/catalog.js';
 import {
@@ -32,12 +34,7 @@ import {
   measureOggOpusDuration,
 } from '../fun/utils/videoAudioTrack.js';
 import {
-  AUDIO_STICKER_AUDIO_FIELD,
-  AUDIO_STICKER_AUDIO_TAG,
-  AUDIO_STICKER_FIELD,
-  AUDIO_STICKER_TAG,
   buildAudioStickerMessage,
-  patchAudioStickerEncoding,
   stripAudioQuoteContext,
 } from '../utils/audioSticker.js';
 import { sendAudioStickerMessage } from '../engine/sender.js';
@@ -45,6 +42,8 @@ import { resolveFfmpegBinary } from '../utils/ffmpegBinary.js';
 
 const ffmpeg = (await resolveFfmpegBinary({})).path || '';
 const skipNoFfmpeg = ffmpeg ? false : 'ffmpeg indisponível neste ambiente';
+const AUDIO_STICKER_FIELD = 134;
+const AUDIO_STICKER_AUDIO_FIELD = 26;
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -251,6 +250,48 @@ test('extractAudioTrack: vídeo com som vira OGG/Opus com duração', { skip: sk
   assert.equal(track.truncated, false);
 });
 
+test('mídia social oferece só áudio audível do mesmo download e respeita a duração real da animação', { skip: skipNoFfmpeg }, async () => {
+  for (const scenario of [
+    { withAudio: true, seconds: 0.8, expectAudio: true },
+    { withAudio: false, seconds: 0.8, expectAudio: false },
+    { withAudio: true, silent: true, seconds: 0.8, expectAudio: false },
+  ]) {
+    const video = makeTestVideo(scenario);
+    const dirs = [];
+    const service = createSocialMediaService({
+      resolveFfmpeg: async () => ({ path: ffmpeg }),
+      runProcess: async (bin, args, { dir, timeoutMs }) => {
+        if (bin === ffmpeg) {
+          assert.equal(args[args.indexOf('-protocol_whitelist') + 1], 'file');
+          execFileSync(bin, args, { cwd: dir, stdio: 'ignore', timeout: timeoutMs });
+        } else {
+          dirs.push(dir);
+          const formats = args[args.indexOf('--format') + 1];
+          assert.match(formats, /^b\[ext=mp4\].*\+ba\[ext=m4a\].*\/bv\[ext=mp4\]/u);
+          assert.equal(args[args.indexOf('--max-filesize') + 1], String(12 * 1024 * 1024));
+          fs.writeFileSync(path.join(dir, 'source.mp4'), video);
+        }
+        return { ok: true };
+      },
+    });
+    const result = await service.fetchMedia({
+      platform: 'youtube', url: 'https://youtu.be/YE7VzlLtp-4', asSticker: true, offerAudio: true,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(dirs.length, 1);
+    assert.equal(fs.existsSync(dirs[0]), false);
+    assert.equal(Boolean(result.audio), scenario.expectAudio);
+    if (result.audio) {
+      const animationSeconds = measureWebpAnimationDuration(result.buffer);
+      const audioSeconds = measureOggOpusDuration(result.audio.buffer);
+      assert.equal(result.audio.mimetype, 'audio/ogg; codecs=opus');
+      assert.equal(result.audio.ptt, false);
+      assert.ok(animationSeconds >= 0.5 && animationSeconds < 1);
+      assert.ok(audioSeconds >= 0.5 && audioSeconds <= animationSeconds + 0.02);
+    }
+  }
+});
+
 test('extractAudioTrack: corta em maxSeconds e sinaliza truncamento', { skip: skipNoFfmpeg }, async () => {
   const video = makeTestVideo({ withAudio: true, seconds: 5 });
   const track = await extractAudioTrack(video, { mimeType: 'video/mp4', maxSeconds: 2 });
@@ -335,31 +376,15 @@ test('extractQuotedAudioMessage: áudio citado é encontrado (inclusive em wrapp
   assert.equal(extractQuotedAudioMessage(null), null);
 });
 
-// ── proto: patch dos campos 1074 / 210 ────────────────────────────────────
+// ── proto: campos 1074 / 210 ──────────────────────────────────────────────
 
-test('patchAudioStickerEncoding: idempotente e não altera figurinha comum', () => {
-  // tags 1074/210 são (campo << 3 | wire 2): 134 e 26
-  assert.equal(AUDIO_STICKER_TAG, 1074);
-  assert.equal(AUDIO_STICKER_TAG >> 3, AUDIO_STICKER_FIELD);
-  assert.equal(AUDIO_STICKER_TAG & 7, 2);
-  assert.equal(AUDIO_STICKER_AUDIO_TAG, 210);
-  assert.equal(AUDIO_STICKER_AUDIO_TAG >> 3, AUDIO_STICKER_AUDIO_FIELD);
-  assert.equal(AUDIO_STICKER_AUDIO_TAG & 7, 2);
-
-  const first = patchAudioStickerEncoding(proto.Message);
-  assert.equal(first.patched, 2);
-  const second = patchAudioStickerEncoding(proto.Message);
-  assert.equal(second.patched, 0);
-
-  // figurinha sem áudio continua saindo só com stickerMessage (campo 26)
+test('encode: figurinha sem áudio contém apenas stickerMessage no topo', () => {
   const plain = makePreparedSticker();
   const bytes = proto.Message.encode(plain).finish();
   assert.deepEqual(scanFields(bytes).map((f) => f.fieldNo), [26]);
 });
 
 test('buildAudioStickerMessage + encode: áudio viaja em audioStickerMessage (1074)', () => {
-  patchAudioStickerEncoding(proto.Message);
-
   const prepared = makePreparedSticker();
   const audio = makeAudioMessage({
     contextInfo: { stanzaId: 'quote-da-citacao', participant: '5511888@s.whatsapp.net' },
@@ -371,13 +396,14 @@ test('buildAudioStickerMessage + encode: áudio viaja em audioStickerMessage (10
     messageSecret: Buffer.alloc(32, 1),
   });
 
-  assert.equal(prepared.stickerMessage.width, 256);
-  assert.equal(prepared.stickerMessage.height, 256);
+  assert.equal(prepared.stickerMessage.width, 512);
+  assert.equal(prepared.stickerMessage.height, 512);
   assert.equal(prepared.stickerMessage.isAnimated, true);
 
   const bytes = proto.Message.encode(message).finish();
   const topFields = scanFields(bytes).map((f) => f.fieldNo);
-  assert.ok(topFields.includes(AUDIO_STICKER_FIELD), `campo ${AUDIO_STICKER_FIELD} ausente: ${topFields}`);
+  assert.equal(topFields.filter((field) => field === AUDIO_STICKER_FIELD).length, 1);
+  assert.ok(!topFields.includes(26), 'stickerMessage entra no wire apenas dentro do wrapper');
 
   const futureProof = fieldData(bytes, AUDIO_STICKER_FIELD);
   assert.ok(futureProof, 'audioStickerMessage sem conteúdo');
@@ -388,6 +414,7 @@ test('buildAudioStickerMessage + encode: áudio viaja em audioStickerMessage (10
   const innerSticker = fieldData(innerMessage, 26);
   assert.ok(innerSticker, 'stickerMessage ausente dentro do audioStickerMessage');
 
+  assert.equal(scanFields(innerSticker).filter(({ fieldNo }) => fieldNo === AUDIO_STICKER_AUDIO_FIELD).length, 1);
   const innerAudio = fieldData(innerSticker, AUDIO_STICKER_AUDIO_FIELD);
   assert.ok(innerAudio, `audioMessage (campo ${AUDIO_STICKER_AUDIO_FIELD}) ausente`);
 
@@ -489,13 +516,13 @@ test('handleFigAudioCommand: vídeo com som vira figurinha com o áudio do víde
   assert.equal(calls[0].payload.audio.buffer, ogg);
   assert.equal(calls[0].payload.audio.seconds, 4);
   assert.equal(calls[0].payload.isAnimated, true);
-  assert.equal(calls[0].payload.width, 256);
-  assert.equal(calls[0].payload.height, 256);
-
   const sticker = calls[0].payload.stickerBuffer;
   assert.ok(Buffer.isBuffer(sticker));
   assert.equal(sticker.toString('ascii', 0, 4), 'RIFF');
   assert.equal(sticker.toString('ascii', 8, 12), 'WEBP');
+  const dimensions = await sharp(sticker, { animated: true }).metadata();
+  assert.equal(dimensions.width, 512);
+  assert.equal(dimensions.pageHeight, 512);
 });
 
 test('handleFigAudioCommand: foto respondendo um áudio reaproveita o áudio citado', async () => {
@@ -713,6 +740,7 @@ test('sendAudioStickerMessage: sobe a trilha do vídeo e envia o audio sticker',
 
   // o que foi de fato para o relay é o que os campos 1074/210 codificam
   const bytes = proto.Message.encode(message).finish();
+  assert.equal(scanFields(bytes).filter(({ fieldNo }) => fieldNo === AUDIO_STICKER_FIELD).length, 1);
   const futureProof = fieldData(bytes, AUDIO_STICKER_FIELD);
   assert.ok(futureProof, 'mensagem relayada sem audioStickerMessage');
   const innerSticker = fieldData(fieldData(futureProof, 1), 26);

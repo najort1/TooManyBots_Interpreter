@@ -178,12 +178,51 @@ test('imageGenerationService: /gerar usa o modelo Zen principal e reaproveita en
   assert.equal(out.buffer.toString(), 'png-bytes-here');
   assert.equal(out.url, '');
   assert.equal(out.format, 'b64_json');
-  assert.equal(request.url, 'http://localhost:20128/v1/images/generations?response_format=binary');
+  assert.equal(request.url, 'http://localhost:20128/v1/images/generations');
   assert.equal(request.options.headers.Authorization, 'Bearer zen-test-key');
   assert.deepEqual(JSON.parse(request.options.body), {
     prompt: 'dragao roxo',
     model: 'ag/gemini-3.1-flash-image',
-    size: '1K',
+    n: 1, size: 'auto', quality: 'auto', background: 'auto',
+    image_detail: 'high', output_format: 'png', watermark: true, prompt_extend: true,
+  });
+});
+
+test('imageGenerationService: envia requisição local sem autenticação nem tamanho quando configurado', async () => {
+  const config = resolveFunConfig({
+    zenApiKey: 'zen-test-key',
+    geminiApiKey: 'gemini-test-key',
+    imageGenAuthEnabled: false,
+    imageGenApiKey: '',
+    imageGenBaseUrl: 'http://localhost:3400/v1',
+    imageGenModel: 'image-gen',
+    imageGenSize: '',
+  });
+  let request;
+  const service = makeService({
+    repository: makeMemoryRepo(),
+    getConfig: () => resolveFunConfig(config),
+    fetchImpl: async (url, options) => {
+      request = { url, options };
+      return jsonResponse({ data: [{ b64_json: Buffer.from('local-image-bytes').toString('base64') }] });
+    },
+  });
+
+  const out = await service.generateImage({
+    scopeKey: uniqueGroup(),
+    userJid: uniqueJid('12'),
+    prompt: 'pato de borracha',
+  });
+
+  assert.equal(config.imageGenApiKey, '');
+  assert.equal(out.ok, true);
+  assert.equal(out.buffer.toString(), 'local-image-bytes');
+  assert.equal(request.url, 'http://localhost:3400/v1/images/generations');
+  assert.equal(Object.hasOwn(request.options.headers, 'Authorization'), false);
+  assert.deepEqual(JSON.parse(request.options.body), {
+    prompt: 'pato de borracha',
+    model: 'image-gen',
+    response_format: 'b64_json',
   });
 });
 
@@ -209,7 +248,7 @@ test('imageGenerationService: usa retorno binário do Zen quando b64_json chega 
   assert.equal(out.buffer.toString(), 'zen-binary-image');
   assert.equal(out.format, 'binary');
   assert.equal(requests.length, 2);
-  assert.match(requests[1].url, /\/images\/generations\?response_format=binary$/);
+  assert.equal(requests[1].url, 'http://localhost:20128/v1/images/generations');
   assert.equal(JSON.parse(requests[1].options.body).response_format, undefined);
 });
 

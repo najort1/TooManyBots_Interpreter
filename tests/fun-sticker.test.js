@@ -32,6 +32,26 @@ test('parseFunCommand: fig aliases', () => {
   assert.equal(parseFunCommand('/s', '/').command, FUN_COMMANDS.STICKER);
 });
 
+test('figurinha animada recorre à passada compacta sem alterar a tela de 512 px', async () => {
+  const passes = [];
+  const fitted = Buffer.from('RIFF....WEBP');
+  const result = await convertToSticker(Buffer.from('video de teste'), {
+    messageType: 'video',
+    mimeType: 'video/mp4',
+    runFfmpegImpl: async (args) => {
+      passes.push({
+        filters: args[args.indexOf('-vf') + 1],
+        length: args[args.indexOf('-t') + 1],
+        quality: args[args.indexOf('-quality') + 1],
+      });
+      fs.writeFileSync(args.at(-1), passes.length === 3 ? fitted : Buffer.alloc(900 * 1024 + 1));
+    },
+  });
+  assert.deepEqual(result, { buffer: fitted, animated: true });
+  assert.deepEqual(passes.map(({ length, quality }) => [length, quality]), [['6', '55'], ['4', '40'], ['4', '30']]);
+  assert.match(passes[2].filters, /scale=320:320.*pad=512:512.*fps=8/u);
+});
+
 test('media type helpers', () => {
   assert.equal(isStickerMediaType('image', 'image/jpeg'), true);
   assert.equal(isStickerMediaType('video', 'video/mp4'), true);
