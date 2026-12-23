@@ -116,7 +116,8 @@ test('REGRESSAO identidade: loadGroupIdentity aprende lid→pn via campo phoneNu
   assert.equal(identityMap.getPn(lid), pn, 'phoneNumber fica disponível só como alias de migração');
   assert.equal(identityMap.resolve('333333333333333@lid'), '333333333333333@lid');
   assert.equal(identityMap.getPn('333333333333333@lid'), '5581977776666@s.whatsapp.net');
-  assert.equal(identityMap.resolve('281350775005409'), lid, 'número cru também resolve para o LID');
+  assert.equal(identityMap.resolve('281350775005409'), '', 'número cru não identifica um domínio');
+  assert.equal(identityMap.resolve('281350775005409@s.whatsapp.net'), '281350775005409@s.whatsapp.net');
 });
 
 test('REGRESSAO identidade: contato Baileys resolve LID, PN e nome do participante mencionado', () => {
@@ -137,13 +138,17 @@ test('REGRESSAO identidade: contato Baileys resolve LID, PN e nome do participan
 
 test('detectTrigger: @marcação via identityMap (LID→SID)', () => {
   const { svc, botJ, identityMap } = setup();
-  const lidJid = '999999999999999@s.whatsapp.net';
+  const lidJid = '999999999999999@lid';
   identityMap.remember(lidJid, botJ);
   const r = svc.detectTrigger({ text: 'eai', mentionedJids: [lidJid], botJid: botJ, identityMap });
   assert.equal(r.atMention, true);
 
   const r2 = svc.detectTrigger({ text: 'eai', mentionedJids: ['111@s.whatsapp.net'], botJid: botJ, identityMap });
   assert.equal(r2.atMention, false);
+  const sameDigitsOtherDomain = svc.detectTrigger({
+    text: 'eai', mentionedJids: ['999999999999999@s.whatsapp.net'], botJid: botJ, identityMap,
+  });
+  assert.equal(sameDigitsOtherDomain.atMention, false);
 });
 
 test('tryRespond: feature desligada no grupo → silencia', async () => {
@@ -591,13 +596,13 @@ test('REGRESSAO persona: menção LID chega ao prompt com o NOME da pessoa, não
   }
 });
 
-test('REGRESSAO persona: usa nome persistido no alias LID quando a menção chega como @s.whatsapp.net opaco', async () => {
+test('REGRESSAO persona: usa nome persistido quando a menção chega como LID', async () => {
   const previous = process.env.FUN_DISABLE_LIVE_LLM;
   delete process.env.FUN_DISABLE_LIVE_LLM;
   try {
     let request = null;
     const memberLid = '281350775005409@lid';
-    const opaqueMention = '281350775005409@s.whatsapp.net';
+    const opaqueMention = memberLid;
     const namesByJid = new Map([[memberLid, 'Bianca']]);
     const profileService = {
       displayName: (jid) => namesByJid.get(String(jid)) || String(jid).split('@')[0],
@@ -610,6 +615,7 @@ test('REGRESSAO persona: usa nome persistido no alias LID quando a menção cheg
         return 'resposta qualquer';
       },
     });
+    identityMap.remember(memberLid, '558293639334@s.whatsapp.net');
     sock.sendMessage = async () => ({ key: { id: 'persona-lid-alias-name-1' } });
 
     const r = await svc.tryRespond({
@@ -639,7 +645,7 @@ test('REGRESSAO persona: JID canônico mantém alias bruto para reescrever a men
   try {
     let request = null;
     const memberPn = '558293639334@s.whatsapp.net';
-    const opaqueMention = '281350775005409@s.whatsapp.net';
+    const opaqueMention = '281350775005409@lid';
     const profileService = {
       displayName: (jid) => (String(jid) === memberPn ? 'lucy' : String(jid).split('@')[0]),
       buildIdentityBlock: () => '',

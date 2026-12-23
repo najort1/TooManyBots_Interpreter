@@ -145,6 +145,17 @@ test('a verificação privada compara namespaces e usa somente aliases confirmad
       return lid;
     },
   } };
+  assert.equal((await send(text, { chatJid: user })).outcome.reason, 'not-member');
+  assert.equal(requests.length, 3);
+
+  sock.signalRepository.lidMapping.getPNForLID = async () => user.replace(/^./, '9');
+  assert.equal((await send(text, { chatJid: user })).outcome.reason, 'not-member');
+  assert.equal(requests.length, 3);
+
+  sock.signalRepository.lidMapping.getPNForLID = async jid => {
+    assert.equal(jid, lid);
+    return user;
+  };
   assert.equal((await send(text, { chatJid: user })).outcome.handled, true);
   assert.equal(requests.length, 4);
 

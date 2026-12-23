@@ -29,7 +29,7 @@ test('add sem nome oferece escolhas independentes, privadas e temporárias com d
   const blue = await sharp({ create: { width: 64, height: 64, channels: 3, background: 'blue' } }).webp().toBuffer();
   const media = { '/red': red, '/blue': blue };
   const downloads = [];
-  let now = 0, reply, menu;
+  let now = 0, reply, menu, menuSequence = 0;
   const service = createInteractionService({ now: () => now });
   const run = async (path, action) => {
     const stickerMessage = { directPath: path, mediaKey: Buffer.alloc(32, 1), pngThumbnail: Buffer.alloc(1024) };
@@ -40,7 +40,10 @@ test('add sem nome oferece escolhas independentes, privadas e temporárias com d
       rawMessage: path && { message: { extendedTextMessage: { contextInfo: { quotedMessage: { stickerMessage } } } } },
       reply: async text => { reply = text; },
       replyActions: input => service.send({ ...input, actorJid: owner, chatJid: chat,
-        sendMenu: async payload => { menu = payload.interactive; } }),
+        sendMenu: async payload => {
+          menu = payload.interactive;
+          return { key: { id: `menu-${++menuSequence}` } };
+        } }),
       downloadStickerContent: async ref => {
         downloads.push(ref.directPath);
         assert.equal(ref.pngThumbnail, undefined);
