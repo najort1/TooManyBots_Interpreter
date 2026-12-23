@@ -63,6 +63,21 @@ test('parseMessage preserva remoteJid LID em DM no Baileys v7', () => {
   assert.equal(parsed?.isGroup, false);
 });
 
+test('parseMessage ignora publicações de status e aceita texto no grupo', () => {
+  const chatMessage = {
+    key: { id: 'status-migration', remoteJid: '120363408263344676@g.us' },
+    message: { conversation: '/saldo' },
+  };
+
+  assert.equal(parseMessage({ ...chatMessage, statusKind: 'group' }), null);
+  assert.equal(parseMessage({ ...chatMessage, isGroupStatus: true }), null);
+  assert.equal(parseMessage({
+    ...chatMessage,
+    message: { groupStatusMessageV2: { message: chatMessage.message } },
+  }), null);
+  assert.equal(parseMessage(chatMessage)?.text, '/saldo');
+});
+
 test('mergeChatsIntoContactCache hydrates both user and group display names', () => {
   const cache = new Map();
   const groupJid = '120363405600887559@g.us';

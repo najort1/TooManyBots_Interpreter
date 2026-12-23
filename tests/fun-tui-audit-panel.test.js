@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 
 import { renderAuditPanel } from '../fun/tui/panels/auditPanel.js';
 import { FG } from '../fun/tui/ansi.js';
+import { createRenderer } from '../fun/tui/renderer.js';
 
 function makeHistory(n) {
   const out = [];
@@ -68,17 +69,20 @@ test('renderAuditPanel: limita linhas exibidas pela altura', () => {
   assert.ok(lines.length <= 8, `height=5 não deve renderizar ${lines.length} linhas`);
 });
 
-test('renderAuditPanel: scope é sanitizado (JID truncado, sem JID completo exposto)', () => {
-  // O bus sanitiza scope (sanitizeScope) antes de armazenar. O painel
-  // assume que snapshot.history já vem limpo e apenas trunca para exibição.
+test('TUI: alterna a sanitização do JID sem mudar o histórico', () => {
+  const scope = '120363000000000001@g.us';
   const snap = {
     history: [
       { ts: 1, category: 'market', level: 'ok', kind: 'market',
-        scope: '…67890@g.us', ok: true, detail: null },
+        scope, ok: true, detail: null },
     ],
     counters: { byCategory: new Map(), byKind: new Map() },
   };
-  const joined = renderAuditPanel(snap, { width: 80, height: 5, scrollOffset: 0, allow: false }).join('\n');
-  assert.ok(!joined.includes('abcABCDEFGHIJKLMNOPQRSTUV1234567890'), 'JID completo não deve aparecer');
-  assert.ok(joined.includes('…') && joined.includes('@g.us'), 'JID deve aparecer truncado');
+  const renderer = createRenderer({ audit: renderAuditPanel });
+  const opts = { width: 80, height: 24, allow: true };
+  assert.ok(renderer.renderDashboard(snap, opts).includes(scope));
+  const sanitized = renderer.renderDashboard(snap, { ...opts, sanitize: true });
+  assert.ok(!sanitized.includes(scope));
+  assert.ok(sanitized.includes('…00000001@g.us'));
+  assert.ok(renderer.renderDashboard(snap, opts).includes(scope));
 });

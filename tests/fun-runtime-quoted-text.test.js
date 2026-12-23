@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getMessageSecretKeyId, makeCacheableSignalKeyStore, MessageSecretStore } from 'baileys';
+import pino from 'pino';
 
 import {
   extractQuotedText,
@@ -9,7 +11,7 @@ import {
 } from '../fun/runtime.js';
 import { createIdentityMap } from '../fun/utils/identity.js';
 import { initDb } from '../db/index.js';
-import { useSqliteAuthState } from '../db/authState.js';
+import { cleanupAuthSignalSessions, useSqliteAuthState } from '../db/authState.js';
 
 test('extractQuotedText lê conversation, texto e legendas da mensagem citada', () => {
   assert.equal(
@@ -192,6 +194,49 @@ test('auth state SQLite aceita as chaves obrigatórias do Baileys v7', async () 
       'lid-mapping': { [id]: null },
       'device-list': { [id]: null },
       tctoken: { [id]: null },
+    });
+  }
+});
+
+test('auth state SQLite preserva a sessão binária e permite ao Baileys limpar segredos persistidos', async () => {
+  await initDb();
+  const { state } = useSqliteAuthState();
+  const jid = '120363408263344676@g.us';
+  const secretId = getMessageSecretKeyId({
+    id: 'message-secret-migration',
+    remoteJid: jid,
+    participant: '281350775005409@lid',
+  });
+  const otherSecretId = getMessageSecretKeyId({
+    id: 'other-message-secret',
+    remoteJid: '120363405600887559@g.us',
+    participant: '281350775005409@lid',
+  });
+  const sessionId = '281350775005409.0_status';
+  const session = Uint8Array.of(5, 10, 15);
+  const record = { secret: Buffer.alloc(32, 7) };
+
+  try {
+    await state.keys.set({
+      session: { [sessionId]: session },
+      'message-secret': { [secretId]: record, [otherSecretId]: record },
+    });
+
+    cleanupAuthSignalSessions();
+    const { state: reloaded } = useSqliteAuthState();
+    assert.deepEqual(await reloaded.keys.get('session', [sessionId]), { [sessionId]: Buffer.from(session) });
+    assert.deepEqual(await reloaded.keys.get('message-secret', [secretId]), { [secretId]: record });
+
+    const logger = pino({ level: 'silent' });
+    const keys = makeCacheableSignalKeyStore(reloaded.keys, logger);
+    await new MessageSecretStore(keys, () => undefined, logger).forgetChat(jid);
+    assert.deepEqual(await reloaded.keys.get('message-secret', [secretId, otherSecretId]), {
+      [otherSecretId]: record,
+    });
+  } finally {
+    await state.keys.set({
+      session: { [sessionId]: null },
+      'message-secret': { [secretId]: null, [otherSecretId]: null },
     });
   }
 });

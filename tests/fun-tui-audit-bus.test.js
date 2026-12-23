@@ -75,25 +75,22 @@ test('emit: ring buffer respeita limite (tuiMaxHistory)', () => {
   assert.deepEqual(kinds, ['tick-15', 'tick-16', 'tick-17', 'tick-18', 'tick-19']);
 });
 
-test('emit: detail com PII/NSFW é descartado e contabilizado', () => {
+test('emit: preserva detalhes no histórico para a visualização sem sanitização', () => {
   const bus = createAuditBus({ maxHistory: 50 });
-  const ok = bus.emit({ category: 'market', level: 'ok', kind: 'market', ok: true, detail: { price: 100 } });
-  const discarded = bus.emit({ category: 'market', level: 'ok', kind: 'market', ok: true, detail: { text: 'nsfw xxx' } });
-  assert.ok(ok, 'entrada limpa deve ser aceita');
-  assert.equal(discarded, null, 'entrada com NSFW deve ser anulada');
-  assert.equal(bus._internal.discardedCount(), 1);
+  const detail = { text: 'nsfw xxx', jid: '12345@s.whatsapp.net' };
+  const entry = bus.emit({ category: 'market', level: 'ok', kind: 'market', ok: true, detail });
   const snap = bus.buildSnapshot({ funConfig: {} });
-  assert.equal(snap.history.length, 1);
-  assert.equal(snap.discardedCount, 1);
+  assert.deepEqual(entry.detail, detail);
+  assert.deepEqual(snap.history, [entry]);
+  assert.equal(snap.discardedCount, 0);
 });
 
-test('emit: scope JID é sanitizado (truncateJid) ao entrar no histórico', () => {
+test('emit: preserva o JID completo no histórico', () => {
   const bus = createAuditBus({ maxHistory: 50 });
-  bus.emit({ category: 'market', level: 'ok', kind: 'market', scope: '120363abcABCDEFGHIJKLMNO1234567@g.us', ok: true });
+  const scope = '120363abcABCDEFGHIJKLMNO1234567@g.us';
+  bus.emit({ category: 'market', level: 'ok', kind: 'market', scope, ok: true });
   const snap = bus.buildSnapshot({ funConfig: {} });
-  const entry = snap.history[0];
-  assert.ok(entry.scope.includes('…'), `scope deve estar truncado: ${entry.scope}`);
-  assert.ok(!entry.scope.includes('abcABCDEFGHIJKLMNO1234567'), 'JID completo não deve aparecer');
+  assert.equal(snap.history[0].scope, scope);
 });
 
 test('emit: categoria desconhecida cai para system; level inválido vira info', () => {
@@ -163,6 +160,23 @@ test('KIND_TO_CATEGORY: mapeamento cobre todos os kinds do relógio do mundo', (
   for (const k of expected) {
     assert.ok(KIND_TO_CATEGORY[k], `kind ${k} deve mapear para categoria`);
   }
+});
+
+test('recordWorldTick: química e follow-up vão para persona e eventos de grupo vão para world', () => {
+  const bus = createAuditBus();
+  bus.recordWorldTick({ results: [
+    { kind: 'persona-chemistry', ok: true },
+    { kind: 'persona-followup', ok: true },
+    { kind: 'group-event-batch', ok: true },
+    { kind: 'event-reminder', ok: true },
+  ] });
+  assert.deepEqual(bus.buildSnapshot().history.map(({ kind, category }) => [kind, category]), [
+    ['world-tick', 'world'],
+    ['persona-chemistry', 'persona'],
+    ['persona-followup', 'persona'],
+    ['group-event-batch', 'world'],
+    ['event-reminder', 'world'],
+  ]);
 });
 
 test('buildSnapshot: meta.quietHours respeita funConfig (ativado e inativo)', () => {

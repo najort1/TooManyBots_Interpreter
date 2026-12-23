@@ -170,7 +170,7 @@ test('R2 (M10): downloadAllResolvedMedia e sticker.js impõem limite de itens e 
 // ---------------------------------------------------------------------------
 // R3 (M11): Segundo encode de sticker validado contra 900 KiB
 // ---------------------------------------------------------------------------
-test('R3 (M11): stickerConvert rejeita resultado > 900 KiB após segunda passada com sticker-too-large', async () => {
+test('R3 (M11): stickerConvert rejeita resultado > 900 KiB após as três passadas com sticker-too-large', async () => {
   let pass = 0;
   await assert.rejects(
     () =>
@@ -186,7 +186,7 @@ test('R3 (M11): stickerConvert rejeita resultado > 900 KiB após segunda passada
       }),
     (err) => err?.message === 'sticker-too-large'
   );
-  assert.equal(pass, 2, 'Deve tentar a 2ª passada antes de rejeitar com sticker-too-large');
+  assert.equal(pass, 3, 'Deve tentar a passada compacta antes de rejeitar com sticker-too-large');
 });
 
 // ---------------------------------------------------------------------------
@@ -511,7 +511,7 @@ test('R9 (M8): personaService encerra loop de tools por teto seguro mesmo com pe
 // ---------------------------------------------------------------------------
 // R10 (F42): Auditoria TUI redige JID pessoal de qualquer comprimento
 // ---------------------------------------------------------------------------
-test('R10 (F42): auditBus redige JIDs pessoais curtos e longos sem expor identificador completo', () => {
+test('R10 (F42): a sanitização redige JIDs pessoais curtos e longos', () => {
   assert.equal(truncateJid('12@s.whatsapp.net'), '***@s.whatsapp.net');
   assert.equal(truncateJid('1234@lid'), '…4@lid');
   assert.equal(sanitizeScope('12345@s.whatsapp.net'), '…45@s.whatsapp.net');
@@ -521,8 +521,8 @@ test('R10 (F42): auditBus redige JIDs pessoais curtos e longos sem expor identif
   const bus = createAuditBus({ maxHistory: 20 });
   const entry = bus.emit({ category: 'system', level: 'info', kind: 'dm', scope: '12345@s.whatsapp.net' });
   assert.ok(entry);
-  assert.notEqual(entry.scope, '12345@s.whatsapp.net');
-  assert.ok(entry.scope.endsWith('@s.whatsapp.net'));
+  assert.equal(entry.scope, '12345@s.whatsapp.net');
+  assert.equal(sanitizeScope(entry.scope), '…45@s.whatsapp.net');
 });
 
 // ---------------------------------------------------------------------------

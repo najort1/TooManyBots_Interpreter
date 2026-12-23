@@ -382,6 +382,35 @@ test('LLM commands use per-actor queue keys within the same chat', () => {
   assert.equal(fastCommand.serializationKey, '');
 });
 
+test('command queue routes all audio sticker aliases to heavy work when adaptive CBR is enabled', async () => {
+  const queue = createCommandQueueManager();
+  const chatJid = 'stickers@g.us';
+  const actorJid = 'person@s.whatsapp.net';
+  const cases = [
+    { commandText: '/audiofig', expectedClass: 'fast' },
+    { commandText: '/audiofig', stickerStrategy: 'ladder', expectedClass: 'fast' },
+    { commandText: '/figaudio', stickerStrategy: 'ladder', expectedClass: 'heavy' },
+    { commandText: '/audiofig', stickerStrategy: 'adaptive-cbr', expectedClass: 'heavy', forcedHeavy: true },
+    { commandText: '/figaudio', stickerStrategy: 'adaptive-cbr', expectedClass: 'heavy', forcedHeavy: true },
+    { commandText: '!figsom', commandPrefix: '!', stickerStrategy: 'adaptive-cbr', expectedClass: 'heavy', forcedHeavy: true },
+    { commandText: '/audiofig', commandPrefix: '!', stickerStrategy: 'adaptive-cbr', expectedClass: 'fast' },
+    { commandText: '/fig', stickerStrategy: 'adaptive-cbr', expectedClass: 'heavy' },
+    { commandText: '!fig', commandPrefix: '!', stickerStrategy: 'adaptive-cbr', expectedClass: 'fast' },
+  ];
+
+  for (const { expectedClass, forcedHeavy = false, ...input } of cases) {
+    const routing = resolveCommandQueueRouting({ chatJid, actorJid, ...input });
+    assert.deepEqual(routing, { key: input.commandText.startsWith(input.commandPrefix ?? '/') ? `media:${chatJid}:${actorJid}` : chatJid, serializationKey: '', requiresHeavyWork: forcedHeavy });
+    const queued = queue.enqueue({ ...routing, commandText: input.commandText, handler: async () => {} });
+    assert.equal(queued.queueClass, expectedClass);
+  }
+
+  const rawMessage = { key: { remoteJid: chatJid, participant: actorJid }, message: { conversation: '!audiofig' } };
+  const routing = resolveCommandQueueRouting({ chatJid, actorJid, rawMessage, commandPrefix: '!', stickerStrategy: 'adaptive-cbr' });
+  assert.equal(routing.requiresHeavyWork, true);
+  await queue.onIdle();
+});
+
 test('command queue allows parallel execution across different keys', async () => {
   const cm = createCommandQueueManager({
     fastConcurrency: 4,
@@ -889,4 +918,22 @@ test('output queue resolves the replaced coalesced item', async () => {
   assert.equal(replaced, 1);
   assert.deepEqual(sent, ['latest']);
   assert.equal(queue.getSnapshot().coalesced, 1);
+});
+
+test('social stickers run concurrently across group members and in order per member', async () => {
+  const queue = createCommandQueueManager({ heavyConcurrency: 3 });
+  const gate = Promise.withResolvers();
+  const started = [];
+  for (const actorJid of ['alice', 'alice', 'bob']) {
+    const routing = resolveCommandQueueRouting({ chatJid: 'group@g.us', actorJid, commandText: '/figx https://x.com/a/status/123' });
+    queue.enqueue({ ...routing, handler: async () => {
+      started.push(actorJid);
+      await gate.promise;
+    } });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  assert.deepEqual(started, ['alice', 'bob']);
+  await queue.onIdle();
+  assert.deepEqual(started, ['alice', 'bob', 'alice']);
 });
